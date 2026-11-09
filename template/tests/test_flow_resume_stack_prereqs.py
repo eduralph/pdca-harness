@@ -746,6 +746,38 @@ class ResumeStackPrereqs(unittest.TestCase):
         for commit in (p1, s1, self.fx._tip("fix/H"), self.fx._tip("fix/T")):
             self._off_the_line(commit, e_tip)
 
+    # -- a branch tip that is not the judged PR head is not carried (#653) -----------------
+
+    def _lines_with(self, commit: str) -> list[str]:
+        """Every branch on origin, other than a PR branch ``fix/*``, that holds ``commit``."""
+        refs = sb._git(self.fx.origin, "for-each-ref", "--format=%(refname:short)",
+                       "--contains", commit, "refs/heads").split()
+        return [r for r in refs if not r.startswith("fix/")]
+
+    def _tip_held(self, head: str, extra: str) -> None:
+        held = self._held("P", "D", "not the PR head that was judged", head[:12],
+                          extra[:12], "reset", "delete")
+        self.assertIn("re-issue", held)
+        self.assertEqual(self._lines_with(extra), [], self.err)
+        self._on_base("U")
+
+    def test_a_merged_prerequisite_pushed_to_after_the_merge_is_not_carried(self):
+        self._finished("P", {"p.txt": "p\n"}, pr="MERGED")
+        self.fx._merge_pr("P")
+        head = self.gh_heads["P"] = self.fx._tip("fix/P")
+        extra = self.fx._push_from_human({"extra.txt": "x\n"}, to="fix/P", off="origin/fix/P")
+        d, u = self._planned("D", "P"), self._planned("U")
+        self._run([d, u], ["P", "D", "U"])
+        self._tip_held(head, extra)
+
+    def test_an_open_prerequisite_whose_head_moved_since_the_read_is_not_carried(self):
+        self._finished("P", {"p.txt": "p\n"})
+        head = self.gh_heads["P"] = self.fx._tip("fix/P")      # what the PR read still reports
+        extra = self.fx._push_from_human({"extra.txt": "x\n"}, to="fix/P", off="origin/fix/P")
+        d, u = self._planned("D", "P"), self._planned("U")
+        self._run([d, u], ["P", "D", "U"])
+        self._tip_held(head, extra)
+
 
 if __name__ == "__main__":
     unittest.main()
