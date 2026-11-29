@@ -719,10 +719,11 @@ argv = []
 # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
 # (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
 # prompt is injected, whether the CLI must run from the harness root, whether it has
-# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic;
-# any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
+# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
+# other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
 # and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
 # the same builder_guard.py rules as claude's PreToolUse hook, vendor-neutrally.
+# A Check leaf the harness confines (docs 05, "The leaf sandbox") ignores these tables.
 # Override or extend per instance; adding a vendor is config, not a driver change:
 # [families.mycli]
 # grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
@@ -823,6 +824,12 @@ argv = []
 # [leaves.plan_advisory_selection]
 # mode = "vendor-complement"   # anchor: the PLANNER family (the brief's author)
 
+# Every claude Check leaf (the reviewer, each advisory; one with no `family` is claude) ALWAYS
+# runs under the policy the harness seeds into its temp cwd, whether or not this table sets
+# anything (#936): (0) to (2) below and the credential reads denied, so every one pays the cost
+# of (2). Its argv must be a shape docs 05 lists ("The leaf sandbox"), or the leaf is NOT run.
+# The keys below only add grants on top.
+#
 # Sandbox exemptions for the Check leaves (issue #276). The reviewer / advisory leaves run
 # under Claude Code's sandbox, which denies the DOCKER SOCKET. So a conformance gate that
 # brings up a live cluster (`docker compose` → etcd / TiKV / FDB) is permission-denied inside

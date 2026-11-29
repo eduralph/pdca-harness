@@ -152,7 +152,7 @@ default). Keys every leaf table takes:
 | Key | What it does |
 |---|---|
 | `mode` | `"stub"` (offline placeholder) or `"command"` (run `argv`). `PDCA_LEAVES_MODE` forces one value everywhere. |
-| `family` | `claude`, `codex`, `gemini`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. |
+| `family` | `claude`, `codex`, `gemini`, `other`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. A Check reviewer or advisory differs: with no family it is `claude`; under `claude` an `argv` the harness cannot confine is not run; under any other name except `codex` and `gemini`, an `argv` it can confine is confined on the generic profile ([05](05-check.md#the-leaf-sandbox)). |
 | `interactive` | `true` hands the terminal to the human (a seeded REPL); `false` runs headless and writes its artifact. |
 | `agent` | The role prompt: the canonical body is `agents/<name>.md`; Claude leaves resolve it through `--agent <name>` and the generated `.claude/agents/<name>.md` wrapper, other families have it inlined into the prompt. |
 | `argv` | The whole command. A flag with an optional value (`--remote-control`) must not sit last: the driver appends the seed prompt after it ([01](01-render-and-integrate.md#the-leaves--one-command-per-beat)). |
@@ -175,7 +175,10 @@ Array tables that extend a leaf:
 ## `[families.<name>]`
 
 Vendor behaviour is data. Built-in profiles ship for `claude`, `codex`, `gemini`
-and `generic`; declare a table to add or override one, no driver change needed.
+and `generic`, plus `other` (the generic profile under the template's "not yet
+wired" name); declare a table to add or override one, no driver change needed.
+A Check leaf the harness confines ignores its table, with a note on stderr
+([05](05-check.md#the-leaf-sandbox)).
 
 | Key | Default (generic) | What it does |
 |---|---|---|

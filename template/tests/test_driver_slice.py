@@ -8,11 +8,14 @@ plus the C6 accept-gate, the independence contract, and an iterate transition.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fnmatch
 import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -24,10 +27,28 @@ from pathlib import Path
 from unittest import mock
 
 from pdca_harness import act, assemble, driver, gates, publish, queue, leaves, signoff, state
+from pdca_harness import families
 from pdca_harness.config import DEFAULT_CLOSE_DISPOSITIONS, Config, LeafConfig
 
 TOY_BRIEF = Path(__file__).resolve().parents[1] / "examples" / "toy" / "brief.md"
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+# The template's reviewer argv per family (template/pdca.toml.jinja); the claude one is a shape
+# the harness confines (#936), so a claude Check leaf these tests drive runs it.
+_CLAUDE_REVIEWER_ARGV = ["claude", "-p", "--agent", "reviewer", "--permission-mode",
+                         "acceptEdits", "--allowedTools", "Read,Bash,Grep,Glob"]
+_CODEX_REVIEWER_ARGV = ["codex", "exec", "--sandbox", "workspace-write",
+                        "--skip-git-repo-check"]
+
+
+def _claude_stand_in(where: Path, script: str, *args: str) -> list[str]:
+    """argv for an executable ``where/claude`` running ``script`` with ``args`` in this python:
+    a claude Check leaf's argv must be a shape the harness confines (#936), `python -c` is not."""
+    exe = where / "claude"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    words = " ".join(shlex.quote(w) for w in (sys.executable, "-c", script, *args))
+    exe.write_text(f"#!/bin/sh\nexec {words}\n", encoding="utf-8")
+    exe.chmod(0o755)
+    return [str(exe), "-p"]
 
 
 def _js_units(text: str) -> str:
@@ -552,8 +573,40 @@ class AdvisoryReviewResilience(unittest.TestCase):
         So the exemption is claude-only by construction (#288 review) — the default stub
         reviewer here is codex, which is refused (asserted separately below).
         """
-        self.cfg.reviewer = LeafConfig(mode="stub", family="claude")
+        self._claude_reviewer()
         self.cfg.leaf_unsandboxed_commands = list(commands)
+
+    def _claude_reviewer(self) -> None:
+        """A claude reviewer running the template's argv, a shape the harness confines (#936)."""
+        self.cfg.reviewer = LeafConfig(mode="command", family="claude", agent="reviewer",
+                                       argv=list(_CLAUDE_REVIEWER_ARGV))
+
+    def _assert_seeds_the_deny_and_no_grant(self, seen: dict,
+                                            network: dict | None = None) -> None:
+        """What every claude Check leaf gets since #936: the seed, sandbox on and fail-closed, the
+        deny, `--setting-sources project` once, and of the grants only ``network``, if given."""
+        self.assertTrue(seen.get("exists"), "no seeded policy: the leaf ran under the "
+                                            "operator's ambient settings")
+        content = seen["content"]
+        expected = {"enabled": True, "allowUnsandboxedCommands": False,
+                    "failIfUnavailable": True}
+        self.assertEqual(self._grants(content),
+                         {"sandbox": {**({"network": network} if network else {}), **expected}})
+        self.assertTrue(self._deny_read(content))
+        self.assertTrue(self._env_entries(content))
+        self.assertIn("Read(//proc/**)", self._deny_rules(content))
+        argv = seen["extra_argv"]
+        self.assertEqual(argv.count("--setting-sources"), 1, argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+
+    def _assert_no_grant_is_seeded(self) -> None:
+        """A grant that is OFF: a codex leaf still gets no file at all (#936 (g)); a claude leaf
+        gets the deny policy and none of the grant."""
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex",
+                                       argv=list(_CODEX_REVIEWER_ARGV))
+        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._claude_reviewer()
+        self._assert_seeds_the_deny_and_no_grant(self._capture_sandbox_settings())
 
     def _project_settings(self, payload: dict) -> None:
         cdir = self.cfg.root / ".claude"
@@ -1515,28 +1568,25 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertNotIn("canary-not-a-secret", json.dumps(content))
 
     def test_network_only_seed_carries_the_same_deny(self) -> None:
-        # (j) Only a network grant, no exemption: the seed is written as today and carries
-        # the same deny blocks. It still turns nothing on and adds no `--setting-sources`
-        # on this code (#936 changes that) — the deny rides beside, it decides nothing.
+        # (j) Only a network grant, no exemption: the seed carries the same deny blocks, and
+        # since #936 a claude leaf's seed also turns the sandbox on, fail-closed, and the leaf
+        # runs with `--setting-sources project` once — the grant rides beside the policy.
         h = self._fake_host()
-        self.cfg.reviewer = LeafConfig(mode="stub", family="claude")
+        self._claude_reviewer()
         self._project_settings({"sandbox": {"network": {"allowedDomains": ["github.com"]}}})
         seen = self._capture_sandbox_settings()
         content = seen["content"]
-        self.assertEqual(self._grants(content),
-                         {"sandbox": {"network": {"allowedDomains": ["github.com"]}}})
+        self._assert_seeds_the_deny_and_no_grant(seen, {"allowedDomains": ["github.com"]})
         self._assert_denied(content, h["link"] / ".config" / "gh", True)
         self._assert_denied(content, h["real"] / ".ssh", True)
         self.assertIn(self._as_written(h["config"]), self._deny_read(content))
         self.assertIn("Read(//proc/**)", self._deny_rules(content))
         self.assertLessEqual(set(self._DENIED_VARS),
                              {e["name"] for e in self._env_entries(content)})
-        self.assertNotIn("enabled", content["sandbox"])
-        self.assertNotIn("--setting-sources", seen["extra_argv"])
 
     def test_grants_still_merge_beside_the_deny(self) -> None:
         # (f) `excludedCommands` and the network grants land exactly as before, beside the
-        # deny blocks; nothing granted still writes no file at all.
+        # deny blocks; nothing granted, a claude leaf gets the deny and no grant (#936).
         self._fake_host()
         self._exempt("cargo xtask fdb-conformance")
         self._project_settings({"sandbox": {"network": {
@@ -1553,7 +1603,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
                          "project")
         self.cfg.leaf_unsandboxed_commands = []
         (self.cfg.root / ".claude" / "settings.json").unlink()
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_seeds_the_deny_and_no_grant(self._capture_sandbox_settings())
 
     def test_never_seeds_excluded_commands_or_the_whole_sandbox_block(self) -> None:
         # PR #268 review (codex): docs 05 tells a project to use `sandbox.excludedCommands`
@@ -1577,6 +1627,11 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertNotIn("excludedCommands", seen["content"]["sandbox"])
         self.assertNotIn("enabled", seen["content"]["sandbox"])
         self.assertNotIn("permissions", self._grants(seen["content"]))
+        # …and a claude leaf (#936) gets the network keys by name and none of the rest.
+        self._claude_reviewer()
+        self._assert_seeds_the_deny_and_no_grant(
+            self._capture_sandbox_settings(),
+            {"allowLocalBinding": True, "allowedDomains": ["api.github.com"]})
 
     def test_network_grant_is_seeded_for_the_prior_art_check(self) -> None:
         # #277: the reviewer's prior-art check needs the closed/rejected-PR corpus via
@@ -1588,11 +1643,11 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertEqual(seen["content"]["sandbox"]["network"]["allowedDomains"],
                          ["github.com", "api.github.com"])
 
-    def test_an_empty_domain_list_is_off_and_seeds_nothing(self) -> None:
+    def test_an_empty_domain_list_is_off_and_seeds_no_grant(self) -> None:
         # This is how the grant ships: documented in settings.json, but OFF. An empty list
-        # must not create a seeded file, or it would look like a configured (empty) policy.
+        # must not seed a grant, or it would look like a configured (empty) one (#936).
         self._project_settings({"sandbox": {"network": {"allowedDomains": []}}})
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_no_grant_is_seeded()
 
     def test_the_shipped_default_seeds_only_the_loopback_grant(self) -> None:
         # The template's own .claude/settings.json: loopback ON (#261), domains OFF (#277).
@@ -1608,9 +1663,9 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertEqual(seen["content"]["sandbox"]["network"]["deniedDomains"],
                          ["evil.example"])
 
-    def test_a_non_list_domain_grant_seeds_nothing(self) -> None:
+    def test_a_non_list_domain_grant_seeds_no_grant(self) -> None:
         self._project_settings({"sandbox": {"network": {"allowedDomains": "github.com"}}})
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_no_grant_is_seeded()
 
     def test_named_conformance_command_is_exempted_from_the_sandbox(self) -> None:
         # #276: a Docker-backed conformance gate is denied the docker socket inside the leaf
@@ -1677,10 +1732,10 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertNotIn("network", seen["content"]["sandbox"])   # …but no network grant
         self.assertIn("no network grant", buf.getvalue())
 
-    def test_nothing_granted_still_seeds_nothing(self) -> None:
-        # The independence must not become "always write a file": no settings, no exemption.
+    def test_nothing_granted_still_seeds_the_deny_policy_and_none_of_the_grant(self) -> None:
+        # No settings, no exemption: a claude leaf re-runs the same tests, so is seeded (#936).
         self.cfg.leaf_unsandboxed_commands = []
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_no_grant_is_seeded()
 
     def test_an_exemption_alone_is_enough_to_seed(self) -> None:
         # No network grant at all, but a named command ⇒ the settings file is still written.
@@ -1734,8 +1789,8 @@ class AdvisoryReviewResilience(unittest.TestCase):
         user-scope sandbox dropped along with it: the leaf ran COMPLETELY unconfined, under a
         message asserting the exact opposite.
 
-        Now the flag is withheld, so the leaf keeps the operator's ambient sandbox and the
-        exemption simply does not happen. Degrade the FEATURE, never the BOUNDARY.
+        Then the flag was withheld, the leaf kept the operator's ambient sandbox, and now a claude
+        leaf is NOT spawned (#936). Degrade the FEATURE, never the BOUNDARY.
         """
         self._exempt("cargo xtask fdb-conformance")
         real_write = Path.write_text
@@ -1745,6 +1800,15 @@ class AdvisoryReviewResilience(unittest.TestCase):
                 raise OSError("ENOSPC")
             return real_write(self, *a, **k)
 
+        with mock.patch.object(Path, "write_text", enospc), redirect_stderr(io.StringIO()):
+            seen = self._capture_sandbox_settings()
+        log = self._not_spawned(seen)
+        self.assertIn(".claude/settings.json", log)        # the seed path…
+        self.assertIn("OSError: ENOSPC", log)               # …and the write's own error
+        # The codex leaf: a network-only seed that fails is the old fallback, unchanged.
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex",
+                                       argv=list(_CODEX_REVIEWER_ARGV))
+        self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
         buf = io.StringIO()
         with mock.patch.object(Path, "write_text", enospc), redirect_stderr(buf):
             seen = self._capture_sandbox_settings()
@@ -1752,23 +1816,42 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertNotIn("--setting-sources", seen["extra_argv"])   # …so don't drop the ambient
         self.assertIn("did NOT take effect", buf.getvalue())
 
-    def test_a_seed_that_fails_while_building_the_deny_takes_the_same_fallback(self) -> None:
+    def _not_spawned(self, seen: dict) -> str:
+        """The bundle's account of a claude reviewer the harness did NOT spawn (#936): no
+        spawn, a `startup-empty` placeholder, and a SETTLED error log, whose text is returned."""
+        self.assertEqual(seen, {}, "the reviewer was spawned")
+        review = (self.d / "check-review.md").read_text(encoding="utf-8")
+        self.assertEqual(assemble.leaf_status(review), assemble.LEAF_STATUS_STARTUP, review)
+        log = self.d / state.REVIEW_ERROR_LOG
+        self.assertTrue(state.leaf_ran_and_failed(log))
+        self.assertFalse(leaves.review_never_ran(self.d))
+        return log.read_text(encoding="utf-8")
+
+    def test_a_seed_that_fails_while_building_the_deny_is_a_failed_seed_too(self) -> None:
         # (f) Building the credential deny (#935) walks the operator's home and config dirs,
         # so more than the write can fail, and not only with an OSError: a RecursionError
-        # from a deep walk, say. That is a failed seed like a failed write — nothing on disk,
-        # `--setting-sources` withheld, the operator's ambient sandbox kept, and the Check goes
-        # on. Red on round 5's code, which caught only OSError, so the error ended the Check.
+        # from a deep walk, say. That is a failed seed like a failed write, and the Check goes
+        # on: a claude leaf is not spawned (#936), its log naming the error; a codex leaf takes
+        # the fallback — nothing on disk, no flag, its own sandbox kept. Red on round 5's code,
+        # which caught only OSError, so the error ended the Check.
         self._fake_host()
         self._exempt("cargo xtask fdb-conformance")
-        buf = io.StringIO()
         # `create=True`: the red leg runs this against code with no deny builder at all.
-        with mock.patch.object(leaves, "_entries", create=True,
-                               side_effect=RecursionError("maximum recursion depth exceeded")), \
-                redirect_stderr(buf):
+        deep = mock.patch.object(leaves, "_entries", create=True,
+                                 side_effect=RecursionError("maximum recursion depth exceeded"))
+        with deep, redirect_stderr(io.StringIO()):
             try:
                 seen = self._capture_sandbox_settings()
             except RecursionError:
                 self.fail("a failure while building the deny escaped the seed: the Check ended")
+        log = self._not_spawned(seen)
+        self.assertIn("RecursionError: maximum recursion depth exceeded", log)
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex",
+                                       argv=list(_CODEX_REVIEWER_ARGV))
+        self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
+        buf = io.StringIO()
+        with deep, redirect_stderr(buf):
+            seen = self._capture_sandbox_settings()
         self.assertFalse(seen["exists"])
         self.assertNotIn("--setting-sources", seen["extra_argv"])
         self.assertIn("RecursionError", buf.getvalue())
@@ -1792,13 +1875,15 @@ class AdvisoryReviewResilience(unittest.TestCase):
         seen = self._capture_sandbox_settings()
         self.assertIs(seen["content"]["sandbox"]["enabled"], True)
 
-    def test_a_leaf_with_no_exemption_gets_no_sandbox_it_never_asked_for(self) -> None:
-        # `enabled` rides WITH the exemption, like the rest: an instance that grants none keeps
-        # whatever ambient sandbox policy it already had.
+    def test_a_leaf_with_no_exemption_gets_the_deny_policy_and_none_of_the_grant(self) -> None:
+        # `enabled` used to ride WITH the exemption, so a claude leaf granted none could run with
+        # no sandbox at all. It re-runs the same untrusted tests either way: seeded either way.
         self.cfg.leaf_unsandboxed_commands = []
+        self._claude_reviewer()
         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
         seen = self._capture_sandbox_settings()
-        self.assertNotIn("enabled", seen["content"]["sandbox"])
+        self._assert_seeds_the_deny_and_no_grant(seen, {"allowLocalBinding": True})
+        self.assertIs(seen["content"]["sandbox"]["enabled"], True)
 
     def test_an_exempted_leaf_refuses_to_run_unsandboxed(self) -> None:
         """Issue #289 — the hole that swallows the other two whole.
@@ -1814,13 +1899,16 @@ class AdvisoryReviewResilience(unittest.TestCase):
         seen = self._capture_sandbox_settings()
         self.assertIs(seen["content"]["sandbox"]["failIfUnavailable"], True)
 
-    def test_a_leaf_with_no_exemption_is_not_forced_to_fail(self) -> None:
-        # Rides WITH the exemption: an instance granting none keeps the ambient behaviour and
-        # is not made to hard-fail on a sandbox it never asked for.
+    def test_a_leaf_with_no_exemption_still_refuses_to_run_unsandboxed(self) -> None:
+        # It used to ride WITH the exemption; now a claude leaf fails closed whatever is granted
+        # (#936): a host that cannot start the sandbox gets a placeholder, not a review.
         self.cfg.leaf_unsandboxed_commands = []
+        self._claude_reviewer()
         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
         seen = self._capture_sandbox_settings()
-        self.assertNotIn("failIfUnavailable", seen["content"]["sandbox"])
+        self._assert_seeds_the_deny_and_no_grant(seen, {"allowLocalBinding": True})
+        self.assertIs(seen["content"]["sandbox"]["failIfUnavailable"], True)
+
     def test_a_codex_leaf_gets_the_network_grant_that_reaches_docker(self) -> None:
         """Issue #291. #276's whole goal — a Docker-gated conformance leg earning its green at
         Check — was UNMET for codex, the harness's DEFAULT reviewer and the family whose
@@ -1877,17 +1965,20 @@ class AdvisoryReviewResilience(unittest.TestCase):
     def test_claude_does_not_take_the_blanket_network_grant(self) -> None:
         # claude scopes network by DOMAIN (`allowedDomains`, #277), which is strictly better
         # where it exists — so it must not also get codex's blanket opener.
-        self.cfg.reviewer = LeafConfig(mode="stub", family="claude")
+        self._claude_reviewer()
         self.cfg.leaf_network_access = True
         argv = self._capture_sandbox_settings()["extra_argv"]
         self.assertNotIn("sandbox_workspace_write.network_access=true", argv)
 
-    def test_a_leaf_with_no_exemption_is_not_confined(self) -> None:
-        # The confinement rides WITH the exemption. An instance that grants none keeps today's
-        # behaviour — its leaves still see the operator's settings, exactly as before.
+    def test_a_leaf_with_no_exemption_is_confined_all_the_same(self) -> None:
+        # The confinement used to ride WITH the exemption; now a claude leaf loads the seed
+        # alone, exemption or not (#936). A codex leaf, taken at its word, is as before.
         self.cfg.leaf_unsandboxed_commands = []
-        seen = self._capture_sandbox_settings()
-        self.assertNotIn("--setting-sources", seen["extra_argv"])
+        self._claude_reviewer()
+        self._assert_seeds_the_deny_and_no_grant(self._capture_sandbox_settings())
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex",
+                                       argv=list(_CODEX_REVIEWER_ARGV))
+        self.assertNotIn("--setting-sources", self._capture_sandbox_settings()["extra_argv"])
 
     def test_a_family_that_cannot_be_bounded_is_refused_the_exemption(self) -> None:
         # Fail closed. codex has no way to be confined to the harness's settings (it does not
@@ -1901,13 +1992,17 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertFalse(seen["exists"])                     # nothing granted at all
         self.assertIn("NOT granted", buf.getvalue())
 
-    def test_a_leaf_with_no_exemption_is_not_silently_hardened(self) -> None:
-        # The escape hatch is closed only ALONGSIDE a list. An instance that grants no
-        # exemption keeps the ambient default rather than having policy imposed on it.
+    def test_a_leaf_with_no_exemption_has_the_escape_hatch_closed_too(self) -> None:
+        # The escape hatch used to be closed only ALONGSIDE a list; now for every claude Check
+        # leaf (#936). A codex leaf's network-only seed is as before.
         self.cfg.leaf_unsandboxed_commands = []
         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
         seen = self._capture_sandbox_settings()
-        self.assertNotIn("allowUnsandboxedCommands", seen["content"]["sandbox"])
+        self.assertNotIn("allowUnsandboxedCommands", seen["content"]["sandbox"])   # codex
+        self._claude_reviewer()
+        seen = self._capture_sandbox_settings()
+        self._assert_seeds_the_deny_and_no_grant(seen, {"allowLocalBinding": True})
+        self.assertIs(seen["content"]["sandbox"]["allowUnsandboxedCommands"], False)
 
     def test_the_socket_wide_grant_is_never_seeded(self) -> None:
         # We deliberately do NOT ship `allowAllUnixSockets`: it would let ANY command the leaf
@@ -1925,35 +2020,33 @@ class AdvisoryReviewResilience(unittest.TestCase):
         seen = self._capture_sandbox_settings()
         self.assertIs(seen["content"]["sandbox"]["network"]["allowLocalBinding"], False)
 
-    def test_no_sandbox_key_seeds_nothing(self) -> None:
-        # An instance that configures no sandbox is unaffected: no settings file is written.
+    def test_no_sandbox_key_seeds_no_grant(self) -> None:
+        # An instance that configures no sandbox grants nothing (#936).
         self._project_settings({"permissions": {"allow": ["Read"]}})
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_no_grant_is_seeded()
 
-    def test_sandbox_block_without_the_grant_seeds_nothing(self) -> None:
-        # A project that configures a sandbox but not loopback binding gets no seeded file:
-        # there is nothing this fix needs to carry, so the leaf keeps the ambient policy.
+    def test_sandbox_block_without_the_grant_seeds_no_grant(self) -> None:
+        # A project that configures a sandbox but not loopback binding has nothing this fix
+        # needs to carry, and its own `enabled` / `excludedCommands` are never carried either.
         self._project_settings({"sandbox": {"enabled": True, "excludedCommands": ["cargo *"]}})
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_no_grant_is_seeded()
 
-    def test_non_boolean_grant_seeds_nothing(self) -> None:
+    def test_non_boolean_grant_seeds_no_grant(self) -> None:
         self._project_settings({"sandbox": {"network": {"allowLocalBinding": "yes"}}})
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+        self._assert_no_grant_is_seeded()
 
-    def test_absent_project_settings_seeds_nothing(self) -> None:
-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+    def test_absent_project_settings_seeds_no_grant(self) -> None:
+        self._assert_no_grant_is_seeded()
 
     def test_malformed_project_settings_does_not_abort_check(self) -> None:
-        # Best-effort, like the agent seeding: a corrupt settings.json degrades to a no-op.
-        # (With no pdca.toml exemption declared there is nothing else to grant, so no file is
-        # written at all. The exemption's independence from this file is pinned separately.)
+        # Best-effort, like the agent seeding: a corrupt settings.json costs the network grant
+        # and nothing else (#936). The exemption's independence from it is pinned separately.
         cdir = self.cfg.root / ".claude"
         cdir.mkdir(parents=True, exist_ok=True)
         (cdir / "settings.json").write_text("{ not json", encoding="utf-8")
         buf = io.StringIO()
         with redirect_stderr(buf):
-            seen = self._capture_sandbox_settings()          # must NOT raise
-        self.assertFalse(seen["exists"])
+            self._assert_no_grant_is_seeded()                # must NOT raise
         self.assertIn("could not read sandbox settings", buf.getvalue())
 
     def test_advisory_sandbox_seeds_settings_too(self) -> None:
@@ -1974,7 +2067,8 @@ class AdvisoryReviewResilience(unittest.TestCase):
         leaves._invoke = capture
         try:
             leaves._run_advisory_sandboxed(
-                self.d, self.cfg, LeafConfig(mode="command", family="claude"),
+                self.d, self.cfg,
+                LeafConfig(mode="command", family="claude", argv=list(_CLAUDE_REVIEWER_ARGV)),
                 {"id": "lens", "role": "a lens"}, "lens")
         finally:
             leaves._invoke = orig
@@ -1983,6 +2077,429 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self._assert_denied(seen["content"], self._host["real"] / ".ssh", True)
         self.assertIn("Read(//proc/**)", self._deny_rules(seen["content"]))
 
+    # ---- #936: a claude Check leaf runs under the seeded policy, or it does not run ----------
+    # Each leg drives a REAL site entry point (`_run_review_sandboxed`, `_run_advisory_sandboxed`
+    # or the dispatchers) on the fake host, with one stand-in: the vendor CLI,
+    # `progress.run_with_heartbeat`, which `_invoke` hands the FINAL argv. The sandbox each site
+    # makes is kept, so what was seeded is read whether the leaf ran or not.
+
+    _CLI_JS = "/x/node_modules/@anthropic-ai/claude-code/cli.js"
+
+    @staticmethod
+    def _leaf(argv: list[str], family: str = "claude", **keys) -> LeafConfig:
+        return LeafConfig(mode="command", family=family, agent="reviewer", argv=list(argv),
+                          **keys)
+
+    @staticmethod
+    def _unwritable_seed(sandbox: Path) -> int:
+        """Make the seed path in ``sandbox`` unwritable, for real: its `.claude` read-only — or,
+        since root writes there anyway, a directory where the seed file goes. Returns the errno
+        the seed's write then fails with."""
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            (sandbox / ".claude" / "settings.json").mkdir(parents=True)
+            return errno.EISDIR
+        (sandbox / ".claude").mkdir()
+        (sandbox / ".claude").chmod(0o500)
+        return errno.EACCES
+
+    def _spawn(self, site: str, leaf: LeafConfig, *, families: dict | None = None,
+               env: dict | None = None, fault: str = "", dispatch: bool = False) -> dict:
+        """One Check site over a fresh bundle: the reviewer (``site == "review"``) or an
+        advisory. ``fault``: "unwritable" makes the seed path unwritable, "deny" / "carry"
+        make building the credential deny / the operator-deny carry-over raise. ``dispatch``
+        goes through `run_review` / `run_advisory_leaves`, the dispatchers, instead."""
+        if getattr(self, "_host", None) is None:
+            self._fake_host()
+        self._row = getattr(self, "_row", 0) + 1
+        d = self.cfg.bundle(f"ROW{self._row}")
+        d.mkdir(parents=True)
+        shutil.copyfile(TOY_BRIEF, d / "brief.md")
+        (d / "patch.diff").write_text("x\n", encoding="utf-8")
+        (d / "check-gates.json").write_text("{}\n", encoding="utf-8")
+        artifact = d / ("check-review.md" if site == "review" else "check-advisory-lens.md")
+        error_log = (d / state.REVIEW_ERROR_LOG if site == "review"
+                     else leaves.advisory_error_log(d, "lens"))
+        kept: list[Path] = []
+        spawned: list[list[str]] = []
+        errnos: list[int] = []
+
+        @contextlib.contextmanager
+        def keep(prefix=None, **_kw):
+            path = Path(tempfile.mkdtemp(prefix=prefix, dir=self.tmp))
+            if fault == "unwritable":
+                errnos.append(self._unwritable_seed(path))
+            kept.append(path)
+            yield str(path)
+
+        def vendor_cli(argv, *, cwd, **_kw):
+            spawned.append(list(argv))
+            (Path(cwd) / artifact.name).write_text("ok\n", encoding="utf-8")
+            return 0, "", True
+
+        faults = {
+            # `create=True` throughout: the red leg runs against code that has neither.
+            "deny": mock.patch.object(leaves, "_entries", create=True, side_effect=RecursionError(
+                "maximum recursion depth exceeded")),
+            "carry": mock.patch.object(leaves, "_operator_denies", create=True,
+                                       side_effect=RuntimeError("the walk of your settings broke")),
+        }
+        self.cfg.families = dict(families or {})
+        self.cfg.reviewer = leaf
+        self.cfg.advisory_leaves = [{"id": "lens", "mode": leaf.mode, "family": leaf.family,
+                                     "agent": leaf.agent, "argv": list(leaf.argv)}]
+        run = {("review", False): lambda: leaves._run_review_sandboxed(d, self.cfg),
+               ("advisory", False): lambda: leaves._run_advisory_sandboxed(
+                   d, self.cfg, leaf, {"id": "lens"}, "lens"),
+               ("review", True): lambda: leaves.run_review(d, self.cfg),
+               ("advisory", True): lambda: leaves.run_advisory_leaves(d, self.cfg)}
+        err = io.StringIO()
+        # The refused variables cleared first, so a host that exports them passes (round 9).
+        flow_env = {"CLAUDE_CODE_RESTRICTED": "", "NODE_OPTIONS": "", **(env or {})}
+        with mock.patch.object(leaves.tempfile, "TemporaryDirectory", keep), \
+                mock.patch.object(leaves.progress, "run_with_heartbeat", vendor_cli), \
+                mock.patch.dict(os.environ, flow_env), \
+                faults.get(fault, contextlib.nullcontext()), redirect_stderr(err):
+            run[site, dispatch]()
+        seed = kept[0] / ".claude" / "settings.json" if kept else None
+        return {"d": d, "argv": spawned, "stderr": err.getvalue(), "kept": kept,
+                "seed": (json.loads(seed.read_text(encoding="utf-8"))
+                         if seed is not None and seed.is_file() else None),
+                "artifact": artifact.read_text(encoding="utf-8") if artifact.exists() else "",
+                "log": error_log.read_text(encoding="utf-8") if error_log.exists() else "",
+                "settled": state.leaf_ran_and_failed(error_log),
+                "errno": errnos[0] if errnos else None}
+
+    def _confined_rows(self) -> dict:
+        """(leaf, `[families.*]` tables, the override fields the stderr note must name)."""
+        leaf, tpl, bare = self._leaf, _CLAUDE_REVIEWER_ARGV, ["claude", "-p"]
+        return {
+            "family claude, the template argv": (leaf(tpl), {}, ()),
+            "a path whose basename is claude": (leaf(["/usr/local/bin/claude", "-p"]), {}, ()),
+            "node running Claude Code's cli.js": (leaf(["node", self._CLI_JS, "-p"]), {}, ()),
+            "a bare env": (leaf(["env", "claude", "-p"]), {}, ()),
+            "an --opt=V spelling": (leaf(["claude", "-p", "--model=opus"]), {}, ()),
+            "a list option with two values": (
+                leaf(["claude", "-p", "--allowedTools", "Read", "Write"]), {}, ()),
+            "settings_scope_argv emptied": (
+                leaf(tpl), {"claude": {"settings_scope_argv": []}}, ("settings_scope_argv",)),
+            "settings_scope_argv widened to the user scope": (
+                leaf(tpl), {"claude": {"settings_scope_argv": [
+                    "--setting-sources", "user,project,local"]}}, ("settings_scope_argv",)),
+            # Set to the built-in's own value: ignored all the same, so named (round 8).
+            "settings_scope_argv set to the built-in's value": (
+                leaf(tpl), {"claude": {"settings_scope_argv": ["--setting-sources", "project"]}},
+                ("settings_scope_argv",)),
+            "stream_argv carrying --settings": (
+                leaf(tpl), {"claude": {"stream_argv": [
+                    "--output-format", "stream-json", "--verbose", "--settings", "/x"]}},
+                ("stream_argv",)),
+            "effort_argv carrying --setting-sources, effort set": (
+                leaf(tpl, effort="high"), {"claude": {"effort_argv": [
+                    "--setting-sources", "user,project,local"]}}, ("effort_argv",)),
+            "agent_flag = --settings": (
+                leaf(tpl), {"claude": {"agent_flag": "--settings"}}, ("agent_flag",)),
+            # No family is claude, and so is its table: the note names claude's (round 10).
+            "no family, generic and claude tables streaming --settings": (
+                leaf(bare, ""), {name: {"stream_argv": ["--settings", "/x"]}
+                                 for name in ("generic", "claude")}, ("stream_argv",)),
+            # A family name of the instance's own, whose table streams like claude's: it runs
+            # on the generic built-in all the same, and the note says so (round-7 sign-off).
+            "family claude-fast, its own table streaming --settings": (
+                leaf(bare, "claude-fast"), {"claude-fast": {
+                    "stream_argv": ["--settings", "/x"], "stream_format": "claude-stream-json"}},
+                ("stream_argv", "stream_format")),
+            "no family, claude -p": (leaf(bare, ""), {}, ()),
+            "family other, claude -p": (leaf(bare, "other"), {}, ()),
+        }
+
+    def _refused_rows(self) -> dict:
+        """(leaf, fault, flow environment, what the error log must name, a value it must NOT).
+        Every row: not spawned, nothing seeded, a settled `startup-empty` account."""
+        leaf, tpl, rel = (self._leaf, _CLAUDE_REVIEWER_ARGV,
+                          "target/node_modules/@anthropic-ai/claude-code/cli.js")
+
+        def word(i: int, w: str) -> tuple[str, ...]:          # the word, quoted, and its index
+            return (f"argv[{i}] {json.dumps(w)}",)
+
+        def missing(option: str) -> tuple[str, ...]:
+            return (json.dumps(option), "missing its value")
+
+        restricted = {"CLAUDE_CODE_RESTRICTED": "canary-restricted-7f3"}
+        rows = {
+            "the seed dir is unwritable": (leaf(tpl), "unwritable", {}, (), ""),
+            "no family, the seed dir is unwritable": (
+                leaf(["claude", "-p"], ""), "unwritable", {}, (), ""),
+            "building the deny raises": (
+                leaf(tpl), "deny", {}, ("RecursionError: maximum recursion depth exceeded",), ""),
+            "building the carry-over raises": (
+                leaf(tpl), "carry", {}, ("RuntimeError: the walk of your settings broke",), ""),
+            "effort = --settings": (leaf(tpl, effort="--settings"), "", {}, ("`effort`",), ""),
+            "CLAUDE_CODE_RESTRICTED in the flow": (
+                leaf(tpl), "", restricted, ("`CLAUDE_CODE_RESTRICTED`",), "canary-restricted-7f3"),
+            "no family, CLAUDE_CODE_RESTRICTED in the flow": (
+                leaf(["claude", "-p"], ""), "", restricted, ("`CLAUDE_CODE_RESTRICTED`",),
+                "canary-restricted-7f3"),
+        }
+        for argv, named in (
+                (["npx", "@anthropic-ai/claude-code", "-p"], word(0, "npx")),
+                (["bash", "-lc", "claude -p"], word(0, "bash")),
+                (["sudo", "claude", "-p"], word(0, "sudo")),
+                (["ionice", "-c3", "claude", "-p"], word(0, "ionice")),
+                (["env", "-S", "claude -p"], word(1, "-S")),
+                (["env", "--split-string=claude"], word(1, "--split-string=claude")),
+                (["claude", "-p", "--model", "--settings", "/x"], missing("--model")),
+                (["node", "--require", "/x", self._CLI_JS, "-p"], word(1, "--require")),
+                (["node", "--env-file=.e", self._CLI_JS, "-p"], word(1, "--env-file=.e")),
+                (["claude", "-p", "--model"], missing("--model")),
+                (["my-reviewer", "--flag"], word(0, "my-reviewer")),
+                # Round-7 sign-off: an empty `=` value; a list option's `=` form takes one value;
+                # a relative path runs a Claude Code from the tree under review.
+                (["claude", "-p", "--model="], missing("--model")),
+                (["claude", "-p", "--allowedTools=Read", "Write"], word(3, "Write")),
+                (["target/node_modules/.bin/claude", "-p"],
+                 word(0, "target/node_modules/.bin/claude")),
+                (["node", rel, "-p"], word(1, rel)),
+                *((["env", a, "claude", "-p"], word(1, a)) for a in (
+                    "CLAUDE_CODE_RESTRICTED=1", "NODE_OPTIONS=--require=/x", "FOO=1", "PATH=/x",
+                    "LD_PRELOAD=/x.so", "HOME=/x")),
+                *((["claude", "-p", *o.split()], word(2, o.split()[0])) for o in (
+                    "--settings /x", "--mcp-config /x", "--setting-sources user", "-w",
+                    "--environment x", "--bg", "--add-dir /x", "-- x"))):
+            rows[" ".join(argv)] = (leaf(argv), "", {}, named, "")
+        # No family is claude (round-9 sign-off): what ran unconfined, warned about, is refused.
+        for argv in (["my-reviewer", "--flag"], ["codex", "exec", "-C", "~/src/claude"],
+                     ["bash", "-lc", "claude -p"]):
+            rows["no family, " + " ".join(argv)] = (leaf(argv, ""), "", {}, word(0, argv[0]), "")
+        # Any NODE_OPTIONS at all, not a list of loaders (round-7 sign-off).
+        for value in ("--require=/canary/req-7f3.js", "--openssl-config=/canary/ssl-7f3.cnf"):
+            rows[f"NODE_OPTIONS={value}"] = (leaf(tpl), "", {"NODE_OPTIONS": value},
+                                             ("`NODE_OPTIONS`",), value)
+        return rows
+
+    def _unchanged_rows(self) -> dict:
+        """(leaf, its final argv on the base, whether a piece of its argv names Claude Code).
+        Spawned exactly as before: no seed, no refusal."""
+        leaf, codex = self._leaf, _CODEX_REVIEWER_ARGV
+        return {
+            "family codex, the template argv (g)": (
+                leaf(codex, "codex"), [*codex, "--json"], False),
+            # Mislabelled: taken at its word as its family says, but warned about (round 7).
+            "family codex, claude -p": (leaf(["claude", "-p"], "codex"),
+                                        ["claude", "-p", "--json"], True),
+            "family gemini, claude -p": (leaf(["claude", "-p"], "gemini"), ["claude", "-p"], True),
+        }
+
+    def test_a_claude_check_leaf_that_cannot_be_confined_is_not_spawned(self) -> None:
+        # (a) + (e) + (g), every row of the brief's Cases at both Check sites. Red on the base,
+        # which seeds and flags a claude leaf only for an exemption, lets `[families.claude]` add
+        # flags, and spawns any argv, under ambient settings when the seed fails. The
+        # `unchanged` rows are green on both sides: they guard against false refusals.
+        self._fake_host()
+        sites = ("review", "advisory")
+        for case, (leaf, tables, ignored) in self._confined_rows().items():
+            for site in sites:
+                with self.subTest(table="confined", case=case, site=site):
+                    got = self._spawn(site, leaf, families=tables)
+                    self.assertEqual(len(got["argv"]), 1, got["log"] or got["stderr"])
+                    argv = got["argv"][0]
+                    self.assertEqual(argv[:len(leaf.argv)], list(leaf.argv))
+                    # The profile it ran on: claude's (no family is claude, round 9) streams
+                    # and gets its role as `--agent`; the generic one inlines the role.
+                    claude = leaf.family in ("", "claude")
+                    self.assertEqual("stream-json" in argv, claude, argv)
+                    self.assertEqual(argv.count("--agent"), 1 if claude else 0, argv)
+                    self.assertEqual(argv.count("--setting-sources"), 1, argv)
+                    self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+                    self.assertEqual([w for w in argv if w.startswith(
+                        ("--settings", "--setting-sources="))], [], argv)
+                    self.assertIsNotNone(got["seed"], "no seeded policy")
+                    self.assertEqual(self._grants(got["seed"]), {"sandbox": {
+                        "enabled": True, "allowUnsandboxedCommands": False,
+                        "failIfUnavailable": True}})
+                    self.assertTrue(self._deny_read(got["seed"]))
+                    self.assertIn("Read(//proc/**)", self._deny_rules(got["seed"]))
+                    self.assertEqual(got["artifact"], "ok\n")
+                    note = [ln for ln in got["stderr"].splitlines()
+                            if "ignored for this Check leaf" in ln]
+                    self.assertEqual(len(note), 1 if ignored else 0, got["stderr"])
+                    for name in ignored:   # …and the profile it runs on instead
+                        self.assertIn(name, note[0])
+                        self.assertIn(f"built-in {'claude' if claude else 'generic'} profile",
+                                      note[0])
+        for case, (leaf, fault, env, named, secret) in self._refused_rows().items():
+            for site in sites:
+                with self.subTest(table="refused", case=case, site=site):
+                    got = self._spawn(site, leaf, env=env, fault=fault)
+                    self.assertEqual(got["argv"], [], "spawned")
+                    self.assertIsNone(got["seed"], "seeded")
+                    self.assertEqual(assemble.leaf_status(got["artifact"]),
+                                     assemble.LEAF_STATUS_STARTUP, got["artifact"])
+                    self.assertIn("the harness could not write the sandbox policy the leaf "
+                                  "must run under, or the leaf's command is not one the "
+                                  "harness can confine", got["artifact"])   # the prose
+                    self.assertTrue(got["settled"], got["log"])
+                    if fault == "unwritable":   # the seed path and the write's own error
+                        named = (str(got["kept"][0] / ".claude" / "settings.json"),
+                                 os.strerror(got["errno"]))
+                    for text in named:
+                        self.assertIn(text, got["log"])
+                        self.assertIn(text, got["artifact"])
+                    told = (got["log"] + got["artifact"]).lower()
+                    self.assertNotIn("generic", told)       # it points at no bypass
+                    if secret:                              # the variable, never its value
+                        self.assertNotIn(secret, got["log"] + got["artifact"] + got["stderr"])
+                    if site == "review":
+                        self.assertFalse(leaves.review_never_ran(got["d"]))
+        for case, (leaf, argv, names) in self._unchanged_rows().items():
+            for site in sites:
+                with self.subTest(table="unchanged", case=case, site=site):
+                    got = self._spawn(site, leaf)
+                    self.assertEqual(got["argv"], [argv])
+                    self.assertIsNone(got["seed"])
+                    self.assertEqual(got["artifact"], "ok\n")
+                    self.assertEqual(got["log"], "")
+                    # When a piece of its argv (each word split on whitespace, no shell
+                    # parsing) names Claude Code, one advisory stderr line: nothing else.
+                    self.assertEqual(got["stderr"].count('set `family = "claude"`'),
+                                     1 if names else 0, got["stderr"])
+        # …and stub-mode leaves never reach the seed: the dispatchers file the offline stub,
+        # whatever the leaf's argv, and no sandbox is even made.
+        stub = LeafConfig(mode="stub", family="claude", argv=["npx", "@anthropic-ai/claude-code"])
+        for site in sites:
+            with self.subTest(table="unchanged", case="stub mode", site=site):
+                got = self._spawn(site, stub, dispatch=True)
+                self.assertEqual((got["argv"], got["kept"]), ([], []))
+                self.assertEqual(assemble.leaf_status(got["artifact"]), "", got["artifact"])
+                self.assertTrue(got["artifact"].rstrip().endswith(assemble.LEAF_COMPLETE_TRAILER))
+
+    def test_the_dispatchers_reach_the_same_refusal(self) -> None:
+        # `run_review` / `run_advisory_leaves` are how a flow reaches the sites; a refused leaf is
+        # filed the same way through them, its §6 row the existing "leaf did not run" one.
+        self._fake_host()
+        for site in ("review", "advisory"):
+            with self.subTest(site=site):
+                got = self._spawn(site, self._leaf(["npx", "@anthropic-ai/claude-code"]),
+                                  dispatch=True)
+                self.assertEqual(got["argv"], [])
+                self.assertEqual(assemble.leaf_status(got["artifact"]),
+                                 assemble.LEAF_STATUS_STARTUP)
+                self.assertTrue(got["settled"])
+                self.assertIn('argv[0] "npx"', got["log"])
+
+    def test_vendor_complement_counts_a_familyless_claude_leaf_as_claude(self) -> None:
+        # No family is claude (round 9): in an allowed shape it is a codex builder's complement,
+        # as `family = "claude"` is (round 10); in none it stays an unknown vendor (#200).
+        (self.d / "loop-telemetry.json").write_text('{"attempts": [{"family": "codex"}]}',
+                                                    encoding="utf-8")
+        self.cfg.advisory_selection = {"mode": "vendor-complement"}
+        codex, bare = {"id": "x", "family": "codex"}, {"id": "y", "argv": ["claude", "-p"]}
+        self.assertEqual(leaves._select_advisory([codex, bare], self.d, self.cfg), [bare])
+        self.assertFalse(leaves.advisory_artifact(self.d, "decorrelation").exists())
+        bare["argv"] = ["my-reviewer"]
+        self.assertEqual(leaves._select_advisory([codex, bare], self.d, self.cfg), [codex])
+
+    def test_what_a_check_leaf_the_harness_does_not_confine_is_seeded(self) -> None:
+        # Not claude's family, no allowed shape. A family of the instance's own with a scope flag
+        # and nothing granted is seeded #935's deny alone (round 10). With a network grant and an
+        # exemption set, one with no scope flag gets the deny alone too, no grant, nothing on, no
+        # flag (round 9), while codex keeps its seed ((g)) and the scoped family the base's
+        # fail-closed one and its flag (round 8). Red on the base for the first two rows, and
+        # for the write failure below.
+        self._fake_host()
+        npx, scope = ["npx", "@anthropic-ai/claude-code", "-p"], ["--setting-sources", "project"]
+        mine = self._leaf(npx, "mine"), {"mine": {"settings_scope_argv": scope}}
+        net, plain = {"network": {"allowLocalBinding": True}}, ["my-reviewer", "--flag"]
+        for (leaf, tables), granted, argv, grants in (
+                (mine, False, npx, {}), ((self._leaf(plain, "other"), {}), True, plain, {}),
+                ((self._leaf(_CODEX_REVIEWER_ARGV, "codex"), {}), True,
+                 [*_CODEX_REVIEWER_ARGV, "--json"], net),
+                (mine, True, [*npx, *scope], {**net, "enabled": True, "excludedCommands": [
+                    "docker *"], "allowUnsandboxedCommands": False, "failIfUnavailable": True})):
+            if granted:
+                self._project_settings({"sandbox": net})
+                self.cfg.leaf_unsandboxed_commands = ["docker *"]
+            for site in ("review", "advisory"):
+                with self.subTest(family=leaf.family, granted=granted, site=site):
+                    got = self._spawn(site, leaf, families=tables)
+                    self.assertEqual(got["argv"], [argv], got["log"])
+                    self.assertIsNotNone(got["seed"], "no seed")
+                    self.assertEqual(self._grants(got["seed"]), {"sandbox": grants})
+                    self.assertIn("Read(//proc/**)", self._deny_rules(got["seed"]))
+        # A deny-only seed that cannot be written: the leaf runs as before, and stderr says what
+        # did not take effect in its own words, not the exemption's (round 10).
+        for site in ("review", "advisory"):
+            got = self._spawn(site, self._leaf(plain, "other"), fault="unwritable")
+            self.assertEqual(got["argv"], [plain])
+            self.assertIn("the credential deny did NOT take effect", got["stderr"])
+
+    def test_a_confined_leaf_carries_the_operators_own_read_denies(self) -> None:
+        # `--setting-sources project` drops the operator's user settings, their read denies
+        # with them, so those are copied into the seed (#936), as written (round 9: spaces
+        # kept). An `allowRead` comes along only inside one of their own denies, reaching
+        # nothing the harness denies with `..` folded AND each link resolved (`~/keys` →
+        # `~/.ssh`). A NUL entry, or one through a loop, is dropped, never raised:
+        # `~/up/../loop/pub` resolves as written (`~/up` → `~/work/deep`), not folded (round 8).
+        # Their env-var denies come along too, the harness's own not twice (round 10). Red on
+        # the base, which seeds a claude leaf with no exemption nothing at all.
+        h = self._fake_host()
+        (h["real"] / ".ssh").mkdir()
+        (h["real"] / "work" / "deep").mkdir(parents=True)
+        (h["real"] / "keys").symlink_to(h["real"] / ".ssh", target_is_directory=True)
+        (h["real"] / "up").symlink_to(h["real"] / "work" / "deep", target_is_directory=True)
+        (h["real"] / "loop").symlink_to(h["real"] / "loop2")
+        (h["real"] / "loop2").symlink_to(h["real"] / "loop")
+        (h["real"] / ".claude" / "settings.json").write_text(json.dumps({
+            "sandbox": {"excludedCommands": ["docker *"], "credentials": {"envVars": [
+                {"name": "PROD_DB_URL", "mode": "deny"}, {"name": "GH_TOKEN", "mode": "deny"},
+                {"name": "MASKED_VAR", "mode": "mask"}]}, "filesystem": {
+                "denyRead": ["~", "/srv/operator-secret", "~/nul\u0000deny", "/srv/example "],
+                "allowRead": ["~/src/../.ssh", "~/keys/pub", "~/work/pub", "~/loop/pub",
+                              "~/up/../loop/pub", "/srv/operator-secret/pub",
+                              "/srv/operator-secret/example ", "~/nul\u0000allow"]}},
+            "permissions": {"allow": ["Bash(*)"], "deny": [
+                "Read(//srv/operator-private/**)", "Read(~/notes.txt)",
+                "Edit(//srv/operator-private/**)", "Read(//srv/nul\u0000rule)"]}}),
+            encoding="utf-8")
+        for site in ("review", "advisory"):
+            with self.subTest(site=site):
+                got = self._spawn(site, self._leaf(_CLAUDE_REVIEWER_ARGV))
+                self.assertEqual(len(got["argv"]), 1, got["log"])     # it ran: nothing raised
+                seed = got["seed"]
+                self.assertIsNotNone(seed, "no seeded policy")
+                filesystem = seed["sandbox"]["filesystem"]
+                for home in (h["link"], h["real"]):                  # their `~`, both spellings
+                    self.assertIn(str(home), filesystem["denyRead"])
+                self.assertIn("/srv/operator-secret", filesystem["denyRead"])
+                self.assertIn("/srv/example ", filesystem["denyRead"])       # as written
+                self.assertNotIn("/srv/example", filesystem["denyRead"])
+                deny = self._deny_rules(seed)
+                self.assertIn("Read(//srv/operator-private/**)", deny)
+                self.assertIn("Read(~/notes.txt)", deny)
+                self.assertNotIn("Edit(//srv/operator-private/**)", deny)   # read denies only
+                self.assertNotIn("excludedCommands", seed["sandbox"])       # nothing else
+                self.assertNotIn("allow", seed["permissions"])
+                self.assertEqual(sorted(filesystem.get("allowRead", [])), sorted([
+                    str(h["link"] / "work" / "pub"), str(h["real"] / "work" / "pub"),
+                    "/srv/operator-secret/pub", "/srv/operator-secret/example "]))
+                self.assertNotIn("\\u0000", json.dumps(seed))
+                env = [e["name"] for e in self._env_entries(seed) if e["mode"] == "deny"]
+                self.assertEqual((env.count("PROD_DB_URL"), env.count("GH_TOKEN")), (1, 1))
+                self.assertNotIn("MASKED_VAR", json.dumps(seed))
+                self.assertIn("NOT carried", got["stderr"])
+                for dropped in ("~/src/../.ssh", "~/keys/pub", "~/loop/pub", "~/up/../loop/pub",
+                                "~/nul\u0000allow", "~/nul\u0000deny"):
+                    self.assertIn(repr(dropped), got["stderr"])
+
+    def test_the_template_other_family_is_known_and_keeps_its_own_table(self) -> None:
+        # copier.yml offers `other`: the generic profile under its own name, no "unknown family"
+        # note, and an instance's own `[families.other]` still applies after `copier update`.
+        buf = io.StringIO()
+        with mock.patch.object(families, "_warned", set()), redirect_stderr(buf):
+            plain = families.resolve("other")
+            tuned = families.resolve("other", {"other": {"grounding_flag": "--include-dirs"}})
+        self.assertEqual(buf.getvalue(), "")
+        self.assertEqual((plain.name, plain.grounding_flag, plain.stream_argv), ("other", "", ()))
+        self.assertEqual(tuned.grounding_flag, "--include-dirs")
 
 class AdvisoryReviewers(unittest.TestCase):
     """Optional advisory reviewer leaves (issue #64): an open, role-distinct set that
@@ -2281,6 +2798,13 @@ class CheckLeafSandboxRefusal(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.cfg = _stub_config(self.tmp)
         self.runs = 0
+        # Every claude Check leaf is seeded since #936, and the seed walks the home: an empty
+        # one, never the host's, in an environment holding neither refused variable.
+        home = self.tmp / "home"
+        home.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {
+            "PATH": os.environ.get("PATH", ""), "HOME": str(home)}, clear=True))
+        self.enterContext(mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(home))))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -2346,7 +2870,8 @@ class CheckLeafSandboxRefusal(unittest.TestCase):
             {"stdout": a.get("stdout", ""), "stderr": a.get("stderr", ""),
              "rc": a.get("rc", 0)} for a in attempts]}), encoding="utf-8")
         leaf = LeafConfig(mode="command", family="claude", interactive=False,
-                          argv=[sys.executable, "-c", self._FAKE_CLAUDE, str(plan)])
+                          argv=_claude_stand_in(self.tmp / f"bin-{n}", self._FAKE_CLAUDE,
+                                                str(plan)))
         self.cfg.reviewer = leaf
         runners = {
             "review": (lambda: leaves._run_review_sandboxed(d, self.cfg),

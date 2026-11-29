@@ -45,7 +45,9 @@ def _cfg(root: Path) -> Config:
         tracker_url="",
         issue_id_example="1",
         builder=LeafConfig(mode="stub"),
-        reviewer=LeafConfig(mode="command"),
+        # codex, taken at its word: a Check leaf with NO family is a claude one, refused in
+        # an argv the harness cannot confine (#936); this suite pins the target, not that.
+        reviewer=LeafConfig(mode="command", family="codex"),
         base_remote="origin",  # own-repo: branch the worktree off origin/<base>
     )
 
@@ -199,7 +201,7 @@ class ReviewerTargetGitWritable(unittest.TestCase):
         leaves._invoke_leaf_resilient = self._fake_reviewer(seen)
         try:
             leaves._run_advisory_sandboxed(
-                self.d, self.cfg, LeafConfig(mode="command"), {"id": "adv"}, "adv")
+                self.d, self.cfg, self.cfg.reviewer, {"id": "adv"}, "adv")
         finally:
             leaves._invoke_leaf_resilient = orig
             self._set_primary_git_writable(True)
