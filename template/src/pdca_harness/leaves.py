@@ -580,6 +580,22 @@ class _MemoryTelemetry:
             pass  # a read-only bundle costs the telemetry, never the leaf
 
 
+def _inherited_env(drop: collections.abc.Iterable[str] = ()) -> dict[str, str]:
+    """This process's environment without the keys named in ``drop``."""
+    gone = frozenset(drop)
+    return {k: v for k, v in os.environ.items() if k not in gone}
+
+
+def _leaf_env(env: dict | None,
+              drop: collections.abc.Iterable[str] = ()) -> dict[str, str] | None:
+    """The environment :func:`_invoke` starts a leaf with, given its ``env`` overlay and
+    its ``drop_env`` set: this process's own without the dropped keys, then ``env`` laid
+    over it. None — the leaf inherits this process's environment unchanged — when neither
+    is given."""
+    drop = tuple(drop)
+    return {**_inherited_env(drop), **(env or {})} if env or drop else None
+
+
 def _invoke(
     leaf: LeafConfig,
     workdir: Path,
@@ -594,6 +610,7 @@ def _invoke(
     memory_log: Path | None = None,
     on_event=None,
     profile: families.FamilyProfile | None = None,
+    drop_env: collections.abc.Iterable[str] = (),
 ) -> None:
     """Run the leaf's configured command in ``workdir``, feeding it ``prompt``.
 
@@ -630,6 +647,12 @@ def _invoke(
 
     ``profile``, when given, drives the spawn instead of ``leaf.family``'s: a Check leaf the
     harness confines passes the BUILT-IN one, so no override adds argv it never read (#936).
+
+    ``drop_env`` names keys the leaf must NOT inherit from this process's environment: an
+    ``env`` overlay can only add or blank a key, never remove one (issue #931). ``env`` is
+    applied after the drop, so a key in both ends up with the overlay's value. A drop set
+    takes effect even when ``env`` is empty or None. Neither given ⇒ the leaf inherits this
+    process's environment unchanged, as before.
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     role_argv, prompt_prefix = _role_injection(cfg, leaf, profile)
@@ -645,7 +668,7 @@ def _invoke(
     cap = _memory_cap_prefix(leaf, cfg)
     argv = cap + argv
     prompt = prompt_prefix + prompt
-    run_env = {**os.environ, **env} if env else None
+    run_env = _leaf_env(env, drop_env)
     if leaf.interactive:
         # The seed may be spilled to a file when it would blow the OS single-argument
         # limit (#313). `finally` so a non-zero exit or a raising spawn still cleans up;
@@ -5704,7 +5727,210 @@ def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None
 # Leaf 5 — Publish (publisher, interactive): the closing STEP of Check.
 # Writes the two contribution artifacts (commit-msg.txt + pr-description.md, the
 # T4 gate's inputs); the deterministic `publish` module does the git/draft-PR.
+#
+# The trust boundary is the accept path (issue #931): the driver, not a model, pushes and
+# opens the PR, and everything this leaf reads is downstream of tracker text and of the
+# builder. So it is not HANDED a forge or git credential that could make a publish real:
+# no `gh` login (not in its environment, not in a config file, not in the OS keyring), no
+# git credential, and no git transport to push or fetch with. Everything else it inherits
+# is left exactly as the parent has it, the model CLI's own login, a cloud's keys and HOME
+# among them. This is a narrowing of default reach, not a sandbox: a deliberate re-point
+# (`unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS`, a config path under HOME) still reaches
+# the operator's login. Nor does it protect the target checkout: local git needs no
+# transport, so the leaf can still write config or hooks into the checkout it is granted,
+# which publish's own later git calls would run (#933). docs/03-plan.md, STOP discipline.
 # ----------------------------------------------------------------------------
+#: Inherited keys the publisher leaf never holds: the SSH agent's; the D-Bus starter's,
+#: whose address can name the session bus :func:`_publisher_scrub_env` cuts off; the forge
+#: tokens a CI job may carry under names outside the prefixes below (GitLab's `GL_TOKEN`
+#: and job token, a GitHub Actions runner's OIDC-request and runtime tokens), which the
+#: reviewer's sandbox denies as well (:data:`_DENIED_ENV_VARS`); and an inherited
+#: `PDCA_TARGET` / `PDCA_WORKTREE`, which the operator's shell may carry and this leaf is
+#: not given.
+_PUBLISHER_DROP_NAMES = frozenset({"SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
+                                   "SSH_ASKPASS_REQUIRE", "DBUS_STARTER_ADDRESS",
+                                   "DBUS_STARTER_BUS_TYPE", "GL_TOKEN", "CI_JOB_TOKEN",
+                                   "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_RUNTIME_TOKEN",
+                                   "PDCA_TARGET", "PDCA_WORKTREE"})
+#: Whole groups it never holds: each forge CLI's settings and tokens, and all of git's.
+#: `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS` could name a credential helper behind the
+#: empty config files, and `GIT_DIR` could re-point a `git -C` call at another repository.
+#: :func:`_publisher_scrub_env` sets back the few it wants set. These two lists are the
+#: whole rule: a key under any other name is never dropped. docs/03-plan.md (STOP
+#: discipline) spells them out for the operator, who reads them to learn why a key
+#: vanished: change the two together.
+_PUBLISHER_DROP_PREFIXES = ("GIT_", "GH_", "GITHUB_", "GITLAB_", "GLAB_", "BITBUCKET_",
+                            "GITEA_", "FORGEJO_")
+#: The oldest git that honours ``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_SYSTEM`` (2.32.0;
+#: ``GIT_CONFIG_COUNT`` came in 2.31.0). An older git ignores them and reads the operator's
+#: ``~/.gitconfig``, credential helper included, so the publisher leaf is not started on
+#: one (:func:`_publisher_git_refusal`).
+_PUBLISHER_MIN_GIT = (2, 32)
+#: The one line ``git --version`` prints, whole: ``git version`` and the version git's build
+#: stamps in. That is MAJOR.MINOR.PATCH, each of one to nine ASCII digits, then any
+#: dot-separated words a release candidate, a dev build or a vendor adds
+#: (``2.53.0.rc1.12.gabcdef0``, ``2.47.1.windows.1``), then at most one note in parentheses
+#: (``2.39.5 (Apple Git-154)``). Anything else (``2.53garbage``, ``2.53``, a second line, a
+#: number of ten digits or more) is a version that can't be read. No git prints a longer
+#: number, and the bound keeps each one far under the digit limit Python's ``int()`` has
+#: (4,300 by default, 640 at the lowest it can be set): past it ``int()`` raises, and
+#: publish would crash instead of refusing.
+_GIT_VERSION_LINE = re.compile(
+    r"git version ([0-9]{1,9})\.([0-9]{1,9})\.[0-9]{1,9}"
+    r"(?:\.[0-9A-Za-z]+)*(?: \([^()\n]+\))?")
+#: The extensions cmd.exe tries for a bare command name when Windows has no ``PATHEXT``.
+_CMD_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def _publisher_drop_keys() -> tuple[str, ...]:
+    """The inherited keys a publisher leaf must not hold: each one named in
+    :data:`_PUBLISHER_DROP_NAMES` or under :data:`_PUBLISHER_DROP_PREFIXES`, and nothing
+    else.
+
+    A name is all there is to go on, so this narrows what the leaf is handed rather than
+    proving it clean: a forge token under a name in neither list
+    (``HOMEBREW_GITHUB_API_TOKEN``) still reaches it, and so does every credential that is
+    not the forge's or git's — the model CLI's own login among them, which the leaf needs.
+    """
+    return tuple(name for name in os.environ
+                 if name in _PUBLISHER_DROP_NAMES
+                 or name.startswith(_PUBLISHER_DROP_PREFIXES))
+
+
+def _publisher_scrub_env(scratch: Path) -> dict[str, str]:
+    """The keys that point the publisher's ``gh``, ``glab`` and ``git`` away from the
+    operator's login and config, backed by empty directories and an empty file under
+    ``scratch``. Set over the drop (:func:`_publisher_drop_keys`), so they are the only
+    ``GIT_*`` / ``GH_*`` / ``GLAB_*`` keys the leaf holds."""
+    gh_config = scratch / "gh-config"
+    gh_config.mkdir()
+    glab_config = scratch / "glab-config"
+    glab_config.mkdir()
+    git_config = scratch / "gitconfig-empty"
+    git_config.touch()
+    return {
+        # A session bus that does not exist. With no token in its environment or config,
+        # gh (and glab) asks the OS keyring — the Secret Service on the session bus —
+        # which is where `gh auth login` keeps the token on most Linux desktops. Every
+        # D-Bus client takes this address first and never falls back, so nothing in the
+        # leaf reaches the operator's bus. Dropping the key is not enough: gh then finds
+        # /run/user/<uid>/bus by itself, whatever XDG_RUNTIME_DIR says.
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={scratch / 'no-session-bus'}",
+        "GH_CONFIG_DIR": str(gh_config),
+        "GLAB_CONFIG_DIR": str(glab_config),
+        "GIT_CONFIG_GLOBAL": str(git_config),
+        "GIT_CONFIG_SYSTEM": str(git_config),
+        "GIT_CONFIG_COUNT": "0",
+        "GIT_SSH_COMMAND": "false",
+        "GIT_ASKPASS": "false",
+        "GIT_TERMINAL_PROMPT": "0",
+        # An empty allow-list, so git refuses every transport by name. Not the network:
+        # git's HTTP layer reads $HOME/.netrc itself, with no config to turn that off, and
+        # HOME stays (the model CLI's own login lives there). Not `file`: a local path is a
+        # transport too, so `git push <path> …` cannot write refs into another repository
+        # on this disk. And no remote helper under any name (`ext::<command>`,
+        # `<name>::<address>`, a URL scheme git does not know, `remote.<name>.vcs`), so an
+        # installed helper with a login of its own is out of reach as well. Not "none":
+        # git reads the list as names and would look up a helper called `none`. The one
+        # name an empty list lets through is the empty one (`::<address>`), for which git
+        # runs `git-remote-`; git ships no such program, and one the leaf writes there is
+        # its own code, handed nothing by git. Reading the granted checkout (log, diff,
+        # blame, show) is local git and uses no transport. Local writes need none either,
+        # so this does NOT protect the checkout from `git -C <checkout> config …` or a
+        # planted hook (#933).
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+
+
+def _publisher_gits(env: dict[str, str] | None, cwd: str) -> list[str]:
+    """Each program the publisher leaf's shell may run for a bare ``git``: for each way a
+    shell looks that name up on the leaf's PATH, the first match, none listed twice.
+    ``env`` and ``cwd`` are as for :func:`_publisher_git_refusal`; a relative or empty PATH
+    entry is read against ``cwd``, as the leaf's own lookup reads it.
+
+    A POSIX shell takes the first file named ``git``, as exec does. Windows has two other
+    lookups: cmd and PowerShell take the first ``git`` plus an extension from ``PATHEXT``,
+    tried in its order (``git.exe``, ``git.cmd``), and Git Bash, the shell Claude Code runs
+    commands in there, takes the first ``git`` or ``git.exe``. Which shell the leaf gets is
+    up to its CLI, so the git each lookup finds is asked. This keys on the environment's
+    ``PATHEXT``, which Windows always sets (cmd's own default stands in if it is unset),
+    rather than on ``os.name``: a Cygwin or MSYS2 Python calls itself POSIX and still runs
+    Windows' ``git.exe`` for ``git``. Without a ``PATHEXT`` no shell runs a ``git.exe`` for
+    ``git``, so none is asked. That matters under WSL, which puts Windows' own ``git.exe``
+    on the PATH: refusing over it (old, or not runnable with interop off) would stop
+    publish for a git the leaf never runs. The tests drive the Windows lookups on a POSIX
+    host by handing the leaf a Windows ``PATHEXT``; the two ``os.name == "nt"`` branches
+    have no native Windows run behind them (docs/03-plan.md lists that residual)."""
+    dirs = [os.path.join(cwd, entry) for entry in os.get_exec_path(env)]
+    pathext = ((os.environ if env is None else env).get("PATHEXT")
+               or (_CMD_PATHEXT if os.name == "nt" else ""))
+    exts = [ext for ext in pathext.split(";") if ext]
+    lookups = [] if os.name == "nt" else [("git",)]
+    if exts:
+        # Windows ignores case, and PATHEXT spells `.EXE` where the file is `git.exe`: try
+        # both spellings, so a case-sensitive file system matches as well.
+        lookups += [tuple(dict.fromkeys(f"git{c}" for ext in exts
+                                        for c in (ext.lower(), ext))),
+                    ("git", "git.exe")]
+
+    def first(names: tuple[str, ...]) -> str | None:
+        for found in (os.path.join(d, name) for d in dirs for name in names):
+            if (os.path.exists(found) and os.access(found, os.X_OK)
+                    and not os.path.isdir(found)):
+                return found
+        return None
+
+    return list(dict.fromkeys(git for git in map(first, lookups) if git))
+
+
+def _publisher_git_refusal(env: dict[str, str] | None, cwd: Path) -> str | None:
+    """Why the publisher leaf must not start with the git it would run, or None when it
+    may. ``env`` is the whole environment the leaf starts with (:func:`_leaf_env`: the
+    drop, the scrub keys and the handoff keys included; None is this process's own, as the
+    leaf inherits it then) and ``cwd`` the directory it starts in. Its git is what the
+    leaf's shell runs for a bare ``git`` on that PATH — on Windows, ``git.exe`` and its kin
+    (:func:`_publisher_gits`) — and each one is asked for its version there, with that
+    environment: a wrapper or a version manager's shim (asdf, mise) that picks the git by
+    its directory or by its environment answers as it will answer the leaf. What this
+    cannot see is a change the leaf's own CLI makes for the shell it runs commands in (a
+    PATH rebuilt from the operator's shell profile, a variable of its own): a git reached
+    only that way is not asked.
+
+    A git older than 2.32 ignores ``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_SYSTEM``, so it
+    would still read the operator's ``~/.gitconfig`` — and ``git credential fill`` would
+    reach the credential helper named there. Fails closed: a ``git --version`` that fails,
+    or that prints anything but git's own one line (:data:`_GIT_VERSION_LINE`), counts as
+    too old. No git at all is fine: there is no git to reach a helper with."""
+    base = os.path.abspath(cwd)
+    for git in _publisher_gits(env, base):
+        try:
+            ran = subprocess.run([git, "--version"], cwd=base, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 errors="replace", timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            said = f"could not be asked its version ({exc})"
+        else:
+            out = ran.stdout.removesuffix("\n")
+            line = _GIT_VERSION_LINE.fullmatch(out)
+            if (ran.returncode == 0 and line
+                    and (int(line[1]), int(line[2])) >= _PUBLISHER_MIN_GIT):
+                continue
+            shown = repr(out if len(out) <= 80 else out[:80] + "...")
+            if ran.returncode != 0:
+                said = f"--version failed (exit {ran.returncode})"
+            elif not out:
+                said = "--version printed nothing"
+            elif not line:
+                said = f"reports {shown}, which is not a version git prints"
+            else:
+                said = f"reports {shown}"
+        return (f"{git} {said}. A git before {'.'.join(map(str, _PUBLISHER_MIN_GIT))} "
+                "ignores GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM, so the leaf's git would "
+                "still read your ~/.gitconfig and reach the credential helper it names, and "
+                "a version that can't be read counts as older")
+    return None
+
+
 def run_publish(d: Path, cfg: Config) -> None:
     if cfg.publisher.mode == "command":
         # A non-claude publisher has no PreToolUse STOP hook, so give it the same `gh` PATH
@@ -5713,16 +5939,38 @@ def run_publish(d: Path, cfg: Config) -> None:
         # a no-op for claude, whose native hook already enforces this).
         profile = families.resolve(cfg.publisher.family, cfg.families)
         env = None if profile.native_guard else guard.shim_env(cfg, None)
+        drop = _publisher_drop_keys()
+        workdir = cfg.root
         # Exit contract (#331), merged over the gh-shim env: when the session ends,
         # handoff.session reports a missing or lint-failing contribution artifact
         # (existence + the instance's deterministic lint) to the human (#534).
-        with handoff.session(cfg, "publisher", [d]) as henv:
-            merged = {**(env or {}), **henv}
+        with handoff.session(cfg, "publisher", [d]) as henv, \
+                tempfile.TemporaryDirectory(prefix="pdca-publish-env-",
+                                            ignore_cleanup_errors=True) as tmp:
+            # No forge or git credential and no git transport (#931): the inherited
+            # forge/git keys are dropped and gh / glab / git are pointed at empty config.
+            # The drop is passed on its own, so it holds even when henv is {} (handoff
+            # could not register its state file) and there is no shim env.
+            merged = {**(env or {}), **henv, **_publisher_scrub_env(Path(tmp))}
+            # The scrub points git at empty config files, which an old git ignores. On
+            # one, the leaf is not started at all (#931, fail closed): `publish` then
+            # stops with the two texts missing, as when the leaf writes none, and the human
+            # can write them and publish again. The git checked is each one the leaf's
+            # shell would run for `git`, asked from `workdir` with the environment the leaf
+            # starts with: _leaf_env is what _invoke builds the spawn's environment with,
+            # here given the same overlay and drop, and nothing in between changes this
+            # process's own.
+            refusal = _publisher_git_refusal(_leaf_env(merged, drop), workdir)
+            if refusal:
+                print(f"leaves: the publisher leaf is not started: {refusal}. Upgrade git, "
+                      f"or write {d / 'commit-msg.txt'} and {d / 'pr-description.md'} "
+                      "yourself and publish again.", file=sys.stderr)
+                return
             # The publisher is told to read the target checkout, and the deterministic
             # half of publish already runs git against that very tree
             # (publish.py:439-448) — admit it (#494) instead of asking the human.
-            _invoke(cfg.publisher, cfg.root, _publish_prompt(d, cfg),
-                    env=merged or None, cfg=cfg,
+            _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg),
+                    env=merged, cfg=cfg, drop_env=drop,
                     extra_argv=_bundle_grant([d], cfg, profile))
         return
     _stub_publish(d, cfg)
@@ -5765,7 +6013,9 @@ def _publish_prompt(d: Path, cfg: Config) -> str:
         f"{d}, following the project's contributor rules (docs/INTEGRATION.md §4). "
         f"Target: {target}. Read {d}/brief.md + {d}/build-notes.md + {d}/patch.diff for "
         "content; cite the target source with `git -C <checkout>` (never `cd <checkout> "
-        f"&& git`). Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
+        "&& git`). `gh` is not authenticated in this session, and git has no credential "
+        "and no transport (it cannot fetch or push, not even to a local path), by design. "
+        f"Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
         "description must include …' (or commit-scoped) note into the artifact you write "
         "before drafting; a 'tracker-comment must include …' item is NOT yours (you write "
         "only commit-msg.txt + pr-description.md) — leave it (#177).\n"
