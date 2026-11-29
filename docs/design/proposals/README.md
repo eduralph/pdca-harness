@@ -23,6 +23,7 @@ is filed here as a proposal; its acceptance produces an ADR.
 | [0003](draft/0003-bug-track.md) | Bug track — implementation plan | draft | [#850](https://github.com/eduralph/pdca-harness/issues/850) |
 | [0004](draft/0004-act-architecture-review.md) | Act architecture review — a second Act leaf fed by a deterministic collector | draft | [#904](https://github.com/eduralph/pdca-harness/issues/904) |
 | [0005](draft/0005-disposable-job-vm.md) | Bug-track jobs run in disposable job VMs on a dedicated host | draft | [#969](https://github.com/eduralph/pdca-harness/issues/969) |
+| [0006](draft/0006-least-privilege-agent-identity.md) | Least-privilege identity for the agents | draft | [#960](https://github.com/eduralph/pdca-harness/issues/960) |
 
 ## Decisions taken at acceptance
 
