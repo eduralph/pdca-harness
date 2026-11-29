@@ -609,6 +609,7 @@ def _invoke(
     cfg: Config | None = None,
     memory_log: Path | None = None,
     on_event=None,
+    profile: families.FamilyProfile | None = None,
     drop_env: collections.abc.Iterable[str] = (),
 ) -> None:
     """Run the leaf's configured command in ``workdir``, feeding it ``prompt``.
@@ -644,13 +645,16 @@ def _invoke(
     view a caller gets of what happened inside a run that exited 0. Ignored when the
     run has no stream (``stream_json`` off, a stream-less family, an interactive leaf).
 
+    ``profile``, when given, drives the spawn instead of ``leaf.family``'s: a Check leaf the
+    harness confines passes the BUILT-IN one, so no override adds argv it never read (#936).
+
     ``drop_env`` names keys the leaf must NOT inherit from this process's environment: an
     ``env`` overlay can only add or blank a key, never remove one (issue #931). ``env`` is
     applied after the drop, so a key in both ends up with the overlay's value. A drop set
     takes effect even when ``env`` is empty or None. Neither given ⇒ the leaf inherits this
     process's environment unchanged, as before.
     """
-    profile = families.resolve(leaf.family, cfg.families if cfg else None)
+    profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     role_argv, prompt_prefix = _role_injection(cfg, leaf, profile)
     argv = list(leaf.argv) + role_argv
     argv += _mapped_argv(leaf, profile, argv)
@@ -3619,8 +3623,327 @@ def _deny_credentials(policy: dict) -> dict:
     return policy
 
 
+def _user_scope_paths(entry: str, config: Path, homes: list[Path]) -> list[str]:
+    """A ``sandbox.filesystem`` path from the user settings in ``config``, absolute, as the CLI
+    reads it there: ``/x`` and ``//x`` absolute, ``~/x`` under each of ``homes``, anything else
+    under ``config``. The operator's part stays as written, so a pattern stays one."""
+    if entry.startswith("/"):
+        return ["/" + entry.lstrip("/")]
+    if entry == "~" or entry.startswith("~/"):
+        bases, rest = [s for home in homes for s in _spellings(home)], entry[2:]
+    else:
+        bases, rest = _spellings(config), entry
+    return list(dict.fromkeys((_rule_path(base).rstrip("/") + (f"/{rest}" if rest else ""))
+                              or "/" for base in bases))
+
+
+def _user_scope_read_rules(content: str, config: Path) -> list[str]:
+    """A user ``Read(content)`` deny, written to mean the same in the project scope: only
+    ``/x`` (relative to the settings file's own scope) is made absolute under ``config``."""
+    if content.startswith("/") and not content.startswith("//"):
+        return [f"Read(/{_rule_path(s).rstrip('/')}{content})" for s in _spellings(config)]
+    return [f"Read({content})"]
+
+
+def _meets(written: str, path: str) -> bool:
+    """Whether ``path`` is at, under or above what a rule for ``written`` names."""
+    rule, parts = written.rstrip("/").split("/"), path.rstrip("/").split("/")
+    n = min(len(rule), len(parts))
+    return _reaches("/".join(rule[:n]), "/".join(parts[:n]))
+
+
+def _allow_spellings(path: str) -> list[str]:
+    """Each spelling an ``allowRead`` path may apply under: as written, ``..`` folded, and
+    through each link on the way (:func:`_spellings_along`), each folded again."""
+    folded = os.path.normpath(path)
+    found = [path, folded, *_spellings_along(Path(path)), *_spellings_along(Path(folded))]
+    return list(dict.fromkeys([*found, *(os.path.normpath(s) for s in found)]))
+
+
+def _resolves(path: str) -> bool:
+    """Whether every link on ``path`` can be followed: no loop, no dir it cannot search (a
+    part that does not exist ends the walk)."""
+    try:
+        os.path.realpath(path, strict=True)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _operator_denies(homes: list[Path], harness: list[str]) -> tuple[list[str], ...]:
+    """The operator's OWN denies from each Claude Code config dir's ``settings.json`` (#936),
+    as ``(denyRead paths, Read rules, allowRead paths, envVars names)``. ``--setting-sources
+    project`` drops them, and they only take away, so a confined leaf's seed carries them.
+
+    An ``allowRead`` gives reading back inside a denied region, so one is carried only when it
+    is no pattern, lies under a ``denyRead`` of the same file with ``..`` folded, and in each
+    spelling (:func:`_allow_spellings`) every link resolves and it meets nothing the harness
+    denies (``harness``). A NUL entry is dropped too; each drop is named on stderr.
+    Best-effort: a file it cannot read costs these extras, never the harness's policy."""
+    paths: list[str] = []
+    rules: list[str] = []
+    allows: list[str] = []
+    names: list[str] = []
+    dropped: list[str] = []
+    for config in _claude_config_dirs(homes):
+        src = config / "settings.json"
+        try:
+            if not src.is_file():
+                continue
+            settings = json.loads(src.read_text(encoding="utf-8"))
+            box = settings.get("sandbox") or {}
+            filesystem = box.get("filesystem") or {}
+            deny_read, allow_read = filesystem.get("denyRead"), filesystem.get("allowRead")
+            env_vars = (box.get("credentials") or {}).get("envVars")
+            deny = (settings.get("permissions") or {}).get("deny")
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            print(f"leaves: could not read your own denies from {src} ({exc}); the leaf runs "
+                  "under the harness's alone", file=sys.stderr)
+            continue
+        own: list[str] = []
+        # Each entry AS WRITTEN, whitespace and all: `example ` is not `example` (round 9).
+        for entry in deny_read if isinstance(deny_read, list) else []:
+            if not isinstance(entry, str) or not entry:
+                continue
+            if "\0" in entry:
+                dropped.append(f"denyRead {entry!r}")
+                continue
+            own += _user_scope_paths(entry, config, homes)
+        paths += own
+        anchors: list[str] = []
+        for path in own:
+            with contextlib.suppress(ValueError):   # a path no disk can hold anchors nothing
+                if not _PATH_GLOB.search(path):
+                    anchors += [os.path.normpath(s) for s in _spellings(Path(path))]
+        for entry in allow_read if isinstance(allow_read, list) else []:
+            if not isinstance(entry, str) or not entry:
+                continue
+            for given in _user_scope_paths(entry, config, homes):
+                folded = os.path.normpath(given)
+                try:   # every spelling, the folded one the seed is written with among them
+                    spellings = _allow_spellings(given)
+                    carried = (not _PATH_GLOB.search(given) and _at_or_under(folded, anchors)
+                               and all(_resolves(spelling) for spelling in spellings)
+                               and not any(_meets(denied, spelling) for denied in harness
+                                           for spelling in spellings))
+                except ValueError:   # a path no disk can hold: it gives nothing back to carry
+                    carried = False
+                if carried:
+                    allows.append(folded)
+                else:
+                    dropped.append(f"allowRead {entry!r} ({given!r})")
+        for rule in deny if isinstance(deny, list) else []:
+            if not isinstance(rule, str) or not (m := re.fullmatch(r"Read\((.+)\)", rule.strip())):
+                continue
+            if "\0" in rule:
+                dropped.append(f"deny {rule!r}")
+                continue
+            rules += _user_scope_read_rules(m.group(1), config)
+        for var in env_vars if isinstance(env_vars, list) else []:   # unset for its commands
+            if isinstance(var, dict) and var.get("mode") == "deny" and isinstance(
+                    var.get("name"), str) and var["name"]:
+                names.append(var["name"])
+    if dropped:
+        print("leaves: from your user settings, "
+              f"{', '.join(dict.fromkeys(dropped))} NOT carried into the leaf's policy (a NUL, "
+              "or an allowRead that is a pattern, lies outside your own denyRead, passes a link "
+              "that cannot be followed or reaches a location the harness denies)",
+              file=sys.stderr)
+    return paths, rules, allows, names
+
+
+def _carry_operator_denies(policy: dict) -> dict:
+    """Add the operator's own denies (:func:`_operator_denies`) to a seeded policy beside the
+    harness's (:func:`_deny_credentials`), in place."""
+    box = policy["sandbox"]
+    filesystem = box["filesystem"]
+    paths, rules, allows, names = _operator_denies(_credential_homes(), filesystem["denyRead"])
+    filesystem["denyRead"] = list(dict.fromkeys(filesystem["denyRead"] + paths))
+    if allows:
+        filesystem["allowRead"] = list(dict.fromkeys(allows))
+    env = box["credentials"]["envVars"]
+    have = {var["name"] for var in env}
+    env += [{"name": name, "mode": "deny"} for name in dict.fromkeys(names) if name not in have]
+    permissions = policy["permissions"]
+    permissions["deny"] = list(dict.fromkeys(permissions["deny"] + rules))   # the harness's first
+    return policy
+
+
+# ---- #936: which Check leaves the harness confines -------------------------------------------
+# A confined leaf's flag is LITERAL, never a profile's `settings_scope_argv`, which an override
+# can empty or widen to `user,…` (the operator's settings would load beside the policy).
+_CLAUDE_SCOPE_ARGV = ("--setting-sources", "project")
+# Taken at their WORD, argv unread: codex keeps its own `--sandbox` (#981), gemini gets no
+# harness confinement (#982). A Check leaf with NO family is a claude one (round-9 sign-off).
+_NOT_CLAUDE_FAMILIES = frozenset({"codex", "gemini"})
+# The ALLOW-LIST (docs 05, "The leaf sandbox"). A Check leaf's CONFIGURED argv is confined
+# only when it is, word by word, S1 `claude` or S2 `node` + Claude Code's `cli.js` (each a bare
+# name or an absolute path: a relative one runs what the tree under review holds), or S3
+# either behind a bare `env` (no option, no `NAME=value`), then only the options below.
+# Anything else fails closed. The harness's own flags follow, each opening with an option.
+_CLAUDE_CLI_JS = "/@anthropic-ai/claude-code/cli.js"
+_CLAUDE_FLAGS = frozenset({"-p", "--print", "--verbose"})            # take no value
+_CLAUDE_VALUE_OPTIONS = frozenset({                                   # `--opt V` / `--opt=V`
+    "--agent", "--permission-mode", "--model", "--effort", "--output-format", "--max-turns",
+    "--append-system-prompt"})
+_CLAUDE_LIST_OPTIONS = frozenset({            # `--opt V…` (one or more), or `--opt=V` (one)
+    "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"})
+# Leaf keys the harness appends as argv words of their own: a `-` value would be an option.
+_LEAF_VALUE_KEYS = ("model", "effort", "agent")
+# The flow environment a confined leaf is refused under. Only the NAME is ever reported.
+_REFUSED_ENV = {
+    "CLAUDE_CODE_RESTRICTED": "which stops Claude Code loading the seeded project settings",
+    "NODE_OPTIONS": "which hands node options the harness does not read (any value: a list of "
+                    "safe ones would be a denylist)",
+}
+
+
+class _LeafNotSpawned(Exception):
+    """A Check leaf the harness will not spawn (#936); the message says why."""
+
+
+class _Confinement(NamedTuple):
+    """The spawn's one reading of a Check leaf (:func:`_check_leaf_confinement`)."""
+    confined: bool                    # always seeded, `_CLAUDE_SCOPE_ARGV`, `profile` pinned
+    profile: families.FamilyProfile   # what drives the spawn (`_invoke`'s ``profile``)
+    deny_always: bool = False         # seeded #935's deny even when nothing is granted
+
+
+def _quoted(word: str) -> str:
+    """An argv word as a refusal names it: quoted, a control character escaped, and unable to
+    pose as a status marker the harness reads back."""
+    return json.dumps(word, ensure_ascii=False).replace("<!--", "<! --")
+
+
+def _not_allowed(words: list[str], i: int) -> str:
+    return (f"argv[{i}] {_quoted(words[i])} is not part of a command the harness can confine: "
+            "it confines only `claude`, or `node` running Claude Code's `cli.js` (each a bare "
+            "name or an absolute path), or either behind a bare `env`, then only the options "
+            "docs 05 lists")
+
+
+def _missing_value(option: str) -> str:
+    return (f"the option {_quoted(option)} is missing its value: nothing follows it, or what "
+            "does is empty or opens with `-`, which makes it an option, not a value")
+
+
+def _value(word: str) -> bool:
+    return bool(word) and not word.startswith("-")
+
+
+def _unconfinable_argv(words: list[str]) -> str:
+    """Why ``words``, a Check leaf's CONFIGURED argv, is none of the allowed shapes, or ``""``
+    when it is one. Word by word, no shell parsing; the first word that does not fit is named,
+    with its index."""
+    if not words:
+        return "its configured argv is empty, so it names no command the harness can confine"
+    i = 0
+    if words[0] == "env":                            # S3: a bare `env`, then S1 or S2
+        if len(words) == 1 or words[1].startswith("-") or "=" in words[1]:
+            return _not_allowed(words, min(1, len(words) - 1))
+        i = 1
+    entry, script = words[i], (words[i + 1] if i + 1 < len(words) else "")
+    if "/" in entry and not entry.startswith("/"):   # relative: from the tree under review
+        return _not_allowed(words, i)
+    if os.path.basename(entry) == "claude":          # S1
+        i += 1
+    elif os.path.basename(entry) == "node":          # S2
+        if not (script.startswith("/") and script.endswith(_CLAUDE_CLI_JS)):
+            return _not_allowed(words, i + 1 if script else i)
+        i += 2
+    else:
+        return _not_allowed(words, i)
+    while i < len(words):
+        word = words[i]
+        name, eq, value = word.partition("=") if word.startswith("--") else (word, "", "")
+        if word in _CLAUDE_FLAGS:
+            i += 1
+        elif name not in _CLAUDE_VALUE_OPTIONS | _CLAUDE_LIST_OPTIONS:
+            return _not_allowed(words, i)            # an unlisted option, `--`, a positional
+        elif eq:                                     # `--opt=V`: one value, in the word itself
+            if not _value(value):
+                return _missing_value(name)
+            i += 1
+        elif i + 1 == len(words) or not _value(words[i + 1]):
+            return _missing_value(word)
+        else:
+            i += 2
+            while name in _CLAUDE_LIST_OPTIONS and i < len(words) and _value(words[i]):
+                i += 1                               # a list option's further values
+    return ""
+
+
+def _unconfinable_env(environ) -> str:
+    """Why the flow's environment would keep a confined leaf from the seeded policy
+    (:data:`_REFUSED_ENV`), or ``""``. Names the variable, never its value."""
+    for name, why in _REFUSED_ENV.items():
+        if environ.get(name):
+            return f"the flow's environment sets `{name}`, {why}; unset it for the flow"
+    return ""
+
+
+def _names_claude_code(argv: list[str]) -> bool:
+    """Whether a piece of ``argv`` (each word split on whitespace, no shell parsing) has
+    basename ``claude`` or names Claude Code's npm package. It decides one warning only."""
+    return any(os.path.basename(piece) == "claude" or "@anthropic-ai/claude-code" in piece
+               for word in argv for piece in str(word).split())
+
+
+def _note_ignored_overrides(family: str, table: dict, pinned: families.FamilyProfile) -> None:
+    """One stderr line naming each profile field ``[families.<family>]`` (``table``) sets, to
+    the built-in's own value or not: a confined leaf ignores them all."""
+    ignored = [key for key in table if key in vars(pinned) and key != "name"]
+    if ignored:
+        print(f"leaves: [families.{family}] {', '.join(ignored)} ignored for this Check "
+              "leaf: the harness confines it to its seeded sandbox policy, so it runs on the "
+              f"built-in {pinned.name} profile"
+              + ("" if pinned.name == "claude" else ", with no Claude Code flags of its own (set "
+                 "`family = \"claude\"` to run on claude's)") + " (#936)", file=sys.stderr)
+
+
+def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
+    """Whether the harness confines this Check reviewer or advisory (#936): the ONE reading of
+    the leaf that decides its seed, its scope flag and the profile it spawns with.
+
+    * ``claude``, or no family: confined on the built-in claude profile when its configured
+      argv is an allowed shape (:func:`_unconfinable_argv`); otherwise :class:`_LeafNotSpawned`
+      names the word. An unlisted launcher or option is refused by design.
+    * codex and gemini (:data:`_NOT_CLAUDE_FAMILIES`): taken at their word, seeded as before.
+    * any other family: confined in an allowed shape, on the built-in generic profile;
+      otherwise run as before, but always seeded #935's deny (``deny_always``).
+
+    An unconfined leaf whose argv names Claude Code gets one stderr warning, nothing more. A
+    confined one is still refused for a leaf value opening with ``-`` (:data:`_LEAF_VALUE_KEYS`)
+    or a refused flow variable (:func:`_unconfinable_env`). It spawns on the BUILT-IN profile:
+    every profile field that adds argv can be overridden, and lands after the argv read here."""
+    resolved = cfg.profile(leaf)
+    key = (leaf.family or "").strip().lower() or "claude"   # none: a claude one, its table too
+    argv = [str(word) for word in leaf.argv]
+    at_its_word = key in _NOT_CLAUDE_FAMILIES
+    why = "" if at_its_word else _unconfinable_argv(argv)
+    if why and key == "claude":
+        raise _LeafNotSpawned(why)
+    if at_its_word or why:
+        if _names_claude_code(argv):
+            print("leaves: this Check leaf's command names Claude Code, but the harness does "
+                  "not confine it to the seeded sandbox policy: set `family = \"claude\"` on it "
+                  "(docs 05, the leaf sandbox)", file=sys.stderr)
+        return _Confinement(False, resolved, deny_always=not at_its_word)
+    for name in _LEAF_VALUE_KEYS:
+        if str(getattr(leaf, name, "") or "").startswith("-"):
+            raise _LeafNotSpawned(f"its `{name}` key opens with `-`, so the harness would hand "
+                                  "Claude Code an option where it passes that key's value")
+    if why := _unconfinable_env(os.environ):
+        raise _LeafNotSpawned(why)
+    pinned = families.BUILTIN["claude" if key == "claude" else "generic"]
+    _note_ignored_overrides(key, cfg.families.get(key) or {}, pinned)
+    return _Confinement(True, pinned)
+
+
 def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
-                  seeded: bool) -> list[str]:
+                  seeded: bool, confined: bool = False) -> list[str]:
     """Every sandbox flag this leaf's family needs, for the grants the instance opted into.
 
     ``seeded`` gates ONLY the claude confinement flag, never the codex network grant. The
@@ -3651,16 +3974,18 @@ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
     claude deliberately takes no ``network_argv``: it scopes network by DOMAIN instead
     (``allowedDomains``, #277), which is strictly better where it exists.
     """
-    argv = _settings_scope_argv(cfg, profile) if seeded else []
+    argv = _settings_scope_argv(cfg, profile, confined=confined) if seeded else []
     if cfg.leaf_network_access and profile.network_argv:
         argv += list(profile.network_argv)
     return argv
 
 
-def _settings_scope_argv(cfg: Config, profile: families.FamilyProfile) -> list[str]:
+def _settings_scope_argv(cfg: Config, profile: families.FamilyProfile, *,
+                         confined: bool = False) -> list[str]:
     """Flags confining the leaf to the settings the harness SEEDS — nothing of the operator's.
 
-    Only when an exemption is granted, and only for a family that has such a flag (claude:
+    A Check leaf the harness confines (#936) ALWAYS gets :data:`_CLAUDE_SCOPE_ARGV`; any other
+    only when an exemption is granted, and only for a family that has such a flag (claude:
     ``--setting-sources project``). Without it the seeded ``sandbox.excludedCommands`` is a
     floor rather than a ceiling: array settings CONCATENATE across scopes and the union is
     monotonic, so the operator's own ``~/.claude/settings.json`` exemptions merge into the
@@ -3671,13 +3996,15 @@ def _settings_scope_argv(cfg: Config, profile: families.FamilyProfile) -> list[s
     **auth** lives there (``apiKeyHelper``, ``env.ANTHROPIC_API_KEY``) must move it into the
     environment. That fails loudly at leaf start — and now lands in ``check-*.error.log``.
     """
+    if confined:
+        return list(_CLAUDE_SCOPE_ARGV)
     if cfg.leaf_unsandboxed_commands and profile.settings_scope_argv:
         return list(profile.settings_scope_argv)
     return []
 
 
-def _seed_sandbox_settings(cfg: Config, sandbox: Path,
-                           profile: families.FamilyProfile) -> bool:
+def _seed_sandbox_settings(cfg: Config, sandbox: Path, profile: families.FamilyProfile, *,
+                           confined: bool = False, deny_always: bool = False) -> bool:
     """Carry the sandbox capabilities a Check needs into the leaf sandbox (#261, #277).
 
     Claude Code loads **project** settings from ``.claude/settings.json`` relative to the
@@ -3723,15 +4050,16 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
     ``sandbox.filesystem.denyRead``, ``sandbox.credentials.envVars`` and ``permissions.deny``
     ``Read(...)`` rules. Those ``Read`` rules are the only ``permissions`` the seed writes, and
     they are deny-only — they narrow the leaf, never widen it — so the allow-list rule above
-    still holds for every grant. The deny rides BESIDE the grants; it changes nothing about
-    WHEN a file is written. Its ``sandbox`` blocks bind wherever the sandbox runs: an
+    still holds for every grant. Its ``sandbox`` blocks bind wherever the sandbox runs: an
     exemption seed turns it on (below), while a network-only seed leaves ``enabled`` to the
     operator's own scope. The ``Read`` rules bind the model's Read tool either way.
 
     Each key is **value-filtered**, so a present-but-empty grant seeds nothing: that is how a
     grant stays OFF by default (the shipped ``allowedDomains: []`` documents the knob without
-    enabling it). Nothing granted at all ⇒ no file written, so an instance that configures no
-    sandbox is unaffected.
+    enabling it). Nothing granted at all ⇒ no file written, unless the leaf is ``confined``
+    (#936, :func:`_check_leaf_confinement`: ALWAYS seeded, the sandbox on and fail-closed, the
+    operator's own denies carried, and NOT spawned when that fails) or ``deny_always`` (the
+    deny alone; a network grant only for a family with a scope flag).
 
     The two sources are **independent**. The network grants are the project's, read from its
     ``.claude/settings.json`` best-effort; the command exemptions are the harness's, read from
@@ -3753,8 +4081,9 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
 
     # The NETWORK grants are the project's (claude reads them from its own settings.json), so
     # they are read from there — best-effort. An absent or unparseable file means no network
-    # grant, and nothing more: it must not suppress the harness-owned exemptions below.
-    if src.is_file():
+    # grant, and nothing more: it must not suppress the harness-owned exemptions below. A
+    # deny-only seed is granted none (#936).
+    if src.is_file() and not (deny_always and not profile.settings_scope_argv):
         try:
             settings = json.loads(src.read_text(encoding="utf-8"))
             network = (settings.get("sandbox") or {}).get("network") or {}
@@ -3802,7 +4131,15 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
     # under a boundary this file, docs 05 and pdca.toml all claim it has. It fails loudly, and
     # the tail lands in the bundle's `*.error.log` (#280/#286) instead of scrollback. `pdca
     # doctor` catches the same gap BEFORE a run; this catches the operator who skipped it.
-    if cfg.leaf_unsandboxed_commands:
+    #
+    # A confined Check leaf gets them ALWAYS, exemption or not: it re-runs the same tests (#936).
+    if confined:
+        granted["enabled"] = True
+        if cfg.leaf_unsandboxed_commands:
+            granted["excludedCommands"] = list(cfg.leaf_unsandboxed_commands)
+        granted["allowUnsandboxedCommands"] = False
+        granted["failIfUnavailable"] = True
+    elif cfg.leaf_unsandboxed_commands:
         if profile.settings_scope_argv:
             # `enabled` FIRST — without it none of the rest means anything, and this seed was
             # worse than useless (PR #290 review). `sandbox.enabled` defaults to FALSE
@@ -3840,21 +4177,41 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
                   f"so a per-command exemption cannot be bounded — NOT granted. {posture}",
                   file=sys.stderr)
 
-    if not granted:
+    if not (granted or deny_always):
         return True   # nothing promised, nothing to seed
+    alone = not granted   # the deny alone (#936): no exemption to lose, nothing turned on
     policy: dict = {"sandbox": granted}
+    stage = "build"
     try:
         # Whatever was granted, the seed denies the operator's credentials beside it (#935):
         # the leaf re-runs the bundle's untrusted tests, and a policy that confines writes
         # but not reads hands those tests every token on the host.
         _deny_credentials(policy)
+        if confined:
+            _carry_operator_denies(policy)   # theirs, which the scope flag would drop (#936)
+        text = json.dumps(policy, indent=2)
+        stage = "write"                      # serialised: what fails from here is the write
         dest = sandbox / ".claude"
         dest.mkdir(parents=True, exist_ok=True)
-        (dest / "settings.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
+        (dest / "settings.json").write_text(text, encoding="utf-8")
     except Exception as exc:  # noqa: BLE001 — deliberately broad: any failure is a failed seed
         # Building the deny walks the operator's home and config dirs, so more than a write
         # can fail here, and not only with an OSError. Whatever it is, it is a seed that did
         # not land, and takes the one fallback below — never an aborted Check.
+        if confined:
+            # FAIL CLOSED (#936): the fallback below runs the leaf under the operator's
+            # ambient settings, which may hold no sandbox at all and never hold this deny.
+            raise _LeafNotSpawned(
+                "the harness could not write the sandbox policy the leaf must run under to "
+                f"{sandbox / '.claude' / 'settings.json'} ({type(exc).__name__}: {exc})"
+                if stage == "write" else
+                "the harness could not build the sandbox policy the leaf must run under "
+                f"({type(exc).__name__}: {exc})") from exc
+        if alone:
+            print(f"leaves: could not seed sandbox settings into {sandbox} "
+                  f"({type(exc).__name__}: {exc}); the credential deny did NOT take effect",
+                  file=sys.stderr)
+            return False
         #
         # FAIL CLOSED (PR #290 review). This used to warn "the leaf runs under the ambient
         # sandbox policy" and carry on — the exact OPPOSITE of what happened. The caller still
@@ -3935,6 +4292,39 @@ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile, 
         return False
 
 
+def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: Path,
+                      unavailable: Callable[[str, str], None]):
+    """Both Check sites' one reading of ``leaf`` (#936): seed ``sandbox`` and return the
+    profile the leaf spawns with and its sandbox flags; or ``None`` when it is NOT spawned.
+    That is filed as a leaf that never ran: ``_FAIL_STARTUP`` through the site's own
+    ``unavailable``, as a spawn's ``OSError`` is (:func:`_failure_class`), never
+    ``_FAIL_SANDBOX`` (only the vendor's evidence sets it), the error log written FIRST and
+    SETTLED, so ``review_never_ran``, the CHECKED-resume skip and the §6 placeholder take
+    their existing routes; a stale memory log is cleared, as the retry loop does."""
+    try:
+        confine = _check_leaf_confinement(cfg, leaf)
+        seeded = _seed_sandbox_settings(cfg, sandbox, confine.profile, confined=confine.confined,
+                                        deny_always=confine.deny_always)
+        return confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
+                                              confined=confine.confined)
+    except _LeafNotSpawned as exc:
+        reason = (f"{exc}; so the harness did NOT spawn the leaf: it would have re-run the "
+                  "bundle's code outside the sandbox policy that keeps your credentials from it"
+                  ).replace("<!--", "<! --")
+    memory_log = _memory_log_for(error_log)
+    if memory_log is not None:
+        with contextlib.suppress(OSError):
+            memory_log.unlink(missing_ok=True)
+    try:
+        _replace_record(error_log, state.settled_record(
+            "----- not spawned: the harness could not confine the leaf to the sandbox policy "
+            f"it must run under -----\n{state.neutralize_leaf_text(reason)}\n\n"))
+    except OSError as log_exc:
+        print(f"leaves: could not write {error_log.name} ({log_exc})", file=sys.stderr)
+    unavailable(reason, _FAIL_STARTUP)
+    return None
+
+
 def _run_review_sandboxed(d: Path, cfg: Config) -> None:
     """Run the reviewer in a temp dir holding ONLY the reviewer inputs.
 
@@ -3952,14 +4342,21 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
         # a bundle-relative `gate-logs/<rule_id>.log` path (#403): without it the leaf is
         # asked to adjudicate rows whose whole basis is one `cd` away and unreachable.
         _seed_sandbox_gate_logs(d, sandbox)
-        profile = cfg.profile(cfg.reviewer)
         # Seed unconditionally: flag families need it to resolve `--agent` (#161);
         # for inline families it is harmless (role prompts only, never build-notes).
         _seed_sandbox_agents(cfg, sandbox)
         # …and the project's sandbox policy, which is likewise invisible from a temp cwd
         # (#261) — without it a loopback-socket runtime test can't bind, so it can never
-        # earn an automated red→green at Check.
-        seeded = _seed_sandbox_settings(cfg, sandbox, profile)
+        # earn an automated red→green at Check. One reading of the leaf decides that seed, its
+        # flags and its profile, or that it is NOT spawned (#936), before `_invoke`.
+        error_log = d / state.REVIEW_ERROR_LOG
+
+        def unavailable(reason: str, failure: str) -> None:
+            _review_unavailable(d, reason, failure=failure, error_log=error_log)
+
+        if (got := _confine_and_seed(cfg, cfg.reviewer, sandbox, error_log, unavailable)) is None:
+            return
+        profile, flags = got
         # Ground citations on the brief's target checkout (#75): name it via $PDCA_TARGET
         # so the reviewer doesn't wander into unrelated checkouts. For a bundle WITH a
         # patch, what is handed is a disposable git-self-contained copy INSIDE the
@@ -3981,8 +4378,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
                       if repo is None and target and profile.grounding_flag else [])
         # The confinement flag rides on `seeded` (a file that is not there must not cost
         # the leaf its ambient sandbox, #290); the codex network grant does not (#291).
-        extra_argv += _sandbox_argv(cfg, profile, seeded=seeded)
-        error_log = d / state.REVIEW_ERROR_LOG
+        extra_argv += flags
         # A transient reviewer death (before emitting any work, or on its own report of a
         # transient API error) is retried with backoff before it degrades to a §6
         # placeholder; the failed attempts' stderr and stream report land in error_log.
@@ -3995,8 +4391,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
         empty = "reviewer produced no check-review.md"
         _LeafHarvest(
             produced=sandbox / "check-review.md", dest=d / "check-review.md",
-            unavailable=lambda reason, failure: _review_unavailable(
-                d, reason, failure=failure, error_log=error_log),
+            unavailable=unavailable,
             failed_reason="reviewer leaf failed",
             empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
@@ -4010,6 +4405,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
             status=lambda: progress.bundle_activity(sandbox, ("check-review.md",)),
             stream_json=True,  # Tier 3 (no-op unless the reviewer family has a stream)
             env=env, extra_argv=extra_argv, cfg=cfg, on_event=bash,
+            profile=profile,   # the pinned built-in one for a confined leaf (#936)
         )
 
 
@@ -4022,7 +4418,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
 # substantive: ran and failed any other way (a signal death and a spent usage limit
 #   included), no usable verdict.
 _FAIL_TRANSIENT = "transient"
-_FAIL_STARTUP = "startup"          # never ran at all — the command could not be launched
+_FAIL_STARTUP = "startup"          # never ran at all — could not be launched, or refused (#936)
 _FAIL_SUBSTANTIVE = "substantive"
 # Launched, but the vendor sandbox the harness seeded it with could not start on this host
 # (#526), so nothing it tried ran. Never inferred from an exception alone, as the others
@@ -4126,10 +4522,13 @@ def _unavailable_classification(failure: str, error_log: Path | None) -> str:
                 "advisory leaf of a different family may already have covered it.")
     elif failure == _FAIL_STARTUP:
         kind = ("**startup infra — the leaf never ran.** Its configured command could not be "
-                "launched at all (the binary is absent, or not executable), so nothing "
-                "reviewed the diff — this is NOT an empty verdict. A plain re-run will fail "
-                "the same way: fix the leaf's `argv` / PATH first (`pdca doctor` checks each "
-                "command leaf's CLI), then re-run.")
+                "launched at all (the binary is absent, or not executable), or the harness did "
+                "not launch it: the harness could not write the sandbox policy the leaf must "
+                "run under, or the leaf's command is not one the harness can confine (the error "
+                "log names which). Either way nothing reviewed the diff — this is NOT an empty "
+                "verdict. A plain re-run will fail the same way: fix the leaf's `argv` / PATH, "
+                "or what the error log names, first (`pdca doctor` checks each command leaf's "
+                "CLI), then re-run.")
     elif failure == _FAIL_SANDBOX:
         kind = ("**sandbox infra — the vendor sandbox could not start on this host.** The "
                 "harness runs this leaf under a sandbox that must refuse rather than run "
@@ -4313,10 +4712,13 @@ def _select_advisory(specs: list[dict], d: Path, cfg: Config) -> list[dict]:
         # A complement must declare a KNOWN family that differs — a leaf with a blank/absent
         # `family` is an unknown vendor (possibly the builder's own), never a guaranteed
         # complement, so it falls through to the same-vendor §6 note rather than masquerading
-        # as decorrelated (a #64 config never had to set `family`).
+        # as decorrelated (a #64 config never had to set `family`) — unless its argv is a shape
+        # the harness confines: that one runs Claude Code, as a claude leaf (#936).
         complement = next(
             (s for s in specs
-             if (fam := s.get("family", "").strip().lower()) and fam != builder_family.lower()),
+             if (fam := s.get("family", "").strip().lower() or (
+                 "" if _unconfinable_argv([str(w) for w in s.get("argv", [])]) else "claude"))
+             and fam != builder_family.lower()),
             None)
         if complement is not None:
             return [complement]
@@ -4369,14 +4771,20 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
             if (d / name).exists():
                 shutil.copy2(d / name, sandbox / name)
         _seed_sandbox_gate_logs(d, sandbox)   # see _run_review_sandboxed (#403)
-        profile = cfg.profile(leaf)
         # Seed unconditionally: flag families need it to resolve `--agent` (#161);
         # for inline families it is harmless (role prompts only, never build-notes).
         _seed_sandbox_agents(cfg, sandbox)
         # …and the project's sandbox policy, which is likewise invisible from a temp cwd
         # (#261) — without it a loopback-socket runtime test can't bind, so it can never
-        # earn an automated red→green at Check.
-        seeded = _seed_sandbox_settings(cfg, sandbox, profile)
+        # earn an automated red→green at Check. Judged as the reviewer is (#936).
+        error_log = advisory_error_log(d, leaf_id)
+
+        def unavailable(reason: str, failure: str) -> None:
+            _advisory_unavailable(d, leaf_id, reason, failure=failure, error_log=error_log)
+
+        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable)) is None:
+            return
+        profile, flags = got
         # Same #419 shape as _run_review_sandboxed: a bundle with a patch gets a
         # disposable git-self-contained copy inside the sandbox (the lane worktree's git
         # metadata is read-only to the leaf, so stash/unstash could never run there);
@@ -4387,9 +4795,8 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
         env = {"PDCA_TARGET": str(grounded)} if grounded else None
         extra = ([profile.grounding_flag, str(target)]
                  if repo is None and target and profile.grounding_flag else [])
-        extra += _sandbox_argv(cfg, profile, seeded=seeded)   # see _run_review_sandboxed
+        extra += flags   # see _run_review_sandboxed
         out = sandbox / f"check-advisory-{leaf_id}.md"
-        error_log = advisory_error_log(d, leaf_id)
         # The same artifact owner as the main reviewer (#541) — one implementation, so a
         # dead attempt's residue cannot be filed as a live attempt's findings HERE either;
         # every failure still degrades to the §6 placeholder (advisory never crashes the
@@ -4399,8 +4806,7 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
         empty = "produced no artifact"
         _LeafHarvest(
             produced=out, dest=advisory_artifact(d, leaf_id),
-            unavailable=lambda reason, failure: _advisory_unavailable(
-                d, leaf_id, reason, failure=failure, error_log=error_log),
+            unavailable=unavailable,
             empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
             leaf, sandbox,
@@ -4408,7 +4814,8 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
             error_log=error_log,
             label=f"Advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
-            stream_json=True, env=env, extra_argv=extra, cfg=cfg, on_event=bash)
+            stream_json=True, env=env, extra_argv=extra, cfg=cfg, on_event=bash,
+            profile=profile)   # the pinned built-in one for a confined leaf (#936)
 
 
 def _stub_advisory(d: Path, spec: dict, leaf_id: str) -> None:
