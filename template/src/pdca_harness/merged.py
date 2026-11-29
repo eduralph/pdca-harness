@@ -32,18 +32,23 @@ nor the line: a merge commit on the base then means a squash or rebase merge
 record does not count (:func:`counts_into`): only a drop of the edge ends that hold.
 :func:`has_patch` answers what comes before all of these (#839): does a bundle ship anything
 to merge, and can that even be read? :func:`marked_for_this_patch` answers the one after it:
-is that still the patch a PR's merge marker was written for?
+is that still the patch a PR's merge marker was written for? :func:`marked_for_merge` is the
+one marker rule every merge-mode reader uses (#923): that answer for a bundle with no remark
+round, and for one with a round record, whether the current round's publish is done and
+recorded the hash of the ``patch.diff`` the bundle holds now.
 """
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
-from . import state
+from . import remark_round, state
 from .config import Config
 
 # The record's key beside ``merge_eligible`` (#839): :func:`patch_hash` of the patch that
@@ -57,13 +62,21 @@ def is_merged(cfg: Config, dep_id: str) -> bool:
     A close/no-fix prereq (COMPLETE with no patch) ships nothing to merge ⇒ ``True``. A
     prereq not yet COMPLETE, or accepted-but-unpublished, ⇒ ``False`` (wait). Otherwise
     the recorded PR's ``state`` is queried; ``MERGED`` ⇒ ``True``, and any ``gh`` failure
-    is treated as not-merged.
+    is treated as not-merged. A prereq with a remark round that has not ended (#921, #923) ⇒
+    ``False``, before any of that: the round's work (its ``patch.diff``, a delta on the PR's
+    head, empty or not) is not shown merged anywhere until a merge-mode run has seen its PR
+    merged into its target base at a head holding it (``remark_round.ended``), so not even a
+    merged PR counts as holding what the prereq now ships. An ended round's PR is read like
+    any other, and its ``patch.diff`` (the last round's delta) is never read as a close/no-fix.
     """
     d = cfg.find_bundle(dep_id)  # a merged prereq may be archived to completed/ (#171)
     if state.state(d) != state.COMPLETE:
         return False  # prereq hasn't even finished its own cycle
+    in_round = remark_round.live(d)
+    if in_round and not remark_round.ended(d):
+        return False  # a round not ended: its work is not shown merged anywhere (#921, #923)
     patch = d / "patch.diff"
-    if not patch.is_file() or not patch.read_text(encoding="utf-8").strip():
+    if not in_round and (not patch.is_file() or not patch.read_text(encoding="utf-8").strip()):
         return True  # close/no-fix disposition — no contribution to wait on
     rec = _publish_record(d)
     pr_url = rec.get("pr_url") if rec else None
@@ -93,17 +106,27 @@ def merged_into(cfg: Config, dep_id: str, repo: str, base: str) -> bool:
     dependent with no usable ``Repo + branch target``, which publish skips), any merge
     counts — :func:`is_merged`'s answer.
 
-    Otherwise as :func:`is_merged`: a close/no-fix prereq (COMPLETE, empty or no patch) ⇒
-    ``True``; not COMPLETE, or no recorded PR ⇒ ``False``. Fail-closed: a ``gh`` failure,
-    ``gh`` missing included (:func:`pr_state` guards it), is "not merged", said on stderr —
-    never a traceback; a ``patch.diff`` that cannot be read is no close/no-fix, so its record
+    Otherwise as :func:`is_merged`: a close/no-fix prereq (COMPLETE, empty or no patch, and
+    no remark round record) ⇒ ``True``; not COMPLETE, no recorded PR, or a remark round that
+    has not ended (#921, #923, whatever its PR reads), or ended on another base, ⇒ ``False``.
+    An ended round's PR is read, never its ``patch.diff``. Fail-closed: a ``gh`` failure, ``gh``
+    missing included (:func:`pr_state` guards it), is "not merged", said on stderr — never a
+    traceback; a ``patch.diff`` that cannot be read is no close/no-fix, so its record
     decides (:func:`has_patch`, #839). Only ``flow._runnable`` and the pre-wave merge
     (``flow._merge_prereqs``, #839) call it; :func:`is_merged` and its callers keep their
     answer."""
     d = cfg.find_bundle(dep_id)  # a merged prereq may be archived to completed/ (#171)
     if state.state(d) != state.COMPLETE:
         return False
-    if has_patch(d) is False:
+    in_round = remark_round.live(d)
+    end = remark_round.end_of(d)[0] if in_round else None
+    if in_round and end is None:
+        return False  # a round not ended: its work is not shown merged anywhere (#921, #923)
+    if end is not None and repo and base and end["base"] != base:
+        print(f"merged: {dep_id}'s remark round ended with its PR merged into {end['base']}, "
+              f"not {base}; treating as not merged into {repo} @ {base}", file=sys.stderr)
+        return False
+    if not in_round and has_patch(d) is False:
         return True  # close/no-fix disposition — no contribution to wait on
     rec = _publish_record(d)
     pr_url = rec.get("pr_url") if isinstance(rec, dict) else None
@@ -137,6 +160,14 @@ def counts_into(rec: dict, repo: str, base: str) -> bool:
             and rec.get("base") == base)
 
 
+# Where :func:`merged_head` says that it could not read a PR's state: on stderr, unless a
+# caller keeping its stderr lines back has set a function here (#893: the integration fold,
+# while it runs one of a refresh's two attempts, ``integrate._said_into``). A context
+# variable, so another thread's line never goes to it.
+SAY: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "SAY", default=None)
+
+
 def merged_head(cfg: Config, dep_id: str) -> str | None:
     """The head commit bundle ``dep_id``'s recorded PR merged with, or ``None`` (#593).
 
@@ -144,7 +175,8 @@ def merged_head(cfg: Config, dep_id: str) -> str | None:
     and returns ``headRefOid`` only when ``state`` is ``MERGED``. Fail-closed, as
     :func:`is_merged` is: no recorded PR, a PR not merged, a ``gh`` failure (``gh``
     missing included) or output it cannot parse all return ``None``, which the caller
-    treats as "not known to be merged".
+    treats as "not known to be merged". A ``gh`` failure is said on stderr, or to the
+    function in :data:`SAY` when one is set (#893).
     """
     rec = _publish_record(cfg.find_bundle(dep_id))
     pr_url = rec.get("pr_url") if isinstance(rec, dict) else None
@@ -156,8 +188,12 @@ def merged_head(cfg: Config, dep_id: str) -> str | None:
     except OSError:
         r = None
     if r is None or r.returncode != 0:
-        print(f"merged: could not read PR state for {dep_id} ({pr_url}); "
-              "treating as not merged", file=sys.stderr)
+        line = f"merged: could not read PR state for {dep_id} ({pr_url}); treating as not merged"
+        say = SAY.get()
+        if say is None:
+            print(line, file=sys.stderr)
+        else:
+            say(line)
         return None
     try:
         info = json.loads(r.stdout or "{}")
@@ -255,6 +291,36 @@ def marked_for_this_patch(d: Path, rec: dict) -> bool:
     head, so it is not trusted either."""
     now = patch_hash(d)
     return now is not None and rec.get(MARKED_PATCH) == now
+
+
+def marked_for_merge(d: Path, rec: dict) -> bool:
+    """Does ``d``'s publish record ``rec`` mark its PR for a merge-mode run, for the patch ``d``
+    holds now (#839, #923)? The one rule every merge-mode reader of the marker uses: the
+    pre-wave walk and the way out of a dependent held for it (``flow._merge_prereqs``,
+    ``flow._merge_way_out``).
+
+    ``merge_eligible`` must be ``true``. Then, for a bundle with no remark round record,
+    :func:`marked_for_this_patch`. For a bundle with one (``remark_round.live``, ended or not)
+    ``patch.diff`` is only the last round's delta, so the marker's own hash says nothing about
+    what the PR holds: the current round's publish must be done (``remark_round.pushed_entry``)
+    and the sha256 of today's ``patch.diff`` must be the hash that publish recorded for that
+    round (``remark_round.round_patch``), a missing ``patch.diff`` read as an empty delta, as
+    that publish reads it. A record that cannot be read, or one with no hash for its current
+    round, is not marked (fail closed). Nothing here reads an ``iteration-v*/`` archive."""
+    if rec.get("merge_eligible") is not True:
+        return False
+    rr = remark_round.read(d)
+    if rr is None:
+        return marked_for_this_patch(d, rec)
+    entry, bad = remark_round.pushed_entry(rr)
+    try:
+        now: str | None = hashlib.sha256((d / "patch.diff").read_bytes()).hexdigest()
+    except FileNotFoundError:
+        now = hashlib.sha256(b"").hexdigest()
+    except OSError:
+        now = None
+    return (entry is not None and not bad and now is not None
+            and remark_round.round_patch(rr) == now)
 
 
 def _publish_record(d: Path) -> dict | None:
