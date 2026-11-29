@@ -55,6 +55,7 @@ class ResumeStackPrereqs(unittest.TestCase):
         self.cfg.publisher = dataclasses.replace(self.cfg.publisher, mode="command")
         self.gh: dict[str, str] | None = {}   # PR state by id; None: `gh` is not installed
         self.gh_heads: dict[str, str] = {}    # PR head by id, where it is not the branch tip
+        self.on_gh: dict[str, object] = {}    # id → run once, during that PR's first read
         self.gh_calls: list[list[str]] = []
         self.events: list[str] = []
         # bundle → (stack base, recorded tip, origin's line tip) when its wave was driven
@@ -105,6 +106,9 @@ class ResumeStackPrereqs(unittest.TestCase):
         head = self.gh_heads.get(iid) or (
             self.fx._tip(f"fix/{iid}") if self.fx._has(f"fix/{iid}") else "")
         out = json.dumps({"state": self.gh.get(iid, "OPEN"), "headRefOid": head})
+        hook = self.on_gh.pop(iid, None)    # after the head is read: a push "during" the read
+        if hook:
+            hook()
         return subprocess.CompletedProcess(args, 0, out, "")
 
     def _drive_wave(self, cfg, wave: list[Path], **_kw) -> int:
@@ -745,6 +749,51 @@ class ResumeStackPrereqs(unittest.TestCase):
         self.assertIn("issue_P", self._not_carried("H"))
         for commit in (p1, s1, self.fx._tip("fix/H"), self.fx._tip("fix/T")):
             self._off_the_line(commit, e_tip)
+
+    # -- a branch tip that is not the judged PR head is not carried (#653) -----------------
+
+    def _lines_with(self, commit: str) -> list[str]:
+        """Every branch on origin, other than a PR branch ``fix/*``, that holds ``commit``."""
+        refs = sb._git(self.fx.origin, "for-each-ref", "--format=%(refname:short)",
+                       "--contains", commit, "refs/heads").split()
+        return [r for r in refs if not r.startswith("fix/")]
+
+    def _tip_held(self, head: str, extra: str) -> None:
+        held = self._held("P", "D", "not the PR head that was judged", head[:12],
+                          extra[:12], "reset", "delete")
+        self.assertIn("re-issue", held)
+        self.assertEqual(self._lines_with(extra), [], self.err)
+        self._on_base("U")
+
+    def test_a_merged_prerequisite_pushed_to_after_the_merge_is_not_carried(self):
+        self._finished("P", {"p.txt": "p\n"}, pr="MERGED")
+        self.fx._merge_pr("P")
+        head = self.gh_heads["P"] = self.fx._tip("fix/P")
+        extra = self.fx._push_from_human({"extra.txt": "x\n"}, to="fix/P", off="origin/fix/P")
+        d, u = self._planned("D", "P"), self._planned("U")
+        self._run([d, u], ["P", "D", "U"])
+        self._tip_held(head, extra)
+
+    def test_an_open_prerequisite_whose_head_moved_since_the_read_is_not_carried(self):
+        self._finished("P", {"p.txt": "p\n"})
+        head = self.gh_heads["P"] = self.fx._tip("fix/P")      # what the PR read still reports
+        extra = self.fx._push_from_human({"extra.txt": "x\n"}, to="fix/P", off="origin/fix/P")
+        d, u = self._planned("D", "P"), self._planned("U")
+        self._run([d, u], ["P", "D", "U"])
+        self._tip_held(head, extra)
+
+    def test_a_push_while_the_pr_is_read_is_not_carried_by_the_fold(self):
+        # The carry's own fetch came before the push, so its check sees the judged head; the
+        # fold fetches again and must not merge the commit pushed in between (#653, review).
+        self._finished("P", {"p.txt": "p\n"})
+        head = self.fx._tip("fix/P")
+        pushed: list[str] = []
+        self.on_gh["P"] = lambda: pushed.append(self.fx._push_from_human(
+            {"extra.txt": "x\n"}, to="fix/P", off="origin/fix/P"))
+        d, u = self._planned("D", "P"), self._planned("U")
+        self._run([d, u], ["P", "D", "U"])
+        self.assertEqual(len(pushed), 1, self.err)
+        self._tip_held(head, pushed[0])
 
 
 if __name__ == "__main__":

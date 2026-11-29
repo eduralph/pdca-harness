@@ -1978,6 +1978,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                 pr_heads: Mapping[str, str] | None = None,
                 holds: dict[str, str] | None = None,
                 clashes: dict[str, tuple[str, dict[str, list[str]], list[str]]] | None = None,
+                moved: dict[str, str] | None = None,
                 bases: integrate.Bases | None = None,
                 line_prs: integrate.LinePrs | None = None,
                 finished_heads: Mapping[str, str] | None = None,
@@ -2005,8 +2006,10 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
     counts from it too, and gets back, for each id left out for holding a skipped id's
     work, that id; the in-run folds pass neither. ``clashes`` (#694): the carry gets back
     what each id skipped for a textual conflict conflicts with (:func:`integrate._clash`);
-    the in-run folds pass none. ``bases`` / ``line_prs`` (#727): the in-run folds pass what
-    the run's PRs hold (:func:`_heads_taken`), which the same check holds each branch to
+    the in-run folds pass none. ``moved`` (#653): the carry gets back each id skipped because
+    its branch tip was not the PR head it judged, with that head; the in-run folds pass none.
+    ``bases`` / ``line_prs`` (#727): the in-run folds pass what the run's PRs hold
+    (:func:`_heads_taken`), which the same check holds each branch to
     too. ``rerun`` (#912): the re-run the run's advice prescribes, which a stop on a squash or
     rebase merge records its bundle in and names the lines of (:class:`integrate.Rerun`); the
     in-run folds pass the run's, whose stop always reaches the operator, the carry a copy.
@@ -2021,7 +2024,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                                 carried=carried, held_out=held_out, wave=wave,
                                 pr_heads=pr_heads, holds=holds, clashes=clashes,
                                 bases=bases, line_prs=line_prs, finished_heads=finished_heads,
-                                rerun=rerun)
+                                rerun=rerun, moved=moved)
         tips = {tgt: integrate.pushed_tip(wt) if wt is not None else None
                 for tgt, (_branch, wt) in folded.items()}
         # hold_lock=False: the locks stack already holds each tree's lock (re-acquiring
@@ -2050,10 +2053,14 @@ def _finished_head(cfg: Config, d: Path, ref: tuple[str, str, bool] | None, repo
                    base_ref: str, tip: str | None) -> str | tuple[str, str]:
     """Finished bundle ``d``'s PR head when it is state-clean (#646): its PR reads OPEN, or
     MERGED with the head already on ``base_ref`` or on the line at ``tip``, and the head
-    resolves in ``repo``. Else ``(reason, hint)`` — fail-closed: no recorded PR or branch,
-    or a state that cannot be read, is not clean. A MERGED PR whose head is on neither, in
-    ``repo`` or not, is named as a squash or rebase merge when ``base_ref`` has its merge
-    commit (:func:`integrate._squash_merged`, #626), which only then is read."""
+    resolves in ``repo``, and its published branch (``ref``), where it still resolves in
+    ``repo``, is at that head (#653): the fold merges the branch's tip, so a tip past the
+    judged head would carry commits nobody reviewed. Else ``(reason, hint)`` — fail-closed:
+    no recorded PR or branch, a state that cannot be read, or a branch tip other than the
+    head is not clean. A ``tip:<head>`` hint names the judged head for the advice. A MERGED
+    PR whose head is on neither, in ``repo`` or not, is named as a squash or rebase merge
+    when ``base_ref`` has its merge commit (:func:`integrate._squash_merged`, #626), which
+    only then is read."""
     rec = publish._publish_record(d) if ref else None
     pr_url = rec.get("pr_url") if isinstance(rec, dict) else None
     if not pr_url:
@@ -2078,6 +2085,10 @@ def _finished_head(cfg: Config, d: Path, ref: tuple[str, str, bool] | None, repo
         return f"its PR head {head or '(none reported)'} is not in {repo}", "open"
     if off_both:
         return f"its PR merged at {head[:12]}, which neither {base_ref} nor the line has", "edge"
+    branch_tip = integrate._rev(repo, ref[1]) if ref else None   # what the fold would merge
+    if branch_tip is not None and branch_tip != head:
+        return (f"its branch {ref[1]} is at {branch_tip[:12]}, which is not the PR head that "
+                f"was judged ({head[:12]})", f"tip:{head[:12]}")
     return head
 
 
@@ -2124,6 +2135,8 @@ _CARRY_HINTS = {
                      "{name}), then re-issue",
     "line_conflict": "rebuild {name} on a base that holds the work it conflicts with, then "
                      "re-issue",
+    "tip": "reset or delete {name}'s branch to {head} (the PR head that was judged), or open "
+           "a PR for the commit(s) after it, then re-issue",
 }
 # Each hint above that names a squash or rebase merge (#626) → the one its dependents get.
 _SQUASH_HINTS = {"squashed": "built_on_squashed", "squashed_drop": "built_on_squashed_drop",
@@ -2632,19 +2645,26 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         # skipped for a textual conflict → (kind, partners, files) (#694)
         clashes: dict[str, tuple[str, dict[str, list[str]], list[str]]] = {}
         put: dict[str, str] = {}        # carried → the head the fold put on the line (#747)
+        moved: dict[str, str] = {}      # skipped: its tip moved past its judged head (#653)
         stops = rerun.copy()            # what a stop of this fold records (#912)
         try:
             folded, tips, red = _fold_lines(cfg, clean, dry=False, batch=batch,
                                             folded_this_run={tgt: tip} if tip else {},
                                             skipped=skipped, pr_heads=heads, holds=holds,
-                                            clashes=clashes, carried=put, rerun=stops)
+                                            clashes=clashes, carried=put, rerun=stops,
+                                            moved=moved)
         except integrate.IntegrationError as exc:
             folded, tips, red = {}, {}, None
             skipped.update({d.name: str(exc) for d in clean})
             holds.clear()
             clashes.clear()
+            moved.clear()
         carried = [d.name for d in clean if d.name not in skipped]
         why.update({name: (msg, "open") for name, msg in skipped.items()})
+        # One whose branch moved past its judged PR head after the carry's read (#653): the
+        # same reason and advice as a tip that had moved by the read (`_finished_head`).
+        why.update({name: (skipped[name], f"tip:{head[:12]}") for name, head in moved.items()
+                    if name in skipped and name not in holds})
         # One whose branch conflicts with the line (#694): named with what it conflicts
         # with — finished ids of the batch the line carries, or ones it does not, the
         # base, or other work on the line — and the step that resolves that. The `open`
@@ -2685,11 +2705,12 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
             if d.name in why:
                 held.add(d.name)
                 reason, hint = why[d.name]
+                hint, _, head = hint.partition(":")     # "tip:<judged head>" carries it
                 with_ = partners.get(d.name, [])
                 advice = _CARRY_HINTS[hint].format(
                     name=d.name, line=line, iid=d.name.removeprefix("issue_"),
                     cause=causes.get(d.name, ""), base=base_ref, partners=", ".join(with_),
-                    ids=", ".join(p.removeprefix("issue_") for p in with_),
+                    ids=", ".join(p.removeprefix("issue_") for p in with_), head=head,
                     next_line=integrate.reissue_line(cfg, tgt[1], rerun))
                 print(f"flow: {d.name} (finished in an earlier run) is not carried onto "
                       f"{line}: {reason} — holding "
