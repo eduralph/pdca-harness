@@ -25,6 +25,13 @@ on the base separately. It adds no edge. Under ``wave_mode = "merge"`` the drive
 each PR on its own, so a group this run can see (:func:`merge_groups`) is refused by the
 strict check and held by the tolerant one; any other mode ignores it.
 
+Under ``wave_mode = "none"`` (#927) nothing carries one bundle's work onto another's base:
+each is built on its own target base and opens its own draft PR. So a bundle the run builds
+may declare no dependency edge (``Depends on``, ``Depends on (merged)``, ``Stacks on``),
+whatever the edge names: the strict check refuses it and the tolerant one holds it, both
+before any other check reads an edge (:func:`none_edges`). ``Conflicts with`` still orders
+a pair into two waves, the later one built on the plain base.
+
 The result is a list of waves; within each there is provably no dependency and no
 conflict edge, so the wave is safe to build in parallel and fold in one step. With no
 fields declared the whole batch is a single wave, sorted by name — byte-for-byte the
@@ -87,7 +94,19 @@ def check_dep_graph(cfg: Config, bundles: list[Path], *,
     Under ``wave_mode = "merge"`` a run with any ``Merges with`` group member
     (:func:`merge_groups`) is refused the same way (#412): the driver merges each PR on its
     own, so a member could land on the base without the rest. Any other mode: no check.
+
+    Under ``wave_mode = "none"`` (#927) a run is refused the same way when any of
+    ``bundles`` declares a dependency edge (:func:`none_edges`), whatever it names: a
+    bundle of the batch, a COMPLETE or archived one outside it, an ``offered`` child, one
+    that does not exist, or one in a cycle. That check comes first, before any edge is
+    resolved, so its message and ways out are the ones shown: the others' (add the id,
+    finish it, drop one edge of a cycle) each leave an edge this mode refuses again.
     """
+    edged = none_edges(cfg, bundles)
+    if edged:
+        raise DependencyGraphError(
+            "; ".join(f"{n} declares {', '.join(edges)}" for n, edges in edged.items())
+            + f": {NONE_WHY}", remedy=_NONE_WAYS_OUT)
     names = {b.name for b in bundles}
     graph: dict[str, list[str]] = {}
     for b in bundles:
@@ -160,6 +179,48 @@ def check_dep_graph(cfg: Config, bundles: list[Path], *,
 #: by the strict refusal and the tolerant hold so they say the same thing.
 _GROUP_WAYS_OUT = ('set [driver] wave_mode = "stack" and merge the group\'s PRs together '
                    "yourself; or fold the group into one bundle")
+
+#: Why ``wave_mode = "none"`` refuses a dependency edge, and the ways out (#927), shared by
+#: the strict refusal and the tolerant hold so they say the same thing. Publish's own edge
+#: refusal gives the same reason (``publish._none_edge_refusal``), with a way out for a
+#: bundle already built.
+NONE_WHY = ('wave_mode = "none" builds every bundle on its own target base, so nothing puts '
+            "a prerequisite's unmerged work under its dependent; a dependency needs "
+            'wave_mode = "stack" or "merge"')
+_NONE_WAYS_OUT = ('set [driver] wave_mode = "stack" (the run folds each prerequisite\'s work '
+                  'under its dependents) or "merge" (the run merges each prerequisite before '
+                  "its dependents build); or, once the prerequisite has merged into the "
+                  "dependent's base, drop the edge from the brief")
+
+#: The three fields that declare a dependency edge, by the label a brief writes, each with
+#: its reader (:func:`declared_deps` folds the same three into one edge).
+_DEP_FIELDS = (("Depends on", brief.depends_on),
+               ("Depends on (merged)", brief.depends_on_merged),
+               ("Stacks on", brief.stacks_on))
+
+
+def none_edges(cfg: Config, bundles: list[Path]) -> dict[str, list[str]]:
+    """Under ``wave_mode = "none"`` (#927), each of ``bundles`` that declares a dependency
+    edge, by name, with its edges as the brief names them (``"`Depends on: 0001`"``, in
+    :data:`_DEP_FIELDS` order); ``{}`` in any other mode. Whatever an edge names counts:
+    nothing in that mode puts a prerequisite's work under its dependent, and a prerequisite
+    already merged is not told apart from one that is not.
+
+    ``bundles`` is what the caller will build: :func:`check_dep_graph` refuses the run on
+    any (``pdca flow <ids>``, ``pdca waves``), :func:`partition_schedulable` holds each (the
+    sweep, split adoption). A bundle left out of them (an id already terminal, or with no
+    brief) is not read: nothing is built or published for it."""
+    if cfg.wave_mode != "none":
+        return {}
+    edged: dict[str, list[str]] = {}
+    for b in bundles:
+        bp = b / "brief.md"
+        if not bp.exists():
+            continue
+        edges = [f"`{label}: {dep}`" for label, read in _DEP_FIELDS for dep in read(bp)]
+        if edges:
+            edged[b.name] = edges
+    return edged
 
 
 def _group_text(group: list[str], names: set[str]) -> str:
@@ -242,7 +303,8 @@ def compute_waves(cfg: Config, bundles: list[Path], *,
     (a ``ValueError``, via :func:`check_dep_graph`) on an unschedulable graph — a cycle,
     or a dependency neither in this batch nor already COMPLETE (nor ``offered``, passed
     straight to :func:`check_dep_graph`) — and, in merge mode, on a ``Merges with`` group
-    (#412). No fields declared ⇒ one wave, sort-by-name.
+    (#412), and in none mode on any dependency edge (#927). No fields declared ⇒ one wave,
+    sort-by-name.
     """
     # cycle / unresolved dep → ValueError, before any work
     check_dep_graph(cfg, bundles, offered=offered)
@@ -350,6 +412,9 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
     — or when it sits in a dependency cycle, or, under ``wave_mode = "merge"``, when it is a
     ``Merges with`` group member (:func:`merge_groups`, #412). Held-ness propagates to
     in-batch dependents (a fixpoint: a bundle whose prerequisite is held can't build either).
+    Under ``wave_mode = "none"`` (#927) the one hold is the strict check's refusal: each
+    bundle that declares a dependency edge (:func:`none_edges`), with that reason and its
+    ways out alone, read before any edge is resolved.
     The schedulable remainder is a valid DAG that :func:`compute_waves` levels without
     raising. ``held`` maps each held bundle name to a one-line reason for the caller to
     report."""
@@ -357,6 +422,14 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
     by_name = {b.name: b for b in bundles}
     edges: dict[str, list[str]] = {}
     held: dict[str, str] = {}
+    # What check_dep_graph refuses in none mode, held here instead, with the same reason and
+    # ways out (#927), before the loop below resolves any edge: an edge that loop would hold
+    # (unresolved, in a cycle) gets this reason alone. Nothing else holds a bundle in that
+    # mode: one with no edge misses no prerequisite, is in no cycle and follows no held one.
+    if cfg.wave_mode == "none":
+        for n, declared in none_edges(cfg, bundles).items():
+            held[n] = f"declares {', '.join(declared)}: {NONE_WHY} — {_NONE_WAYS_OUT}"
+        return [by_name[n] for n in by_name if n not in held], held
     for b in bundles:
         bp = b / "brief.md"
         in_batch: list[str] = []

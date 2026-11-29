@@ -77,7 +77,16 @@ since the last review; `--all` widens the scope.
 build.** The dependency graph cannot be scheduled: a cycle, a `Depends on` that
 is neither in the batch nor `COMPLETE`, or a `Merges with` group under
 `wave_mode = "merge"`. The message names the bundle and the edge
-([03](03-plan.md#ordering-and-routing-the-batch)).
+([03](03-plan.md#ordering-and-routing-the-batch)). Under `wave_mode = "none"`
+a bundle the run would build may declare no `Depends on`, `Depends on
+(merged)` or `Stacks on` edge, whatever it names, since that mode builds no
+bundle on another's work: the message names the bundle and the edge, also for
+an edge in a cycle or one that names nothing. Run that batch with `"stack"` or
+`"merge"`, or drop the edge once its prerequisite has merged into the
+dependent's base. A named id the run skips (already finished, or with no brief)
+is not read. A `--from-csv` sweep and split adoption hold such a bundle instead
+(`flow: <bundle> held this run`) and drive the rest
+([07](07-crosscutting.md#waves-in-execution)).
 
 **`flow: <bundle> is <reason> — refusing to drive it`** or
 **`refusing to start a second driver over …`.** A live `pdca flow` already holds
@@ -107,7 +116,8 @@ has merged. Exit 3 is the signal that a hold happened with nothing else wrong.
 and a run that **exits 3** with every bundle `COMPLETE`, or a re-run of the same
 `pdca flow <ids>` that exits 3 again. The bundle was accepted, but no PR holds
 the patch you accepted: its branch was pushed and `gh pr create` failed, it was
-not pushed at all (its texts failed T4), or its `publish.json` names no PR, was
+not pushed at all (its texts failed T4, or publish refused it), or its
+`publish.json` names no PR, was
 written for an earlier attempt's patch, or names another repo or base than its
 brief targets now. The line gives the cause and the step. Most often that is to
 publish the bundle with `pdca publish <id>`, then re-run.
@@ -127,7 +137,16 @@ active parent's branch, so move the parent back out of `completed/` (or drop
 that `Stacks on`). Merge mode opens no PR against another bundle's branch: for a
 `Stacks on` bundle, set `[driver].wave_mode = "stack"` or drop the `Stacks on`;
 for a target base another bundle published, point the target at the shared
-base, or use stack mode. An `Onto branch` bundle needs an open PR on that
+base, or use stack mode. None mode refuses, before anything else, a brief that
+declares `Depends on`, `Depends on (merged)` or `Stacks on` (an edge an
+iterate-plan added after the run started, or a bundle published by hand), an
+`Onto branch` brief's too: set `"stack"` or `"merge"` and rebuild the bundle
+there on its prerequisite (`pdca signoff <id> --iterate-do`, then `pdca flow`
+with both), or drop the edge once the prerequisite has merged into its base.
+None mode also refuses a target base that is a branch another bundle's
+`publish.json` records, whatever repository either names: point the target at
+the shared base, or declare `Depends on` that bundle and use stack mode. An
+`Onto branch` bundle needs an open PR on that
 branch: open it first, or drop the `Onto branch`. A bundle that `Stacks on` a
 parent with no branch on record cannot be published until that branch is known:
 publish the parent (or restore its `publish.json`), or drop that `Stacks on`,
