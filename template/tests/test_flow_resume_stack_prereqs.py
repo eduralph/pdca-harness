@@ -52,6 +52,7 @@ class ResumeStackPrereqs(unittest.TestCase):
         self.gh: dict[str, str] | None = {}   # PR state by id; None: `gh` is not installed
         self.gh_calls: list[list[str]] = []
         self.heads: dict[str, str] = {}       # PR head by id, overriding the branch's tip
+        self.on_gh: dict[str, object] = {}    # id → run once, during that PR's first read
         self.events: list[str] = []
         # bundle → (stack base, recorded tip, origin's line tip) when its wave was driven
         self.seen: dict[str, tuple[str, str, str | None]] = {}
@@ -101,6 +102,9 @@ class ResumeStackPrereqs(unittest.TestCase):
         head = self.heads.get(iid) or (self.fx._tip(f"fix/{iid}")
                                        if self.fx._has(f"fix/{iid}") else "")
         out = json.dumps({"state": self.gh.get(iid, "OPEN"), "headRefOid": head})
+        hook = self.on_gh.pop(iid, None)    # after the head is read: a push "during" the read
+        if hook:
+            hook()
         return subprocess.CompletedProcess(args, 0, out, "")
 
     def _drive_wave(self, cfg, wave: list[Path], **_kw) -> int:
@@ -402,6 +406,19 @@ class ResumeStackPrereqs(unittest.TestCase):
         d, u = self._planned("D", "P"), self._planned("U")
         self._run([d, u], ["P", "D", "U"])
         self._tip_held(head, extra)
+
+    def test_a_push_while_the_pr_is_read_is_not_carried_by_the_fold(self):
+        # The carry's own fetch came before the push, so its check sees the judged head; the
+        # fold fetches again and must not merge the commit pushed in between (#653, review).
+        self._finished("P", {"p.txt": "p\n"})
+        head = self.fx._tip("fix/P")
+        pushed: list[str] = []
+        self.on_gh["P"] = lambda: pushed.append(self.fx._push_from_human(
+            {"extra.txt": "x\n"}, to="fix/P", off="origin/fix/P"))
+        d, u = self._planned("D", "P"), self._planned("U")
+        self._run([d, u], ["P", "D", "U"])
+        self.assertEqual(len(pushed), 1, self.err)
+        self._tip_held(head, pushed[0])
 
 
 if __name__ == "__main__":
