@@ -1978,6 +1978,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                 pr_heads: Mapping[str, str] | None = None,
                 holds: dict[str, str] | None = None,
                 clashes: dict[str, tuple[str, dict[str, list[str]], list[str]]] | None = None,
+                moved: dict[str, str] | None = None,
                 bases: integrate.Bases | None = None,
                 line_prs: integrate.LinePrs | None = None,
                 finished_heads: Mapping[str, str] | None = None,
@@ -2005,8 +2006,10 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
     counts from it too, and gets back, for each id left out for holding a skipped id's
     work, that id; the in-run folds pass neither. ``clashes`` (#694): the carry gets back
     what each id skipped for a textual conflict conflicts with (:func:`integrate._clash`);
-    the in-run folds pass none. ``bases`` / ``line_prs`` (#727): the in-run folds pass what
-    the run's PRs hold (:func:`_heads_taken`), which the same check holds each branch to
+    the in-run folds pass none. ``moved`` (#653): the carry gets back each id skipped because
+    its branch tip was not the PR head it judged, with that head; the in-run folds pass none.
+    ``bases`` / ``line_prs`` (#727): the in-run folds pass what the run's PRs hold
+    (:func:`_heads_taken`), which the same check holds each branch to
     too. ``rerun`` (#912): the re-run the run's advice prescribes, which a stop on a squash or
     rebase merge records its bundle in and names the lines of (:class:`integrate.Rerun`); the
     in-run folds pass the run's, whose stop always reaches the operator, the carry a copy.
@@ -2021,7 +2024,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                                 carried=carried, held_out=held_out, wave=wave,
                                 pr_heads=pr_heads, holds=holds, clashes=clashes,
                                 bases=bases, line_prs=line_prs, finished_heads=finished_heads,
-                                rerun=rerun)
+                                rerun=rerun, moved=moved)
         tips = {tgt: integrate.pushed_tip(wt) if wt is not None else None
                 for tgt, (_branch, wt) in folded.items()}
         # hold_lock=False: the locks stack already holds each tree's lock (re-acquiring
@@ -2642,19 +2645,26 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         # skipped for a textual conflict → (kind, partners, files) (#694)
         clashes: dict[str, tuple[str, dict[str, list[str]], list[str]]] = {}
         put: dict[str, str] = {}        # carried → the head the fold put on the line (#747)
+        moved: dict[str, str] = {}      # skipped: its tip moved past its judged head (#653)
         stops = rerun.copy()            # what a stop of this fold records (#912)
         try:
             folded, tips, red = _fold_lines(cfg, clean, dry=False, batch=batch,
                                             folded_this_run={tgt: tip} if tip else {},
                                             skipped=skipped, pr_heads=heads, holds=holds,
-                                            clashes=clashes, carried=put, rerun=stops)
+                                            clashes=clashes, carried=put, rerun=stops,
+                                            moved=moved)
         except integrate.IntegrationError as exc:
             folded, tips, red = {}, {}, None
             skipped.update({d.name: str(exc) for d in clean})
             holds.clear()
             clashes.clear()
+            moved.clear()
         carried = [d.name for d in clean if d.name not in skipped]
         why.update({name: (msg, "open") for name, msg in skipped.items()})
+        # One whose branch moved past its judged PR head after the carry's read (#653): the
+        # same reason and advice as a tip that had moved by the read (`_finished_head`).
+        why.update({name: (skipped[name], f"tip:{head[:12]}") for name, head in moved.items()
+                    if name in skipped and name not in holds})
         # One whose branch conflicts with the line (#694): named with what it conflicts
         # with — finished ids of the batch the line carries, or ones it does not, the
         # base, or other work on the line — and the step that resolves that. The `open`
