@@ -691,7 +691,8 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
     earlier wave), so COMPLETE is the bar. An in-batch prerequisite named in ``held``
     (bundle dir names, #593) is not ready either: it is COMPLETE, but this run pushed no
     branch of it (its texts or its publish failed before the push), so the fold has nothing
-    of it to carry — its dependents are held while the rest of the run goes on. A
+    of it to carry — or, in merge mode, a wave boundary held it out of the merge for the same
+    reason (#864) — its dependents are held while the rest of the run goes on. A
     prerequisite **outside this batch** (a prior run's) is gated on its COMPLETE state —
     **except** an out-of-batch ``Depends on (merged)`` prereq, which keeps its stricter #107
     merge-gate (#186): nothing in *this* run carries an out-of-batch prereq's diff into the
@@ -765,6 +766,35 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
         if not unmet and not unmerged:
             runnable.append(d)
     return runnable
+
+
+def _patched(d: Path) -> bool:
+    """True unless bundle ``d`` is known to carry no patch (#864): a ``patch.diff`` that
+    cannot be read counts as patched, so the merge-mode hold fails closed."""
+    try:
+        return integrate._has_patch(d)
+    except (OSError, UnicodeDecodeError):
+        return True
+
+
+def _unpushed_way_out(d: Path) -> str:
+    """The way out for merge-mode bundle ``d``, held out of a wave boundary because this run
+    pushed no branch of it (#864). A brief with no usable target comes first: publish skips
+    it, so no record will ever name a PR. A record with a PR is an earlier attempt's, and
+    ``gh pr create`` fails while that PR is open (the record would then name no PR at all), so
+    it is closed before the re-publish."""
+    iid = d.name.removeprefix("issue_")
+    repo, base = publish._resolve_target(d)[:2]
+    if not (repo and base):
+        return (f"its brief names no usable `Repo + branch target`; fix the "
+                f"brief, publish it (`pdca publish {iid}`), merge the PR by hand, then re-run")
+    rec = publish._publish_record(d)
+    if not (isinstance(rec, dict) and rec.get("pr_url")):
+        return (f"it has no PR on record; publish it (`pdca publish {iid}`), "
+                f"merge the PR by hand, then re-run")
+    return (f"its PR on record is an earlier attempt's, so its head may not hold "
+            f"this patch; close it, re-publish (`pdca publish {iid}`) and merge the new PR by "
+            f"hand, or merge that PR by hand as it stands, then re-run")
 
 
 def _point_at_integration(integ: dict[tuple[str, str], str], runnable: list[Path],
@@ -2270,7 +2300,27 @@ def _drive_and_act(
         if k < len(wave_list) - 1 and do_publish:
             dry = cfg.publisher.mode == "stub"
             if cfg.wave_mode == "merge":
-                if merge.merge_wave(cfg, complete, dry_run=dry, method=cfg.merge_method):
+                # A patched member whose branch this run did not push (#864) — its re-publish
+                # failed before the push, its texts failed draft/T4, or publish skipped it for
+                # want of a target — is held out of the boundary, as stack mode holds it out of
+                # the fold (#593): its record, if any, is an earlier attempt's, whose PR may hold
+                # an older head. Never readied nor merged here; its dependents are held via
+                # `_runnable`, and the run goes on. A patch.diff that cannot be read counts as
+                # patched (fail closed). Not in a dry-run: the stub pushes nothing.
+                attempt = complete
+                if not dry:
+                    attempt = []
+                    for d in complete:
+                        if d.name in pushed or not _patched(d):
+                            attempt.append(d)
+                            continue
+                        if d.name not in held_unpushed:
+                            held_unpushed.add(d.name)
+                            print(f"flow: {d.name} pushed no branch this run, so this wave "
+                                  f"boundary did not ready or merge it and its PR (if any) is "
+                                  f"left as it is; bundles that depend on it are held this "
+                                  f"run; {_unpushed_way_out(d)}.", file=sys.stderr)
+                if merge.merge_wave(cfg, attempt, dry_run=dry, method=cfg.merge_method):
                     print(f"flow: wave {k} did not merge; STOPPING — later waves not run.",
                           file=sys.stderr)
                     break
