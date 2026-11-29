@@ -1749,6 +1749,134 @@ class StackModeFlow(unittest.TestCase):
         self.assertEqual(self._diff("main", branch), ["issue_LA.txt", "issue_LU.txt"])
 
 
+class MergeModeUnpushedHold(unittest.TestCase):
+    """#864, merge mode's half of #593: at a non-final wave boundary a patched member whose
+    branch this run did not push is held, not attempted — never handed to ``merge_wave``, so
+    an earlier attempt's PR is never readied or merged for it. Its dependents are held via
+    ``_runnable``; a sibling is merged and the run goes on. ``merge_wave`` is spied (no
+    ``gh``); publish and the text pre-pass are ``StackModeFlow``'s non-dry spies."""
+
+    TARGET = StackModeFlow.TARGET
+    _brief = StackModeFlow._brief
+    _live = StackModeFlow._live
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.cfg = _stub_config(self.tmp)
+        self.cfg.wave_mode = "merge"
+        self.merged: list[list[str]] = []
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _merge_spy(self):
+        return mock.patch.object(flow.merge, "merge_wave", lambda cfg, bundles, **k: (
+            self.merged.append([d.name for d in bundles]), 0)[1])
+
+    def _p_q_e_f(self, *, target: bool = True) -> None:
+        """P and its sibling Q in wave 0; E depends on P and F on Q, in wave 1."""
+        self._brief("P", target=target)
+        self._brief("Q")
+        self._brief("E", depends_on="P")
+        self._brief("F", depends_on="Q")
+
+    def _earlier_record(self, iid: str) -> None:
+        """An earlier attempt's publish record, which an iterate keeps."""
+        (self.cfg.bundle(iid) / "publish.json").write_text(json.dumps(
+            {"mode": "new-pr", "branch": f"fix/{iid}", "base": "main", "repo": self.TARGET[0],
+             "pr_url": f"https://github.com/{self.TARGET[0]}/pull/1"}), encoding="utf-8")
+
+    def _run(self, **live) -> tuple[dict, str]:
+        with self._live(**live), self._merge_spy(), redirect_stderr(io.StringIO()) as err:
+            results = flow.flow_ids(self.cfg, ["P", "Q", "E", "F"], do_act=False,
+                                    today="2026-11-29")
+        return results, err.getvalue()
+
+    def _held(self, results: dict, err: str, way_out: str) -> None:
+        """P is never handed to merge_wave; ONE line names it with ``way_out``; E is skipped
+        naming P; Q is merged and F built after it; no STOP."""
+        self.assertEqual(self.merged, [["issue_Q"]], err)
+        lines = [x for x in err.splitlines() if x.startswith("flow: issue_P pushed no branch")]
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("did not ready or merge it", lines[0])
+        self.assertIn("bundles that depend on it are held this run", lines[0])
+        self.assertIn(way_out, lines[0])
+        self.assertIn("issue_E skipped — prerequisite(s) not ready (P)", err)
+        self.assertNotEqual(results.get("E"), state.COMPLETE)
+        self.assertEqual(results.get("F"), state.COMPLETE, err)
+        self.assertNotIn("STOPPING", err)
+
+    def test_864_an_unpushed_re_publish_with_an_earlier_pr_is_held_not_merged(self) -> None:
+        # The bug: the boundary handed P to merge_wave, which readied and merged the
+        # earlier attempt's PR — its old head — on the old record.
+        self._p_q_e_f()
+        self._earlier_record("P")
+        results, err = self._run(fail_publish=frozenset({"P"}))
+        self._held(results, err, "close it, re-publish (`pdca publish P`) and merge the new "
+                                 "PR by hand, or merge that PR by hand as it stands")
+
+    def test_864_texts_that_failed_draft_hold_the_member_too(self) -> None:
+        self._p_q_e_f()
+        self._earlier_record("P")
+        results, err = self._run(fail_texts=frozenset({"issue_P"}))
+        self.assertIn("issue_P — publish texts not ready", err)
+        self._held(results, err, "close it, re-publish (`pdca publish P`)")
+
+    def test_864_a_first_publish_that_failed_is_held_with_the_no_record_way_out(self) -> None:
+        self._p_q_e_f()
+        results, err = self._run(fail_publish=frozenset({"P"}))
+        self.assertFalse((self.cfg.bundle("P") / "publish.json").exists())
+        self._held(results, err, "it has no PR on record; publish it (`pdca publish P`), "
+                                 "merge the PR by hand, then re-run")
+
+    def test_864_a_member_with_no_target_is_held_naming_its_brief(self) -> None:
+        self._p_q_e_f(target=False)
+        results, err = self._run()
+        self.assertFalse((self.cfg.bundle("P") / "publish.json").exists())
+        self._held(results, err, "its brief names no usable `Repo + branch target`; fix the "
+                                 "brief, publish it (`pdca publish P`), merge the PR by hand, "
+                                 "then re-run")
+
+    def test_864_every_pushed_member_is_attempted(self) -> None:
+        self._p_q_e_f()
+        results, err = self._run()
+        self.assertEqual(self.merged, [["issue_P", "issue_Q"]], err)
+        self.assertNotIn("pushed no branch", err)
+        self.assertTrue(all(s == state.COMPLETE for s in results.values()), err)
+
+    def test_864_an_unpatched_member_is_still_attempted(self) -> None:
+        # Nothing to push, nothing to hold: merge_wave decides what an empty patch means.
+        self._p_q_e_f()
+        orig = flow.integrate._has_patch
+        with mock.patch.object(flow.integrate, "_has_patch",
+                               lambda d: d.name != "issue_P" and orig(d)):
+            results, err = self._run(fail_publish=frozenset({"P"}))
+        self.assertEqual(self.merged, [["issue_P", "issue_Q"]], err)
+        self.assertNotIn("pushed no branch", err)
+
+    def test_864_an_unreadable_patch_counts_as_patched(self) -> None:
+        self._p_q_e_f()
+
+        def unreadable(d: Path) -> bool:
+            if d.name == "issue_P":
+                raise OSError("permission denied")
+            return True
+
+        with mock.patch.object(flow.integrate, "_has_patch", unreadable):
+            results, err = self._run(fail_publish=frozenset({"P"}))
+        self._held(results, err, "it has no PR on record")
+
+    def test_864_a_dry_run_holds_nothing(self) -> None:
+        # Stub publisher: the dry-run pushes nothing, so nothing is held for that.
+        self._p_q_e_f()
+        with self._merge_spy(), redirect_stderr(io.StringIO()) as err:
+            results = flow.flow_ids(self.cfg, ["P", "Q", "E", "F"], do_act=False,
+                                    today="2026-11-29")
+        self.assertEqual(self.merged, [["issue_P", "issue_Q"]], err.getvalue())
+        self.assertNotIn("pushed no branch", err.getvalue())
+        self.assertTrue(all(s == state.COMPLETE for s in results.values()), err.getvalue())
+
+
 class ProgName(unittest.TestCase):
     """The CLI's --help command name follows the per-instance console-script name
     (issue #73): resolved from argv[0], with a fallback for module invocation."""
