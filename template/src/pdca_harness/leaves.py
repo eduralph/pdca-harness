@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -2397,6 +2398,10 @@ def do_build(d: Path, cfg: Config) -> None:
     # cfg.builder.mode would run a command variant as a stub (or vice versa) (#134).
     n = attempt_no(d)
     builder = select_builder(d, cfg, n)  # escalate-on-iterate (#135); difficulty (#134)
+    if builder.mode == "command":
+        # The hold (#976) comes before ANY of Do: a refused Do clears no log, counts no
+        # attempt and launches nothing, so it writes no record but its one stderr line.
+        _hold_before_do(d)
     # Clear a stale tail from a prior attempt before EITHER backend runs — an iterate-do
     # archives it with its attempt, but a rebuild that didn't archive (a resumed run, a
     # backend switched to stub) would otherwise leave a log at the top level that describes
@@ -2415,19 +2420,20 @@ def do_build(d: Path, cfg: Config) -> None:
     # those failures with NO bundle-local trace at all — worse than before, since the stale
     # log was already cleared above — so a post-mortem was back to terminal scrollback for the
     # one failure mode most likely to hit a whole wave (#286 review).
+    run: dict = {}  # what the command path got to, for the report: `owned`, `staging` (#976)
     try:
         # The lane lock (#296 review) spans ensure + the whole builder invocation, so an
         # out-of-band gate read can never reconstruct the lane under the builder's feet
         # (it fails closed "lane busy" instead). Blocking: Do waits out a transient gate.
         with worktree.lane_lock(d, cfg, wait=True):
-            _do_build_command(d, cfg, builder, n)
+            _do_build_command(d, cfg, builder, n, run=run)
     except Exception as exc:  # noqa: BLE001 — capture, then re-raise for the caller
         try:
             # The log was cleared above, so one that exists now was written during THIS Do
             # — by the retry wrapper, attempt by attempt (#540). Overwriting it with one
             # record would destroy the post-mortem the retries built (#537). What is left
             # for this capture is a Do that died AROUND the leaf (`worktree.ensure`, the
-            # lane lock), which otherwise has nothing bundle-local at all.
+            # lane lock, a refused copy-in), which otherwise has nothing bundle-local at all.
             if error_log.exists():
                 print(f"leaves: {d.name} — Do failed; the builder's per-attempt record is "
                       f"in {BUILD_ERROR_LOG}", file=sys.stderr)
@@ -2438,20 +2444,577 @@ def do_build(d: Path, cfg: Config) -> None:
         except OSError:
             pass  # never let error-capture mask the real failure
         with contextlib.suppress(Exception):  # …nor may the report of what it left
-            _report_failed_do(d)
+            _report_failed_do(d, run.get("staging"), run.get("owned", ()),
+                              refused=isinstance(exc, DoRefused))
         raise
 
 
-def _do_residue(d: Path) -> list[str]:
-    """The Do artifacts actually in bundle ``d``: patch.diff, build-notes.md and the test
-    file(s) the brief names, those that exist. Read only — nothing here deletes them."""
-    names = ["patch.diff", "build-notes.md"]
-    names += [str(t) for t in brief.test_files(d / "brief.md")]
-    return [n for n in dict.fromkeys(names) if (d / n).is_file()]
+# ----------------------------------------------------------------------------
+# Only the driver brings Do's outputs into the bundle (#976, of #919): a bundle file counts
+# as evidence only if the beat that owns it wrote it (`state.EVIDENCE_OWNERS`). A command
+# builder writes into an output directory of its own; after it exits 0 the driver copies
+# the Do-owned names in (`_bring_in`); a Check- or sign-off-owned file in the bundle stops
+# Do. The builder is not confined (#977), so the driver compares the bundle with a listing
+# taken just before launch and takes out what it planted — in this bundle, not its siblings.
+# ----------------------------------------------------------------------------
+#: The environment variable a command builder reads its output directory from.
+DO_OUTPUT_ENV = "PDCA_DO_OUTPUT"
+#: ``<instance>.pdca-do/<bundle>-XXXXXXXX``, beside the instance root.
+DO_OUTPUT_SUFFIX = ".pdca-do"
+#: Prefixes of copy-in's temporary/backup files and of an entry being taken out: unowned.
+_COPY_IN_PREFIX = ".pdca-copy-in-"
+_REMOVING_PREFIX = ".pdca-removing-"
+#: What the driver writes into the bundle WHILE the builder runs: the retry wrapper's logs.
+_WRAPPER_WRITES = frozenset(name.casefold() for name in (BUILD_ERROR_LOG, BUILD_MEMORY_LOG))
+#: The names whose presence makes a bundle read past PLANNED (`state.state`).
+_PAST_PLAN = frozenset({"patch.diff", state.CLOSE_MARKER.casefold()})
 
 
-def _report_failed_do(d: Path) -> None:
-    """What a failed Do left in the bundle, and what a plain re-run would do next (#537).
+class DoRefused(RuntimeError):
+    """Do would not start, or would not bring the builder's output in (#976). The one line
+    naming the files is printed first and kept as ``output``; the message names no path, so
+    ``flow._isolate`` prints no second line naming them."""
+
+    def __init__(self, line: str) -> None:
+        super().__init__("Do refused — the reason is the 'Do refused' line printed above")
+        self.output = line
+
+
+def _refuse(d: Path, reason: str) -> DoRefused:
+    """Print the one line saying why Do will not go on, and return the error to raise."""
+    line = f"leaves: {d.name} — Do refused: {reason}"
+    print(line, file=sys.stderr, flush=True)
+    return DoRefused(line)
+
+
+def _hold_before_do(d: Path) -> None:
+    """Refuse to start Do while a Check- or sign-off-owned file that an iterate archives
+    sits in the bundle (:func:`state.later_beat_evidence`). Its presence is the hold and
+    moving it out the release; an unlistable bundle refuses too."""
+    try:
+        held = state.later_beat_evidence(d)
+    except OSError as exc:
+        raise _refuse(d, f"cannot list the bundle ({json.dumps(str(exc))}); the builder was "
+                         "not started.") from exc
+    if held:
+        raise _refuse(d, f"the bundle holds files only Check or sign-off may write: "
+                         f"{json.dumps(held)}; a Do beside them could make it read past "
+                         "Check. The builder was not started; a re-run is refused until "
+                         f"they are moved out of {json.dumps(str(d))}.")
+
+
+def _mine(name: str) -> bool:
+    """True if bundle path ``name`` may be Do's: a top-level name no other beat owns, or a
+    nested one under a first part no beat owns (:data:`state.EVIDENCE_OWNERS`)."""
+    parts = Path(name).parts
+    owners = state.evidence_owners(parts[0])
+    return not (owners if len(parts) > 1 else owners - {state.OWNER_DO})
+
+
+def _do_owned_names(d: Path) -> list[str]:
+    """What copy-in may bring into bundle ``d``, ``patch.diff`` LAST: the ``do`` rows of
+    :data:`state.EVIDENCE_OWNERS` and the brief's test path(s), bundle-relative (one that is
+    absolute or climbs out with ``..`` is dropped). Read once per Do, before the builder
+    starts: the brief is a bundle file the builder could rewrite."""
+    names = [n for n, owner in state.EVIDENCE_OWNERS.items() if owner == state.OWNER_DO]
+    names += [t.as_posix() for t in brief.test_files(d / "brief.md")
+              if not (t.is_absolute() or ".." in t.parts)]
+    return [n for n in dict.fromkeys(names) if n != "patch.diff"] + ["patch.diff"]
+
+
+def _output_base(cfg: Config) -> Path:
+    """``<instance>.pdca-do``: beside the instance root, so outside every bundle in it."""
+    root = Path(os.path.abspath(cfg.root))
+    return root.parent / f"{root.name}{DO_OUTPUT_SUFFIX}"
+
+
+def _new_output_dir(d: Path, cfg: Config, wt: Path | None) -> Path:
+    """A fresh output directory for this Do, outside the bundle and the worktree; the
+    retries of this Do reuse it (#537). Returned as its real path, read before launch:
+    copy-in takes files only from there, so a later link in its place leads nowhere."""
+    base = _output_base(cfg)
+    for _ in range(3):
+        try:
+            base.mkdir(exist_ok=True)
+            out = Path(os.path.realpath(tempfile.mkdtemp(prefix=f"{d.name}-", dir=base)))
+            break
+        except FileNotFoundError:
+            continue  # another Do removed the emptied parent in between: make it again
+    else:
+        raise RuntimeError(f"could not create the builder's output directory under {base}")
+    for label, protected in (("bundle", d), ("worktree", wt)):
+        if protected is not None and out.is_relative_to(os.path.realpath(protected)):
+            shutil.rmtree(out, ignore_errors=True)
+            raise RuntimeError(f"the builder's output directory {out} would lie inside the "
+                               f"{label} {protected}; move the instance or the target "
+                               "checkout so they do not nest, then re-run")
+    return out
+
+
+def _drop_output_dir(cfg: Config, out: Path, *, only_if_empty: bool = False) -> None:
+    """Remove a Do's output directory once nothing in it is needed, and the shared parent
+    once that is empty. Never raises: a leftover is only clutter, and must not turn a Do
+    that reached BUILT into a failed one."""
+    try:
+        if only_if_empty:
+            out.rmdir()  # only succeeds when empty
+        else:
+            shutil.rmtree(out)
+    except Exception:  # noqa: BLE001 — e.g. a deep tree's RecursionError (3.11)
+        return
+    with contextlib.suppress(OSError):
+        _output_base(cfg).rmdir()  # only succeeds when empty
+
+
+def _content(p: Path, follow: bool) -> tuple:
+    """A regular file's size and content hash, read from ONE open file (through a link if
+    ``follow``), so it cannot be swapped between the check and the read; else its type."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)  # a FIFO must not block the driver
+    try:
+        fd = os.open(p, flags if follow else flags | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return ("?",)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ("other", stat.S_IFMT(st.st_mode))
+        h = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            h.update(chunk)
+        return ("file", st.st_size, h.hexdigest())
+    except OSError:
+        return ("?",)
+    finally:
+        os.close(fd)
+
+
+def _fingerprint(p: Path) -> tuple:
+    """What one bundle entry IS, to tell whether the builder changed it: for it and each
+    entry under it, a file's size and content hash, a link's target AND the content a reader
+    gets through it, a directory's mark, or ``gone`` / ``?``. Walked with a stack, not
+    recursion, so no depth of directories makes it raise; it never enters a linked one."""
+    found: list[tuple] = []
+    todo = [p]
+    while todo:
+        q = todo.pop()
+        rel = str(q)[len(str(p)):]
+        try:
+            st = os.lstat(q)
+            if stat.S_ISDIR(st.st_mode):
+                todo += [q / n for n in sorted(os.listdir(q), reverse=True)]
+                found.append((rel, "dir"))
+            elif stat.S_ISLNK(st.st_mode):
+                found.append((rel, "link", os.readlink(q), _content(q, True)))
+            else:
+                found.append((rel, *_content(q, False)))
+        except FileNotFoundError:
+            found.append((rel, "gone"))
+        except OSError:
+            found.append((rel, "?"))
+    return tuple(found)
+
+
+def _audited(name: str) -> bool:
+    """True for a top-level bundle entry a beat other than Do owns, bar the logs the retry
+    wrapper writes while the builder runs: the builder must leave it as it found it."""
+    return (name.casefold() not in _WRAPPER_WRITES
+            and bool(state.evidence_owners(name) - {state.OWNER_DO}))
+
+
+def _bundle_listing(d: Path, owned: list[str]) -> dict[str, tuple]:
+    """The pre-launch listing: each audited top-level entry of bundle ``d``, and each path
+    of ``owned`` that may be Do's, with its :func:`_fingerprint`. Raises ``OSError`` when
+    the bundle cannot be listed."""
+    listing = {name: _fingerprint(d / name) for name in os.listdir(d) if _audited(name)}
+    return listing | {n: _fingerprint(d / n) for n in owned if _mine(n)}
+
+
+class _Audit(NamedTuple):
+    """What :func:`_audit_bundle` found in a bundle the builder had access to."""
+    held: list[str]     # Check/sign-off files that hold the next Do back; left in place
+    planted: list[str]  # audited entries that appeared; taken out
+    changed: list[str]  # audited entries there at launch that changed or went; named only
+    direct: list[str]   # Do-owned paths written straight into the bundle; taken out
+
+
+def _audit_bundle(d: Path, before: dict[str, tuple], owned: list[str],
+                  copied: list[str] = ()) -> _Audit:
+    """Compare bundle ``d`` with its pre-launch listing ``before`` (#976). *planted*: an
+    audited entry not there at launch (no beat that runs during Do writes one), or a
+    changed rubric snapshot, which the next Do makes again once it is gone (`rubric.load`);
+    *changed*: any other entry there at launch that differs or is gone, not put back
+    (#920); *direct*: a path of ``owned`` that copy-in did not bring (``copied``) and that
+    appeared or changed. Raises ``OSError`` when the bundle cannot be listed."""
+    names = sorted(os.listdir(d))
+    held = state.later_beat_evidence(d, names)
+    audited = [n for n in names if n not in held and _audited(n)]
+    planted = [n for n in audited if n not in before]
+    changed = [n for n in audited if n in before and _fingerprint(d / n) != before[n]]
+    planted += [n for n in changed if n.casefold() == rubric_mod.SNAPSHOT.casefold()]
+    changed = [n for n in changed if n not in planted]
+    changed += [n for n in before if n not in owned and n not in names]
+    direct = [n for n in owned if _mine(n) and n not in copied and os.path.lexists(d / n)
+              and _fingerprint(d / n) != before.get(n)]
+    return _Audit(held, planted, changed, direct)
+
+
+def _scrub_planted(d: Path, planted: list[str]) -> tuple[list[str], list[str]]:
+    """Take ``planted`` back out of bundle ``d``; returns ``(removed, stuck)``, never raises.
+    Each entry is first RENAMED to an unowned ``.pdca-removing-…`` name, so it stops
+    counting at once whatever it is, then deleted. ``stuck`` could not even be renamed —
+    nor is one under a directory that is a link: the driver never removes through one."""
+    removed: list[str] = []
+    stuck: list[str] = []
+    for name in planted:
+        aside = d / f"{_REMOVING_PREFIX}{os.urandom(8).hex()}"
+        try:
+            if any(not stat.S_ISDIR(_lmode(d / p)) for p in list(Path(name).parents)[:-1]):
+                raise PermissionError("a directory above it is a link")
+            os.rename(d / name, aside)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            stuck.append(name)
+            continue
+        removed.append(name)
+        try:
+            if aside.is_dir() and not aside.is_symlink():
+                shutil.rmtree(aside)
+            else:
+                aside.unlink()
+        except Exception as exc:  # noqa: BLE001 — e.g. a deep tree's RecursionError (3.11)
+            print(f"leaves: {d.name} — could not delete {json.dumps(aside.name)} "
+                  f"({json.dumps(str(exc))}); under that name it is not state, delete it "
+                  "by hand.", file=sys.stderr)
+    return removed, stuck
+
+
+def _lmode(p: Path) -> int:
+    """The mode of ``p`` itself (a link's, not its target's); 0 when it cannot be read."""
+    try:
+        return os.lstat(p).st_mode
+    except OSError:
+        return 0
+
+
+def _odd_past_plan(d: Path, names: list[str]) -> list[str]:
+    """The ``patch.diff`` / close marker entries of ``names`` that are no regular file — a
+    directory, a link — which copy-in must not paper over (fail-closed)."""
+    return [n for n in names if n.casefold() in _PAST_PLAN and not stat.S_ISREG(_lmode(d / n))]
+
+
+def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck: list[str],
+                  changed: list[str], stale: list[str] = ()) -> str:
+    """The ONE line naming what the builder left in the bundle that it must not have (#976).
+    Every name goes through ``json.dumps``, so a newline or terminal escape in one cannot
+    split the line; the state is read, not assumed, and the next step given is the true one."""
+    said = []
+    if held:
+        said.append(f"the bundle holds files only Check or sign-off may write: "
+                    f"{json.dumps(held)}")
+    if removed:
+        said.append(f"{json.dumps(removed)}, written straight into the bundle, was taken "
+                    "out again")
+    if stuck:
+        said.append(f"{json.dumps(stuck)}, written straight into the bundle, could NOT be "
+                    "taken out")
+    if changed:
+        said.append(f"{json.dumps(changed)}, there when the builder started, changed or went "
+                    "while it ran and is not put back (#920): put those right by hand now — the "
+                    "next Do, which a `pdca flow` run can start by itself in its next round, "
+                    "builds on them as they are and does not flag them again")
+    if stale:
+        said.append(f"{json.dumps(stale)}, in the bundle from before this Do, has no copy in "
+                    "the builder's output directory, so it is not this Do's")
+    try:
+        now = state.state(d)
+    except Exception:  # noqa: BLE001 — this line must still be printed
+        now = "unreadable"
+    if now != state.PLANNED:  # only what the builder did can do that (an unwritable bundle)
+        nxt = ("do NOT trust that state, which only what the builder did gives it: put right "
+               "by hand every file this line names before anything else runs on it.")
+    elif held:
+        nxt = (f"a re-run is refused until {json.dumps(held)} are moved out of "
+               f"{json.dumps(str(d))}.")
+    elif stuck or stale:
+        nxt = f"move {json.dumps([*stuck, *stale])} out of {json.dumps(str(d))} before a re-run."
+    elif changed:
+        nxt = "a re-run is not refused for them."
+    else:
+        nxt = f"a builder writes its outputs only to ${DO_OUTPUT_ENV}."
+    return (f"after the builder {how}, {'; '.join(said)}. Nothing was copied in and the "
+            f"bundle reads {now}; {nxt}")
+
+
+def _dest_refusal(d: Path, name: str) -> str | None:
+    """Why copy-in must not write ``name`` into bundle ``d``, or ``None`` (#976). Each part
+    already there must be a real directory, the last a regular file, never a link — a
+    ``t -> .`` link would turn a test file ``t/SUMMARY.md`` into the bundle's own
+    ``SUMMARY.md``. As written and as resolved, the path must be one Do may own."""
+    if not _mine(name):
+        return f"{json.dumps(name)} is a path another beat owns"
+    parts = Path(name).parts
+    cur = d
+    for i, part in enumerate(parts):
+        cur = cur / part
+        shown = json.dumps(Path(*parts[:i + 1]).as_posix())
+        if os.path.islink(cur):
+            return f"{shown} in the bundle is a symbolic link"
+        if not os.path.lexists(cur):
+            break
+        if i == len(parts) - 1 and not stat.S_ISREG(os.lstat(cur).st_mode):
+            return f"{shown} in the bundle is not a regular file"
+        if i < len(parts) - 1 and not stat.S_ISDIR(os.lstat(cur).st_mode):
+            return f"{shown} in the bundle is not a directory"
+    real_bundle = Path(os.path.realpath(d))
+    real = Path(os.path.realpath(d / name))
+    if real == real_bundle or not real.is_relative_to(real_bundle):
+        return f"{json.dumps(name)} resolves outside the bundle"
+    if not _mine(real.relative_to(real_bundle).as_posix()):
+        return f"{json.dumps(name)} resolves to a path another beat owns"
+    return None
+
+
+def _make_parents(d: Path, parent: Path, made: list[Path]) -> None:
+    """Create the missing directories from bundle ``d`` down to ``parent`` one by one, each
+    added to ``made`` (outermost first) as soon as it exists, so an undo can remove it."""
+    cur = d
+    for part in parent.relative_to(d).parts:
+        cur = cur / part
+        if not os.path.lexists(cur):
+            cur.mkdir()
+            made.append(cur)
+
+
+#: One file copy-in renamed into the bundle: its name, where it went, and where the file
+#: it replaced was moved aside (``None`` when there was none) — what undoing it needs.
+_CopiedIn = tuple[str, Path, "Path | None"]
+
+
+def _undo_copy_in(undo: list[_CopiedIn], copied: list[str], made: list[Path]) -> list[str]:
+    """Put back what copy-in replaced and remove what it added — FILES first, ``patch.diff``
+    first among them so the bundle reads PLANNED again at once, then the directories it
+    made, innermost first. Returns the names it could not undo."""
+    failed: list[str] = []
+    for name, dest, backup in sorted(undo, key=lambda entry: entry[0] != "patch.diff"):
+        try:
+            if backup is not None:
+                os.replace(backup, dest)
+            else:
+                dest.unlink(missing_ok=True)
+        except OSError:
+            failed.append(name)
+            continue
+        if name in copied:
+            copied.remove(name)
+    for p in reversed(made):
+        with contextlib.suppress(OSError):
+            p.rmdir()
+    return failed
+
+
+def _new_copy(src: Path, where: Path) -> Path:
+    """A copy of ``src`` under a fresh ``.pdca-copy-in-…`` name in directory ``where``, with
+    the mode a new file there gets — ``0o666``, or ``0o777`` when ``src`` is executable,
+    less the umask — not ``mkstemp``'s ``0o600``. Neither end follows a symbolic link."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    mode = 0o777 if os.lstat(src).st_mode & stat.S_IXUSR else 0o666
+    for _ in range(100):
+        tmp = where / f"{_COPY_IN_PREFIX}{os.urandom(6).hex()}"
+        try:
+            out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"no free {_COPY_IN_PREFIX}* name in {where}")
+    try:
+        with os.fdopen(out_fd, "wb") as out, \
+                os.fdopen(os.open(src, os.O_RDONLY | nofollow), "rb") as inp:
+            shutil.copyfileobj(inp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _copy_in(d: Path, staging: Path, owned: list[str],
+             copied: list[str]) -> tuple[list[_CopiedIn], list[Path]]:
+    """Copy the names of ``owned`` from the output directory ``staging`` (its real path, read
+    before launch) into bundle ``d``, in that order, ``patch.diff`` LAST. Fail-closed: each
+    source must be a regular file whose real path is its own place under ``staging`` (no
+    link on the way, ``staging`` itself included) and each destination pass
+    :func:`_dest_refusal`, or nothing is copied. Each file goes to a temporary name, then is
+    renamed into place; a file it replaces is moved aside. A failure part-way undoes it all
+    — temporary files, files, then directories — and re-raises. ``copied`` collects the
+    names renamed in."""
+    plan: list[tuple[str, Path, Path]] = []
+    for name in owned:
+        src, dest = staging / name, d / name
+        if not os.path.lexists(src):
+            continue  # a bundle copy of a Do-owned name with none staged refused before
+        if not stat.S_ISREG(os.lstat(src).st_mode) or os.path.realpath(src) != str(src):
+            raise _refuse(d, f"the builder's {json.dumps(name)} is not a regular file inside "
+                             f"its output directory {json.dumps(str(staging))}; nothing was "
+                             f"copied in and the bundle stays {state.PLANNED}.")
+        why = _dest_refusal(d, name)
+        if why:
+            raise _refuse(d, f"{why}, so the builder's {json.dumps(name)} cannot be copied "
+                             f"there; nothing was copied in and the bundle stays "
+                             f"{state.PLANNED}.")
+        plan.append((name, src, dest))
+    temps: list[Path] = []
+    undo: list[_CopiedIn] = []
+    made: list[Path] = []
+    try:
+        for _name, src, dest in plan:
+            _make_parents(d, dest.parent, made)
+            temps.append(_new_copy(src, dest.parent))
+        for (name, _src, dest), tmp in zip(plan, temps):
+            backup = None
+            if os.path.lexists(dest):
+                backup = dest.with_name(f"{_COPY_IN_PREFIX}{os.urandom(6).hex()}")
+                os.replace(dest, backup)  # nothing is made under that name if this fails
+            undo.append((name, dest, backup))
+            os.replace(tmp, dest)
+            copied.append(name)
+    except BaseException:
+        # The temporary copies go FIRST, then the files renamed in, then the directories:
+        # a directory copy-in made can only be removed once it is empty.
+        for tmp in temps:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        _undo_copy_in(undo, copied, made)
+        raise
+    return undo, made
+
+
+def _copy_in_left_unsafe(d: Path, before: dict[str, tuple], owned: list[str],
+                         copied: list[str]) -> str | None:
+    """The bundle read back once copy-in is done: why it must be undone, or ``None`` (#976).
+    Copy-in only adds Do's own files, ``patch.diff`` among them, so anything else
+    :func:`_audit_bundle` finds, a copied file that resolves elsewhere, or a state other
+    than BUILT came from outside it — as does a bundle that cannot be read back."""
+    try:
+        audit = _audit_bundle(d, before, owned, copied)
+        now = state.state(d)
+        real_bundle = Path(os.path.realpath(d))
+        astray = [n for n in copied if Path(os.path.realpath(d / n)) != real_bundle / n]
+    except Exception as exc:  # noqa: BLE001 — unreadable is unsafe
+        return f"the bundle could not be read back after copy-in ({json.dumps(repr(exc))})"
+    said = []
+    if audit.held:
+        said.append(f"the bundle held files only Check or sign-off may write: "
+                    f"{json.dumps(audit.held)}")
+    if audit.planted or audit.direct:
+        said.append(f"{json.dumps([*audit.planted, *audit.direct])} had appeared in it")
+    if audit.changed:
+        said.append(f"{json.dumps(audit.changed)} had changed or gone")
+    if astray:
+        said.append(f"{json.dumps(astray)} no longer resolved into the bundle")
+    if not said and now != state.BUILT:
+        said.append(f"the bundle read {now}, not {state.BUILT}")
+    return ("once copy-in was done, " + "; ".join(said)) if said else None
+
+
+def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]) -> bool:
+    """After a builder exited 0: take in its Do-owned outputs, or refuse (#976). True once
+    they are in; False when it staged no ``patch.diff``: then nothing is copied in, as
+    notes or a test alone would sit in a PLANNED bundle with no copy in the next Do's
+    output directory, and that Do would refuse over them.
+
+    What the builder planted or wrote straight into the bundle is taken back out. Nothing
+    is copied in, and Do raises with ONE line naming everything found, while a Check or
+    sign-off file is there (it stays, and holds every later Do back), when anything else
+    appeared or changed, when a plant could not be taken out or was no regular file at
+    ``patch.diff`` / the close marker, or when a Do-owned file in the bundle (written
+    straight into it, or there from before) has no copy in the output directory to replace
+    it. Otherwise copy-in, then the read-back, which takes the copy-in out again."""
+    try:
+        audit = _audit_bundle(d, before, owned)
+    except Exception as exc:  # noqa: BLE001 — whatever stops the audit, it fails closed
+        names = [n for n in ("patch.diff", state.CLOSE_MARKER) if os.path.lexists(d / n)]
+        stuck = _scrub_planted(d, names)[1]
+        also = (f"; {json.dumps(stuck)}, written straight into it, could NOT be taken out"
+                if stuck else "")
+        raise _refuse(d, f"cannot read the bundle after the builder exited "
+                         f"({json.dumps(repr(exc))}), so it cannot be shown to hold no "
+                         f"Check/sign-off files{also}; nothing was copied in.") from exc
+    odd = _odd_past_plan(d, [*audit.planted, *audit.direct])
+    removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
+    # What a copy from the output directory replaces: a Do-owned name, or the close marker
+    # (replaced by the staged patch.diff). With no such copy staged it fails closed; with no
+    # patch.diff staged nothing is copied, so nothing replaces it.
+    no_patch = not os.path.lexists(staging / "patch.diff")
+    replaced = [n for n in removed if n in audit.direct or n.casefold() in _PAST_PLAN]
+    unstaged = [n for n in replaced if no_patch
+                or not os.path.lexists(staging / (n if n in audit.direct else "patch.diff"))]
+    stale = [n for n in owned if _mine(n) and n not in audit.direct
+             and os.path.lexists(d / n) and not os.path.lexists(staging / n)]
+    if (audit.held or audit.changed or stuck or odd or unstaged or stale
+            or any(n not in replaced for n in removed)):
+        raise _refuse(d, _planted_line(d, "exited", audit.held, removed, stuck,
+                                       audit.changed, stale))
+    if no_patch:
+        print(f"leaves: {d.name} — the builder exited 0 but left no patch.diff in its "
+              f"output directory {staging}, which is kept; nothing was copied in and the "
+              f"bundle stays {state.PLANNED}.", file=sys.stderr)
+        return False
+    copied: list[str] = []
+    undo, made = _copy_in(d, staging, owned, copied)
+    try:
+        unsafe = _copy_in_left_unsafe(d, before, owned, copied)
+    except BaseException:
+        _undo_copy_in(undo, copied, made)  # stopped before the read-back said it is Do's
+        raise
+    if unsafe:
+        left = _undo_copy_in(undo, copied, made)
+        with contextlib.suppress(OSError):  # …and whatever appeared beside it goes too
+            again = _audit_bundle(d, before, owned)
+            left += _scrub_planted(d, [*again.planted, *again.direct])[1]
+        undone = ("what copy-in had added, and anything that had appeared, was taken out "
+                  "again" if not left else
+                  f"{json.dumps(sorted(set(left)))} could NOT be taken out again; move those "
+                  "out by hand")
+        raise _refuse(d, f"{unsafe}; {undone}. The builder's output stays in "
+                         f"{json.dumps(str(staging))}. Move any Check or sign-off file out "
+                         f"of {json.dumps(str(d))}, then re-run.")
+    for _name, _dest, backup in undo:
+        if backup is not None:
+            with contextlib.suppress(OSError):
+                backup.unlink()
+    if replaced:
+        print(f"leaves: {d.name} — the builder also wrote {json.dumps(replaced)} straight "
+              "into the bundle; taken out again, and the copies from its output directory "
+              "were brought in instead.", file=sys.stderr)
+    return True
+
+
+def _clean_after_builder(d: Path, before: dict[str, tuple], owned: list[str],
+                         how: str) -> None:
+    """After a builder that failed, raised or was stopped (#976): nothing is copied in,
+    what it planted is taken out, and all it left that it must not have is named on ONE
+    line. Never raises an ``Exception``: the caller re-raises the builder's own failure."""
+    try:
+        try:
+            audit = _audit_bundle(d, before, owned)
+        except Exception:  # noqa: BLE001 — still take out what makes it read past PLANNED
+            names = [n for n in ("patch.diff", state.CLOSE_MARKER) if os.path.lexists(d / n)]
+            audit = _Audit([], names, [], [])
+        removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
+        if audit.held or removed or stuck or audit.changed:
+            print(f"leaves: {d.name} — "
+                  f"{_planted_line(d, how, audit.held, removed, stuck, audit.changed)}",
+                  file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001 — the report must not replace what it reports on
+        pass
+
+
+def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
+                      refused: bool = False) -> None:
+    """What a failed Do left, and what a plain re-run would do next (#537). Since #976 a
+    failed Do copies nothing in: the builder's work stays in its output directory, kept
+    when it holds anything, and named with the names read before launch (``owned``).
 
     Printed for EVERY failed Do — transient, substantive or setup — because the honest
     next action depends on the residue, not on why the builder died. The state is ASKED
@@ -2460,44 +3023,70 @@ def _report_failed_do(d: Path) -> None:
     Check on it, not Do (driver.py:76). Reporting only — nothing here deletes anything.
     """
     issue = d.name.removeprefix("issue_")
-    left = _do_residue(d)
-    if left:
-        print(f"leaves: {d.name} — left in the bundle: {', '.join(left)}. That is an "
-              "unfinished attempt's work, not a finished build; nothing deletes it.",
-              file=sys.stderr)
+    # A refusal's line says what is in the bundle (a copy-in it could not take out again,
+    # too), so the report defers to it rather than say "nothing" over it.
+    said = ("the 'Do refused' line above says what is in the bundle" if refused
+            else "nothing was copied into the bundle")
+    if staging is not None and staging.is_dir():
+        left = ", ".join(n for n in owned if (staging / n).is_file()) or "none of its outputs"
+        print(f"leaves: {d.name} — {said}; the builder's output directory is kept at "
+              f"{staging} ({left}), and nothing deletes it.", file=sys.stderr)
     else:
-        print(f"leaves: {d.name} — no patch.diff, build-notes.md or brief-named test file "
-              "was left in the bundle.", file=sys.stderr)
+        print(f"leaves: {d.name} — {said}, and no patch.diff, build-notes.md or brief-named "
+              "test file was left in an output directory.", file=sys.stderr)
     now = state.state(d)
+    try:
+        held = state.later_beat_evidence(d)
+    except OSError:
+        held = []
     if now == state.BUILT:
         advice = (f"the bundle now reads {now}, so a plain re-run (`pdca run {issue}`) runs "
                   "CHECK on that unfinished patch.diff, not Do. To rebuild instead, move "
                   "patch.diff out of the bundle first.")
+    elif now == state.PLANNED and held:
+        advice = (f"the bundle still reads {now}, but a plain re-run (`pdca run {issue}`) is "
+                  "refused until the Check/sign-off files named above are moved out of it.")
+    elif now == state.PLANNED and refused:
+        advice = (f"the bundle still reads {now}; read the 'Do refused' line above before a "
+                  f"plain re-run (`pdca run {issue}`), which builds again in a fresh output "
+                  "directory.")
     elif now == state.PLANNED:
         advice = (f"the bundle still reads {now}, so a plain re-run (`pdca run {issue}`) "
                   "starts Do again.")
-        if left:
-            advice += (" That builder is NOT told the files above are residue; move them "
-                       "aside first if they should not be built on.")
-    else:
-        advice = f"the bundle reads {now}; `pdca status` shows what a re-run does next."
+    else:  # Do ran at PLANNED and copied nothing in: only what the builder did explains it
+        advice = (f"the bundle reads {now} only because of what the builder did; do NOT "
+                  "trust that state — put right by hand the files named above.")
     print(f"leaves: {d.name} — next: {advice}", file=sys.stderr)
 
 
-def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None:
+def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
+                      run: dict | None = None) -> None:
     """Run Do on a command backend: set up isolation, then invoke the leaf resiliently.
 
     Every failure here — setup or invocation — still reaches `build.error.log` and is still
     re-raised, so `flow._isolate` contains it and drops just this bundle: an INVOCATION
     failure is recorded attempt by attempt by `_invoke_leaf_resilient`, a SETUP failure by
     the caller's capture.
+
+    The builder writes into an output directory of its own (``$PDCA_DO_OUTPUT``, #976);
+    after it exits 0 the driver copies the Do-owned names in (:func:`_bring_in`). ``run``
+    receives ``owned`` and ``staging`` for the caller's failure report.
     """
+    run = {} if run is None else run
     _record_loop_attempt(d, n, builder, cfg)
+    # What copy-in may bring in, read from the brief BEFORE the builder starts (#976).
+    owned = run["owned"] = _do_owned_names(d)
     # Isolate Do in a per-cycle worktree off the base (issue #94) so the host's
     # primary checkout is never mutated. Best-effort for the cases isolation can't apply
     # (None ⇒ edit in place); a real checkout whose base ref won't resolve RAISES (#235).
     wt = worktree.ensure(d, cfg)
     profile = cfg.profile(builder)
+    # The builder's output directory (#976), fresh for this Do and shared by its retries.
+    # Every family with a grounding flag is granted it ON TOP of what it had: it lies outside
+    # a codex sandbox's cwd and outside what claude's `acceptEdits` covers (the bundle grant
+    # stays until #977).
+    out = run["staging"] = _new_output_dir(d, cfg, wt)
+    grant = [profile.grounding_flag, str(out)] if profile.grounding_flag else []
     if wt and profile.cwd_discovery:
         # A cwd-discovery family (claude) finds its subagents AND the builder_guard
         # PreToolUse hook by walking up from its cwd, so cwd MUST stay the harness root
@@ -2507,23 +3096,24 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
         # the profile's grounding flag + the prompt instead (as in #94), not by cwd.
         # (The profile is the SELECTED builder's, so an escalated/variant claude
         # backend gets this too.)
-        extra = [profile.grounding_flag, str(wt)] if profile.grounding_flag else None
+        extra = [profile.grounding_flag, str(wt), *grant] if profile.grounding_flag else None
         workdir, env = cfg.root, {"PDCA_WORKTREE": str(wt)}
     elif wt:
         # Other command builders (codex, a local agentic CLI) have no cwd-walking agent
         # machinery, so CONFINE them by running *in* the worktree (cwd): otherwise the
         # leaf is launched from the harness root with nothing stopping it from writing
         # the host checkout or a sibling repo, breaking one-bundle-one-diff (issue #136).
-        # But the builder must ALSO read brief.md and write its artifacts (patch.diff /
-        # the test / build-notes.md) in the BUNDLE dir, which is outside that cwd — and a
-        # sandboxing family (codex `--sandbox workspace-write`) can only write cwd + roots
-        # granted with its grounding flag. So grant the bundle dir as an extra writable
-        # root (#230); a family with no grounding flag (generic) is unsandboxed and reaches
-        # it anyway. cwd stays the worktree, so #136 still confines source edits.
+        # But the builder must ALSO read brief.md in the BUNDLE dir, which is outside that
+        # cwd — and a sandboxing family (codex `--sandbox workspace-write`) can only write
+        # cwd + roots granted with its grounding flag. So the bundle dir stays an extra
+        # writable root (#230) beside the output directory; a family with no grounding
+        # flag (generic) is unsandboxed and reaches both anyway. cwd stays the worktree, so
+        # #136 still confines source edits.
         workdir, env = wt, {"PDCA_WORKTREE": str(wt)}
-        extra = [profile.grounding_flag, str(d)] if profile.grounding_flag else None
+        extra = [profile.grounding_flag, str(d), *grant] if profile.grounding_flag else None
     else:
-        workdir, env, extra = cfg.root, None, None  # best-effort: edit in place, as before
+        workdir, env, extra = cfg.root, {}, grant or None  # best-effort: edit in place
+    env[DO_OUTPUT_ENV] = str(out)
     if not profile.native_guard:
         # A family without its own PreToolUse STOP hook gets the driver's `gh`
         # PATH shim — the same builder_guard rules, enforced vendor-neutrally.
@@ -2536,13 +3126,23 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
     # derivation, as at the other three call sites: build.error.log → build.memory.jsonl,
     # the same file this call used to name explicitly (#420 unchanged).
     #
-    # Attempt 1 is sent exactly today's prompt, built here as before. A retry is told its
-    # predecessor died mid-flight and that anything it finds is that attempt's residue
-    # (`_build_prompt(dead_attempts=…)`) — `worktree.ensure` ran once, above, so the
-    # worktree and the bundle still hold whatever the dead attempt left. `spent` counts
+    # Attempt 1 is sent the task prompt, built here. A retry is told its predecessor died
+    # mid-flight and that anything it finds is that attempt's residue
+    # (`_build_prompt(dead_attempts=…)`) — `worktree.ensure` and the output directory were
+    # set up once, above, so both still hold whatever the dead attempt left. Each retry
+    # gets the rubric text read here (#976): reading it again would re-create a snapshot a
+    # dead attempt deleted, and hide that from the audit. `spent` counts
     # the attempts actually spawned (the wrapper asks for attempt N's prompt right before
     # spawning it), which is what the failure report names — not the budget.
-    first = _build_prompt(d, cfg, worktree_root=wt)
+    try:
+        rubric = rubric_mod.for_builder(d, cfg, worktree_root=wt)
+        first = _build_prompt(d, cfg, worktree_root=wt, output_dir=out, rubric=rubric)
+        # The pre-launch listing (#976), taken LAST — after the driver's own Do-time writes
+        # (the attempt ledger, the rubric snapshot) — and the builder is judged against it.
+        before = _bundle_listing(d, owned)
+    except BaseException:
+        _drop_output_dir(cfg, out)  # nothing was launched: nothing in it is the builder's
+        raise
     spent = 0
 
     def prompt_for(attempt: int) -> str:
@@ -2550,15 +3150,17 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
         spent = attempt
         if attempt == 1:
             return first
-        return _build_prompt(d, cfg, worktree_root=wt, dead_attempts=attempt - 1)
+        return _build_prompt(d, cfg, worktree_root=wt, dead_attempts=attempt - 1,
+                             output_dir=out, rubric=rubric)
 
     try:
-        # Watch the bundle d so the heartbeat shows patch.diff / build-notes.md appearing.
+        # Watch the output directory, where the builder writes, so the heartbeat shows
+        # patch.diff / build-notes.md appearing there.
         err = _invoke_leaf_resilient(
             builder, workdir, prompt_for,
             error_log=d / BUILD_ERROR_LOG,
             label=f"Do {d.name}",
-            status=lambda: progress.bundle_activity(d, ("patch.diff", "build-notes.md")),
+            status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
             stream_json=True,  # Tier 3: show the builder's live tool-use
             env=env, extra_argv=extra, cfg=cfg,
         )
@@ -2567,12 +3169,38 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
         # write's OSError FROM the builder's own failure; Do's contract is that the
         # builder's failure — not the bookkeeping about it — reaches the flow (#286).
         err = unwritable.__cause__
-        if err is None:
+        if err is None:  # an OSError of the builder's own: it may have planted first (#976)
+            _clean_after_builder(d, before, owned, "failed")
+            _drop_output_dir(cfg, out, only_if_empty=True)
             raise
         print(f"leaves: {d.name} — could not write {BUILD_ERROR_LOG} ({unwritable})",
               file=sys.stderr)
+    except BaseException as exc:
+        # The builder (or the wrapper) raised, or a KeyboardInterrupt / SystemExit landed
+        # while it ran (#976). It may have planted first, so it gets the failed builder's
+        # clean-up before the error goes on.
+        _clean_after_builder(d, before, owned,
+                             "failed" if isinstance(exc, Exception) else "was stopped")
+        _drop_output_dir(cfg, out, only_if_empty=True)
+        raise
     if err is None:
+        try:
+            taken = _bring_in(d, out, before, owned)
+        except BaseException as exc:
+            # A refusal cleaned up and printed its line itself; anything else (an I/O
+            # failure copy-in undid, an interrupt) gets the same clean-up as above.
+            if not isinstance(exc, DoRefused):
+                _clean_after_builder(d, before, owned,
+                                     "exited" if isinstance(exc, Exception) else "was stopped")
+            _drop_output_dir(cfg, out, only_if_empty=True)  # kept for the report if not empty
+            raise
+        # Taken in: the output directory has served its purpose. Else kept, unless empty.
+        _drop_output_dir(cfg, out, only_if_empty=not taken)
         return
+    # A failed builder copies nothing in (#976). What it planted goes, named on one line
+    # with any later-beat file it left; that never masks its own failure, re-raised below.
+    _clean_after_builder(d, before, owned, "failed")
+    _drop_output_dir(cfg, out, only_if_empty=True)
     if getattr(err, "transient", False):
         print(f"leaves: {d.name} — transient: the builder leaf exited "
               f"{getattr(err, 'returncode', '?')} on transient infra (before emitting any "
@@ -2583,7 +3211,11 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
 
 
 def _build_prompt(d: Path, cfg: Config | None = None, *,
-                  worktree_root: Path | None = None, dead_attempts: int = 0) -> str:
+                  worktree_root: Path | None = None, dead_attempts: int = 0,
+                  output_dir: Path | None = None, rubric: str | None = None) -> str:
+    # `output_dir` (#976) — where the builder writes its three outputs, never the bundle.
+    # `rubric` (#976) — the rubric text, read once per Do by the caller so a retry never
+    # re-reads (and so re-creates) the snapshot; None reads it here.
     # `dead_attempts` (#537) — how many earlier attempts of THIS Do's builder died before
     # this one was spawned. 0 (every caller but a retry) adds nothing, so the prompt is
     # byte-identical; otherwise the retry notice sits between the task and the rubric.
@@ -2599,8 +3231,11 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
     # only way the rubric lookup can tell "this lane is mine and live" from "this lane is
     # mine and stale": a failed ensure() leaves the directory and its owner stamp behind,
     # so an ownership check alone would still prefer a tree the builder is not editing.
-    rubric = (rubric_mod.for_builder(d, cfg, worktree_root=worktree_root)
-              if cfg is not None else "")
+    if rubric is None:
+        rubric = (rubric_mod.for_builder(d, cfg, worktree_root=worktree_root)
+                  if cfg is not None else "")
+    out = (f"{output_dir} (also in ${DO_OUTPUT_ENV})" if output_dir is not None
+           else f"${DO_OUTPUT_ENV}")
     return (
         f"You are the Do builder. Read {d}/brief.md. If $PDCA_WORKTREE is set, make ALL "
         "target-source edits there — it is an isolated git worktree off the target's base "
@@ -2612,9 +3247,12 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
         "ADR / proposal / spec), READ that document — it is the authoritative plan and the "
         "brief only points at it; build to it and cite it. If brief.md carries an '## Iteration N — "
         "carry-forward' block, address it (the previous attempt's rationale + failing "
-        "gate) and do NOT repeat the rejected approach. Produce, in the bundle directory "
-        f"{d}: (1) patch.diff — a unified diff against the brief's target branch; "
-        "(2) the test file the brief names, red before the fix and green after; "
+        "gate) and do NOT repeat the rejected approach. Produce, in your output directory "
+        f"{out} — NOT in the bundle directory {d}, which you must not write (the driver "
+        "copies these three outputs into it after you exit, and nothing else): "
+        "(1) patch.diff — a unified diff against the brief's target branch; "
+        "(2) the test file the brief names, at that relative path under your output "
+        "directory, red before the fix and green after; "
         "(3) build-notes.md — your rationale (withheld from the reviewer). Cite "
         "path:line on the target branch for every change. To run the test red→green, "
         "use the project's own test runner (it provides a timeout and whatever "
@@ -2637,21 +3275,22 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
         "runs the target's own hooks (formatter/linters), which no PDCA gate models, so a patch the target's "
         "commit hook would reject is not done even if every gate is green. Do NOT push, "
         "open, or mark any PR ready."
-    ) + (_retry_notice(d, dead_attempts, worktree_root) if dead_attempts else "") + rubric
+    ) + (_retry_notice(d, dead_attempts, worktree_root, output_dir)
+         if dead_attempts else "") + rubric
 
 
-def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None) -> str:
+def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None,
+                  output_dir: Path | None = None) -> str:
     """What a RETRIED builder is told about the attempt(s) that died before it (#537).
 
     `worktree.ensure` runs once per Do, before the retry wrapper, so a retry opens the
-    same worktree and bundle its predecessor was working in. Unwarned, it can read a
-    partial patch.diff / build-notes.md / test file there as a finished build and exit 0,
-    and a half-written attempt is then reported as the leaf's success. Every sentence is
-    true of the disk as it is when the retry is spawned: Do only starts from PLANNED
-    (driver.py:69-75), i.e. with no patch.diff (state.py:347), so nothing of this kind in
-    the bundle came from a finished build — though a build-notes.md or test file may be an
-    earlier failed Do's, so the notice does not name WHICH attempt left it; and the pointer
-    at the error log is given only when the per-attempt record (#540) is there to read.
+    same worktree and output directory (#976) its predecessor was working in. Unwarned,
+    it can read a partial patch.diff / build-notes.md / test file there as a finished
+    build and exit 0, and a half-written attempt is then reported as the leaf's success.
+    Every sentence is true of the disk as it is when the retry is spawned: the output
+    directory is fresh at the start of each Do, so anything of this kind in it was left by
+    an earlier attempt of THIS Do; and the pointer at the error log is given only when the
+    per-attempt record (#540) is there to read.
     """
     record = d / BUILD_ERROR_LOG
     log = (f" The harness's record of how it died (exit status and captured stderr tail) "
@@ -2659,11 +3298,13 @@ def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None) -> st
     edits = ("any change already in the worktree ($PDCA_WORKTREE) — it is NOT reset "
              "between attempts" if worktree_root is not None else
              "any source edit already made in place")
+    where = output_dir if output_dir is not None else f"${DO_OUTPUT_ENV}"
     before = "attempt" if dead_attempts == 1 else f"{dead_attempts} attempts"
     return (
         f"\n\nRETRY NOTICE — this is attempt {dead_attempts + 1} of this Do's builder leaf. "
         f"The previous {before} died MID-FLIGHT (exited non-zero); the work was NOT "
-        f"finished.{log} Any patch.diff, build-notes.md or test file you find in {d}, and "
+        f"finished.{log} Any patch.diff, build-notes.md or test file you find in your "
+        f"output directory {where}, and "
         f"{edits}, is INCOMPLETE RESIDUE of an attempt that did not finish: verify it "
         "against the brief's Success criterion and complete or replace it. Never treat any "
         "of it as evidence the work is done, and re-run the test red→green yourself rather "
