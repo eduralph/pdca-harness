@@ -823,6 +823,8 @@ def _point_at_integration(integ: dict[tuple[str, str], str], runnable: list[Path
 def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                 folded_this_run: Mapping[tuple[str, str], str | None], batch: list[str],
                 skipped: dict[str, str] | None = None,
+                pr_heads: Mapping[str, str] | None = None,
+                moved: dict[str, str] | None = None,
                 ) -> tuple[dict[tuple[str, str], tuple[str, Path | None]],
                            dict[tuple[str, str], str | None], tuple[str, str] | None]:
     """ONE :func:`integrate.fold` of ``bundles`` and, with ``[driver].regate_between_waves``,
@@ -838,7 +840,8 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
     the tip read propagates."""
     with contextlib.ExitStack() as locks:
         folded = integrate.fold(cfg, bundles, dry_run=dry, locks=locks,
-                                folded_this_run=folded_this_run, batch=batch, skipped=skipped)
+                                folded_this_run=folded_this_run, batch=batch, skipped=skipped,
+                                pr_heads=pr_heads, moved=moved)
         tips = {tgt: integrate.pushed_tip(wt) if wt is not None else None
                 for tgt, (_branch, wt) in folded.items()}
         # hold_lock=False: the locks stack already holds each tree's lock (re-acquiring
@@ -966,15 +969,21 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         clean = [d for d in ids if d.name not in why]
         if clean:
             skipped: dict[str, str] = {}
+            moved: dict[str, str] = {}   # skipped: its tip moved past its judged head (#653)
             try:
                 folded, tips, red = _fold_lines(cfg, clean, dry=False, batch=batch,
                                                 folded_this_run={tgt: tip} if tip else {},
-                                                skipped=skipped)
+                                                skipped=skipped, pr_heads=heads, moved=moved)
             except integrate.IntegrationError as exc:
                 folded, tips, red = {}, {}, None
                 skipped.update({d.name: str(exc) for d in clean})
+                moved.clear()
             carried = [d.name for d in clean if d.name not in skipped]
             why.update({name: (msg, "open") for name, msg in skipped.items()})
+            # One whose branch moved past its judged PR head after the carry's read (#653):
+            # the same reason and advice as a tip that had moved by the read.
+            why.update({name: (skipped[name], f"tip:{head[:12]}")
+                        for name, head in moved.items() if name in skipped})
             if red:
                 why.update({name: (f"the re-gate of {line} carrying it is red", "open")
                             for name in carried})

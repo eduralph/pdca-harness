@@ -273,6 +273,8 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
          folded_this_run: Mapping[tuple[str, str], str | None] | None = None,
          batch: Collection[str] | None = None,
          skipped: dict[str, str] | None = None,
+         pr_heads: Mapping[str, str] | None = None,
+         moved: dict[str, str] | None = None,
          ) -> dict[tuple[str, str], tuple[str, Path | None]]:
     """Fold the cumulative accepted bundles' published branches onto a per-target
     integration branch.
@@ -339,6 +341,12 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
     the lock, the worktree, a moved line, the push, and the up-front refusal of a bundle
     with no published branch (the carry passes only bundles that have one). ``None`` (every
     other caller) raises on the first failure, as before.
+
+    ``moved`` (#653, the flow's pre-wave carry), with ``skipped`` and ``pr_heads``: a bundle
+    whose branch tip, as this fold fetched it, is not its ``pr_heads`` entry (the PR head the
+    carry judged on its own, earlier fetch) is not merged: it is skipped as a failed merge
+    is, and ``moved[name]`` is that judged head. A push that lands after this fold's own
+    fetch is still merged. ``None`` checks nothing.
     """
     candidates = _fold_candidates(accepted)
     if not candidates:
@@ -432,6 +440,17 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
                 raise IntegrationError(f"could not start {branch} off {start_ref}")
             for d in bundles:
                 try:
+                    # #653: the carry judged this branch at its PR head (``pr_heads``) on its
+                    # own fetch; this fold fetched again, so a push between the two would be
+                    # merged unreviewed. A tip other than the judged head is not merged:
+                    # skipped, and recorded in ``moved`` with the judged head.
+                    judged = (pr_heads or {}).get(d.name) if moved is not None else None
+                    now = _rev(wt, refs[d.name][1]) if judged else None
+                    if judged and now is not None and now != judged:
+                        moved[d.name] = judged
+                        raise IntegrationError(
+                            f"its branch {refs[d.name][1]} is at {now[:12]}, which is not the "
+                            f"PR head that was judged ({judged[:12]})")
                     _merge_published(cfg, wt, d, refs[d.name], branch=branch, base=base)
                 except IntegrationError as exc:
                     if skipped is None:
