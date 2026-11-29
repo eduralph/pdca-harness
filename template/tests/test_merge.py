@@ -66,6 +66,10 @@ def _rollup(*checks: tuple[str, str], code: int = 0) -> SimpleNamespace:
 
 
 HEAD = "1" * 40       # the PR head the stubs' `gh pr view` reports (issue #531)
+# Issue #806: `_merge_one` asks whether the PR's head is in its base repository before the
+# ready-mark; every stub answers that probe "yes" (an own-repo PR) unless a test says otherwise.
+_OWN_REPO = SimpleNamespace(returncode=0, stderr="",
+                            stdout=json.dumps({"isCrossRepository": False}))
 BASE_TIP = "b" * 40   # the base tip the stubs' `git rev-parse` resolves
 
 
@@ -74,6 +78,8 @@ def _up_to_date(cmd: list[str]) -> SimpleNamespace | None:
     reports head `HEAD` on base `main`, `git rev-parse` resolves the base tip, and the
     fetches and `git merge-base --is-ancestor` fall through to the callers' default exit 0
     (up to date). ``None`` for every other command."""
+    if cmd[:3] == ["gh", "pr", "view"] and "isCrossRepository" in cmd:
+        return _OWN_REPO                    # issue #806's probe: the head is in the base repo
     if cmd[:3] == ["gh", "pr", "view"]:
         return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
             {"headRefOid": HEAD, "baseRefName": "main"}))
@@ -82,14 +88,17 @@ def _up_to_date(cmd: list[str]) -> SimpleNamespace | None:
     return None
 
 
-def _gh(**by_verb: SimpleNamespace):
+def _gh(*, own_repo: SimpleNamespace | None = None, **by_verb: SimpleNamespace):
     """Build a `subprocess.run` stub: every `gh`/`git` call succeeds, except the verbs
     named here (`checks=`, `ready=`, `merge=`) which return the given result. The default
     rollup is green and the PR up to date with its base, so tests that are not about #413
-    or #531 reach `gh pr merge` exactly as they did before them."""
+    or #531 reach `gh pr merge` exactly as they did before them. `own_repo=` answers issue
+    #806's read and no other, so everything but that read stays healthy."""
     default_checks = _rollup(("ci", "pass"))
 
     def run(cmd, **kw):
+        if own_repo is not None and cmd[-1] == "isCrossRepository":
+            return own_repo
         if cmd[:2] == ["gh", "pr"] and cmd[2] in by_verb:
             return by_verb[cmd[2]]
         if cmd[:3] == ["gh", "pr", "checks"]:
@@ -212,7 +221,9 @@ class MergeWave(unittest.TestCase):
             rc = merge.merge_wave(self.cfg, [b], method="merge")
         self.assertEqual(rc, 0)
         gh = [c for c in runs if c[:2] == ["gh", "pr"]]
-        self.assertEqual(gh[0], ["gh", "pr", "ready", "https://gh/pr/1"])
+        self.assertEqual(gh[0], ["gh", "pr", "view", "https://gh/pr/1", "--json",
+                                 "isCrossRepository"])   # #806: probe before the ready-mark
+        self.assertEqual(gh[1], ["gh", "pr", "ready", "https://gh/pr/1"])
         self.assertEqual(gh[-1], ["gh", "pr", "merge", "https://gh/pr/1", "--merge",
                                   "--match-head-commit", HEAD])
 
@@ -223,6 +234,8 @@ class MergeWave(unittest.TestCase):
 
         def fail_ready(cmd, **kw):
             runs.append(cmd)
+            if "isCrossRepository" in cmd:
+                return _OWN_REPO                          # #806's probe passes
             rc = 1 if cmd[:3] == ["gh", "pr", "ready"] else 0
             return SimpleNamespace(returncode=rc, stdout="", stderr="cannot ready")
 
@@ -373,7 +386,8 @@ class MergeWave(unittest.TestCase):
         # Rollup read AFTER ready; issue #582: read twice — the green is confirmed once.
         # Issue #531: the head is read before and after the rollup wait; no update for a
         # PR that is not behind its base.
-        self.assertEqual(gh, [["gh", "pr", "ready"], ["gh", "pr", "view"],
+        self.assertEqual(gh, [["gh", "pr", "view"],   # #806: own-repo probe, before ready
+                              ["gh", "pr", "ready"], ["gh", "pr", "view"],
                               ["gh", "pr", "checks"], ["gh", "pr", "checks"],
                               ["gh", "pr", "view"], ["gh", "pr", "merge"]])
 
@@ -535,7 +549,8 @@ class MergeWave(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(self._merged(calls))
         gh = [c[:3] for c in calls if c[:2] == ["gh", "pr"]]
-        self.assertEqual(gh, [["gh", "pr", "ready"], ["gh", "pr", "view"]]
+        self.assertEqual(gh, [["gh", "pr", "view"],   # #806: own-repo probe, before ready
+                              ["gh", "pr", "ready"], ["gh", "pr", "view"]]
                          + [["gh", "pr", "checks"]] * 4
                          + [["gh", "pr", "view"], ["gh", "pr", "merge"]])  # after read 4
         self.assertNotIn(["gh", "pr", "ready", "https://gh/pr/1", "--undo"], calls)
@@ -710,6 +725,131 @@ class MergeWave(unittest.TestCase):
         self.assertIn("merge_wait_secs", err.getvalue())
 
 
+    # ---- issue #806: merge mode readies and merges only PRs whose head is in the base repo --
+
+    OWN_REPO_READ = ["gh", "pr", "view", "https://gh/pr/1", "--json", "isCrossRepository"]
+
+    # What real `gh` 2.103.3 printed (captured on `main` for #806), so these stubs answer as
+    # the host does: a fork's PR, an own-repo PR, then its errors (stderr, exit 1, nothing on
+    # stdout). The last asks for a field the `gh` does not know, with the field list cut short.
+    HOST_FORK = '{"isCrossRepository":true}\n'
+    HOST_OWN_REPO = '{"isCrossRepository":false}\n'
+    HOST_NO_SUCH_PR = ("GraphQL: Could not resolve to a PullRequest with the number of 999999. "
+                       "(repository.pullRequest)\n")
+    HOST_BAD_TOKEN = ("HTTP 401: Bad credentials (https://api.github.com/graphql)\n"
+                      "Try authenticating with:  gh auth login -h github.com\n")
+    HOST_NO_FIELD = ('Unknown JSON field: "isCrossRepository"\nAvailable fields:\n  additions\n'
+                     "  assignees\n  author\n  autoMergeRequest\n  baseRefName\n")
+
+    def _refused(self, iid: str, **by_verb: SimpleNamespace) -> str:
+        """Drive bundle ``iid`` and assert it is refused before any write: the one read and
+        nothing after it, so no ready (nor its undo), no merge. Returns the refusal, which is
+        ONE stderr line naming the bundle, the PR and the rule, and saying STOP."""
+        rc, calls, err = self._drive(iid, **by_verb)
+        self.assertEqual(calls, [self.OWN_REPO_READ])
+        self.assertEqual(rc, 1)
+        line = err.strip()
+        self.assertEqual(len(line.splitlines()), 1, err)
+        for said in ("was NOT merged", f"issue_{iid}", "https://gh/pr/1",
+                     "merge mode readies and merges only PRs whose head is in the base "
+                     "repository", "STOP: later waves are NOT run",
+                     "the PR is left draft or ready, as it was"):
+            self.assertIn(said, line)
+        return line
+
+    def test_806_cross_repo_pr_is_refused_before_ready(self) -> None:
+        line = self._refused("X1", own_repo=_res(out=self.HOST_FORK))
+        self.assertIn("its head is on a fork", line)
+        # A fork contributor may hold no merge rights, so the human's merge is not the only way.
+        self.assertIn('Merge the PR by hand, or run this batch in the default [driver] '
+                      'wave_mode = "stack", then re-run', line)
+        self.assertNotIn("stopped the read", line)
+
+    def test_806_failed_own_repo_read_is_refused_quoting_the_error(self) -> None:
+        # Only this read fails, so nothing later would have stopped the merge. What the host
+        # said is quoted on the refusal's one line, whatever lines it said it over.
+        errors = {
+            "no such PR": (
+                self.HOST_NO_SUCH_PR,
+                "GraphQL: Could not resolve to a PullRequest with the number of 999999."),
+            "bad token": (
+                self.HOST_BAD_TOKEN,
+                "HTTP 401: Bad credentials (https://api.github.com/graphql) Try authenticating "
+                "with: gh auth login -h github.com"),
+            "a gh without the field": (
+                self.HOST_NO_FIELD,
+                'Unknown JSON field: "isCrossRepository" Available fields: additions assignees'),
+        }
+        for n, (name, (error, quoted)) in enumerate(errors.items()):
+            with self.subTest(name):
+                line = self._refused(f"F{n}", own_repo=_res(1, err=error))
+                self.assertIn(quoted, line)
+                # Nothing has shown this PR is on a fork, so nothing sends it to a by-hand merge.
+                self.assertIn("Fix what stopped the read, then re-run", line)
+                self.assertNotIn("by hand", line)
+
+    def test_806_failed_own_repo_read_is_not_believed_whatever_it_printed(self) -> None:
+        line = self._refused("F9", own_repo=_res(1, out=self.HOST_OWN_REPO, err="boom"))
+        self.assertIn("boom", line)
+
+    def test_806_unusable_own_repo_answer_is_refused(self) -> None:
+        answers = {
+            "empty": "", "not json": "gh: oops", "not an object": "[false]",
+            "key absent": json.dumps({"headRefOid": HEAD, "baseRefName": "main"}),
+            "the string false": json.dumps({"isCrossRepository": "false"}),
+            "zero": json.dumps({"isCrossRepository": 0}),
+            "null": json.dumps({"isCrossRepository": None}),
+        }
+        for n, (name, out) in enumerate(answers.items()):
+            with self.subTest(name):
+                line = self._refused(f"Y{n}", own_repo=_res(out=out))
+                self.assertIn("could not be read", line)
+                self.assertIn(out or "no output", line)   # the answer it could not use, quoted
+                self.assertNotIn("by hand", line)
+
+    def test_806_own_repo_pr_merges_after_one_read_before_the_ready_mark(self) -> None:
+        rc, calls, err = self._drive("X4", own_repo=_res(out=self.HOST_OWN_REPO))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self._merged(calls))
+        gh = [c for c in calls if c[:2] == ["gh", "pr"]]
+        self.assertEqual(gh[0], self.OWN_REPO_READ)
+        self.assertEqual(gh[1], ["gh", "pr", "ready", "https://gh/pr/1"])
+        self.assertEqual(gh.count(self.OWN_REPO_READ), 1)
+
+    def test_806_a_refused_fork_pr_is_asked_again_on_the_next_attempt(self) -> None:
+        # Nothing is remembered: a second attempt asks the host again and is refused again.
+        d = self._bundle("X5")
+        calls: list[list[str]] = []
+        gh = _gh(own_repo=_res(out=self.HOST_FORK))
+
+        def attempt() -> int:
+            def fake_run(cmd, **kw):
+                calls.append(cmd)
+                return gh(cmd, **kw)
+
+            with mock.patch("pdca_harness.merge.subprocess.run", side_effect=fake_run), \
+                    mock.patch.object(merge.state, "state", return_value=state.COMPLETE), \
+                    mock.patch.object(merge.merged, "is_merged", return_value=False), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return merge.merge_wave(self.cfg, [d])
+
+        before = (d / "publish.json").read_text(encoding="utf-8")
+        self.assertEqual(attempt(), 1)
+        self.assertEqual(calls, [self.OWN_REPO_READ])
+        self.assertEqual(attempt(), 1)
+        self.assertEqual(calls, [self.OWN_REPO_READ] * 2)
+        self.assertEqual((d / "publish.json").read_text(encoding="utf-8"), before)
+
+    def test_806_a_dry_run_asks_nothing(self) -> None:
+        b = self._bundle("X6")
+        with mock.patch("pdca_harness.merge.subprocess.run") as run, \
+                mock.patch.object(merge.state, "state", return_value=state.COMPLETE), \
+                redirect_stdout(io.StringIO()):
+            rc = merge.merge_wave(self.cfg, [b], dry_run=True, method="merge")
+        self.assertEqual(rc, 0)
+        run.assert_not_called()
+
+
 # ---- issue #531: merge only a verified head, one that contains the base it merges into --
 
 PR_A = "https://github.com/org/repo/pull/1"
@@ -793,6 +933,8 @@ class _Host:
         if cmd[0] == "git":
             return self._git(cmd[3:])                    # drop `git -C <checkout>`
         verb, url = cmd[2], cmd[3]
+        if verb == "view" and "isCrossRepository" in cmd:
+            return _OWN_REPO                             # #806's probe: not a head read
         if verb == "view":
             self._land_update(url)
             self.views.append((url, self.head[url]))
@@ -995,9 +1137,11 @@ class MergeAgainstCurrentBase(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         repo = str(merge.publish._checkout_path(cfg, "org/repo"))
         self.assertEqual(host.calls, [
+            ["gh", "pr", "view", PR_A, "--json", "isCrossRepository"],   # #806's probe
             ["gh", "pr", "ready", PR_A],
             ["gh", "pr", "merge", PR_A, "--merge"],
             ["git", "-C", repo, "fetch", "origin"],
+            ["gh", "pr", "view", PR_B, "--json", "isCrossRepository"],
             ["gh", "pr", "ready", PR_B],
             ["gh", "pr", "merge", PR_B, "--merge"],
         ])
