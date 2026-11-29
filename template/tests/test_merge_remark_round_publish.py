@@ -68,6 +68,8 @@ MERGE_ERROR = ("GraphQL: Pull request is not mergeable: the base branch policy p
 FIRST_MSG = f"Fix the thing (first attempt)\n\nFixes #{P}\n"
 ROUND_MSG = f"Fix the thing (remark round 1)\n\nFixes #{P}\n"
 STOPPED = f"publish: issue_{P} — the round publish stopped at"
+# The merge step's refusal of P's published round (#923): here its reply step's first read.
+REFUSED = f"!!! merge: issue_{P} ({PR}) was NOT merged — remark round 1"
 # What may run against the operator's checkout itself during a round's publish.
 ON_CHECKOUT = {"remote", "fetch", "rev-parse", "cat-file", "read-tree", "apply", "write-tree",
                "worktree"}
@@ -197,6 +199,11 @@ class RoundPublish(unittest.TestCase):
         no = lambda err: subprocess.CompletedProcess(args, 1, "", err)       # noqa: E731
         if args[1:3] == ["api", "graphql"]:
             query = next((x for x in args if x.startswith("query=")), "")
+            if "viewer" in query:
+                # The merge step that follows a published round (#923) is
+                # tests/test_merge_remark_round_resolve.py's. Here it stops at its first read
+                # of the host, the `gh` account, so nothing is posted, resolved or merged.
+                return no("HTTP 401: Bad credentials")
             if "latestOpinionatedReviews" in query:
                 if self.opinionated_fails:
                     return no("HTTP 502: Bad Gateway")
@@ -297,7 +304,8 @@ class RoundPublish(unittest.TestCase):
             hook(d)
         call = {"mark": len(self.calls), "before": self._checkout_state()}
         call["rc"] = self._real_publish(cfg, issue_id, **kw)
-        call.update(end=len(self.calls), after=self._checkout_state())
+        call.update(end=len(self.calls), after=self._checkout_state(),
+                    pub=(d / "publish.json").read_text(encoding="utf-8"))
         self.round_publishes.append(call)
         return call["rc"]
 
@@ -449,10 +457,20 @@ class RoundPublish(unittest.TestCase):
         return lines[0]
 
     def _stop_line(self) -> str:
-        """The flow's one line for the wave that stopped on P's round."""
+        """The flow's one line for the wave that stopped on P's round before it was on the
+        PR (its publish failed or raised)."""
         lines = [x for x in self.err.splitlines() if f"stopped on issue_{P}'s remark round" in x]
         self.assertEqual(len(lines), 1, self.err)
         self.assertIn("STOPPING", lines[0])
+        return lines[0]
+
+    def _reply_stop(self) -> str:
+        """The merge step's one refusal of P's published round (#923): this host fails the
+        reply step's first read, so nothing is posted, and the wave stops."""
+        lines = [x for x in self.err.splitlines() if x.startswith(REFUSED)]
+        self.assertEqual(len(lines), 1, self.err)
+        self.assertIn("nothing was posted", lines[0])
+        self.assertIn("wave 0 did not merge; STOPPING", self.err)
         return lines[0]
 
     def _nothing_recorded(self, d: Path, pinned: str) -> None:
@@ -543,9 +561,10 @@ class RoundPublish(unittest.TestCase):
             self.assertTrue([x for x in problems if f"thread {tid} " in x], problems)
         self.assertIn(tip, remark_round.line(d))
 
-        # (3) the run stops non-zero naming the commit and the PR; Q is not built.
+        # (3) the run stops non-zero naming the commit and the PR; Q is not built. The merge
+        # step goes on to the round's replies (#923), and stops at its first read here.
         self.assertNotEqual(self.rc, 0)
-        stop = self._stop_line()
+        stop = self._reply_stop()
         self.assertIn(tip, stop)
         self.assertIn(PR, stop)
         self._q_not_built()
@@ -677,7 +696,11 @@ class RoundPublish(unittest.TestCase):
         self.assertEqual(self._pushes(self._window()), [])
         self.assertNotIn("round_commits", self._json(d / "publish.json"))
         self.assertIn("accepted with no code change", remark_round.line(d))
-        self.assertIn("accepted with no code change", self._stop_line())
+        # The merge step then goes on (#923): no thread was addressed, so both are recorded
+        # declined with no call, and this host refuses the merge again.
+        self.assertEqual({t: e["status"] for t, e in self._json(d / ROUND)["threads"].items()},
+                         {"T1": "declined", "T2": "declined"})
+        self.assertIn("wave 0 did not merge; STOPPING", self.err)
         rc, said, calls = self._cli("publish", P)
         self.assertEqual(rc, 0, said)
         self.assertEqual(self._pushes(calls), [])
@@ -717,15 +740,19 @@ class RoundPublish(unittest.TestCase):
         self.assertEqual(self._pushes(calls), [])
         self.assertIn(tip, said)
 
-        # A later run on the pushed, live round: refused at its merge before wave 0, with the
-        # cap line read from the round's record; no hold, nothing asked of the host or pushed.
+        # A later run on the pushed, live round: its merge before wave 0 goes on to the round's
+        # replies (#923), which stop at their first read here. That stop is the reply step's,
+        # not the remarks', so it says so and gives no cap line (no thread is listed as open);
+        # no hold, no review read, nothing pushed.
         self._run()
-        refusal = [x for x in self.err.splitlines()
-                   if x.startswith(f"!!! merge: issue_{P} was NOT merged")]
+        refusal = [x for x in self.err.splitlines() if x.startswith(REFUSED)]
         self.assertEqual(len(refusal), 1, self.err)
         self.assertIn(tip, refusal[0])
-        self.assertIn("held until the round ends", refusal[0])
-        self._rounds_exhausted()
+        self.assertNotIn("remark rounds exhausted", self.err)
+        said = f"flow: issue_{P} — its merge was stopped by the reply step"
+        self.assertEqual(len([x for x in self.err.splitlines() if said in x]), 1, self.err)
+        self.assertNotIn("held for the human", self.err)
+        self.assertEqual(self._asked_for_change_requests(self.calls[self.mark:]), [])
         self.assertEqual(self._pushes(self.calls[self.mark:]), [])
         self.assertEqual(self.fx._tip(BRANCH), tip)
         self._q_not_built()
@@ -826,7 +853,9 @@ class RoundPublish(unittest.TestCase):
                 "publish.json", lambda r: [r.pop(k, None) for k in ("merge_eligible",
                                                                     merged.MARKED_PATCH)])
             d = self._scenario()
-            pub = self._json(d / "publish.json")
+            # As the round's publish left it: the merge step after it (#923) marks a PR this
+            # run pushed, as any wave's merge does.
+            pub = json.loads(self.round_publishes[0]["pub"])
             self.assertEqual(pub.get("round_commits"), [self.fx._tip(BRANCH)], self.err)
             self.assertNotIn(merged.MARKED_PATCH, pub)
             self.assertNotIn("merge_eligible", pub)

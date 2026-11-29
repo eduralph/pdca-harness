@@ -631,8 +631,10 @@ def _publish_round(cfg: Config, d: Path, issue_id: str, *, dry_run: bool,
     repo's hooks run there), checked — its tree is the expected tree, its only parent is
     ``pinned_head``, ``patch.diff`` is unchanged — and pushed from there, never forced. Only
     once the push succeeded are the records written: ``remark-round.json``'s ``pushed`` entry
-    first, then ``publish.json`` (``round_commits`` appended; the merge marker's hash moved to
-    the snapshot only where the PR is already marked).
+    and the snapshot's sha256 for the round (``remark_round.PATCHES``, #923) first, in one
+    write, then ``publish.json`` (``round_commits`` appended; the merge marker's hash moved to
+    the snapshot only where the PR is already marked). The no-change path records that sha256
+    beside its ``no-change`` entry the same way and leaves ``publish.json`` as it is.
 
     The operator's checkout is never touched: against it run only ``remote``, ``fetch``,
     ``rev-parse``, the temporary-index commands and ``worktree add`` / ``remove`` / ``prune``
@@ -718,6 +720,12 @@ def _publish_round(cfg: Config, d: Path, issue_id: str, *, dry_run: bool,
         return fail("reading patch.diff", str(exc))
     key = str(rounds)
     history = rec.get(remark_round.PUSHED) or {}
+    # Issue #923 (E): what the PR holds for this round, recorded beside `pushed` in the same
+    # write: the sha256 of the bytes this publish read. A round bundle's merge marker is read
+    # against it (`merged.marked_for_merge`), never against an archive.
+    hashes = rec.get(remark_round.PATCHES)
+    hashes = {**(hashes if isinstance(hashes, dict) else {}),
+              key: hashlib.sha256(snap).hexdigest()}
 
     # 4. An accepted round that changed nothing (every thread declined): nothing to commit.
     if not snap.strip():
@@ -727,6 +735,7 @@ def _publish_round(cfg: Config, d: Path, issue_id: str, *, dry_run: bool,
                   f"\"{remark_round.NO_CHANGE}\" in {record_name}; no commit, no push")
             return 0
         rec[remark_round.PUSHED] = {**history, key: remark_round.NO_CHANGE}
+        rec[remark_round.PATCHES] = hashes
         try:
             remark_round._write(d / record_name, rec)
         except OSError as exc:
@@ -888,7 +897,8 @@ def _publish_round(cfg: Config, d: Path, issue_id: str, *, dry_run: bool,
     # write that fails leaves its own edit and every later one to the human, so its line
     # lists them all, with the values to write.
     marked = pub.get("merge_eligible") is True
-    by_hand = [f"in {record_name}, set `{remark_round.PUSHED}[\"{key}\"]` to \"{sha}\"",
+    by_hand = [f"in {record_name}, set `{remark_round.PUSHED}[\"{key}\"]` to \"{sha}\" and "
+               f"`{remark_round.PATCHES}[\"{key}\"]` to \"{hashes[key]}\"",
                f"in publish.json, append \"{sha}\" to `round_commits`"]
     if marked:
         by_hand.append(f"in publish.json, set `{merged.MARKED_PATCH}` to "
@@ -902,6 +912,7 @@ def _publish_round(cfg: Config, d: Path, issue_id: str, *, dry_run: bool,
         return 1
 
     rec[remark_round.PUSHED] = {**history, key: sha}
+    rec[remark_round.PATCHES] = hashes
     try:
         remark_round._write(d / record_name, rec)
     except OSError as exc:

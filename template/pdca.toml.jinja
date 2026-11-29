@@ -217,9 +217,11 @@ merge_wait_secs = 300
 # the PR, and the bundles that depend on it, to you. The round's SUMMARY.md shows the reply
 # each thread would get, and T4 checks those replies. A round needs `worktree = true` above.
 # Once the round is accepted, its `patch.diff` is pushed as one commit onto the PR's branch
-# (a plain push, made in a throwaway worktree: your checkout is not touched); replying to and
-# resolving the threads and merging the PR are still yours. The value is how many rounds one
-# bundle may have; any value that is not a whole number >= 0 warns and means 0.
+# (a plain push, made in a throwaway worktree: your checkout is not touched); then (#923)
+# each thread it addressed gets one reply naming that commit and is resolved, and the PR is
+# merged. The round ends once the host shows the PR merged with that commit, and the waves go
+# on. The value is how many rounds one bundle may have; any value that is not a whole number
+# >= 0 warns and means 0.
 #   0    (default) — off: the run stops on the remarks, as before.
 #   1    — at most one round per bundle.
 # remark_rounds = 0

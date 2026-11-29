@@ -1195,7 +1195,9 @@ wave builds on, via `[driver].wave_mode`:
   refused: the push fast-forwards it to the round's commit. Your checkout is
   never touched: no stash, checkout, reset or commit runs in it.
   `remark-round.json` records the pushed commit under `pushed` (or `no-change`
-  for a round with an empty `patch.diff`, which pushes nothing), `publish.json`
+  for a round with an empty `patch.diff`, which pushes nothing), beside the
+  sha256 of the `patch.diff` that publish read (`patch_sha256`: what a later
+  merge-mode run checks before it merges the PR for a dependent), `publish.json`
   appends it to `round_commits`, and a publish of a round already done pushes
   nothing. A step that fails up to and including the push stops with one line
   naming it and what the tool said, records nothing, and `pdca publish <id>`
@@ -1207,18 +1209,58 @@ wave builds on, via `[driver].wave_mode`:
   failed), the commit appended to `round_commits` in `publish.json`, and, when
   the PR is marked for merge (`merge_eligible`), `merge_eligible_patch` set to
   the sha256 of the `patch.diff` that was pushed, so the PR stays marked for it.
-  A later run that meets a live round with no rounds left (its merge is refused
-  while the round is live) says `remark rounds exhausted`, read from
-  `remark-round.json` alone. Replying to and resolving the
-  threads and merging are not built yet: the run still stops non-zero after the
-  round, with `--no-publish` too, and the bundle is never published the ordinary
-  way or merged while `remark-round.json` exists. A discontinued round's PR stays
-  open, the human's to close.
-  Its dependents wait for as long as the round is live, with or without
-  publishing, even if its PR is merged by hand, since that PR may lack the
-  round's change and its threads are still open; an empty `patch.diff` (every
-  thread declined) is no no-fix close either, so `pdca cleanup` only reports the
-  bundle and `pdca revert` refuses it.
+  Once the round is published, the merge step of the same run (or of a later
+  merge-mode run, before wave 0) answers its threads before it readies the PR.
+  It first checks that `remark-round.json` and `publish.json` name the same PR,
+  that the round's `pushed` entry and `publish.json`'s
+  `round_commits` name the same commit, that the PR reads OPEN at a head
+  holding it (for a round that changed nothing, its `pinned_head`), and that
+  `remark-round.json` says which threads the round has (a record whose
+  threads cannot be read is never "nothing to do"); anything else stops the
+  run with nothing posted. For each thread the reply plan marked
+  `addressed` it reads every comment of the thread, and the host must show the
+  thread on the round's own PR: a thread of another PR stops the run with
+  nothing posted, naming both PRs. While the thread is unresolved, every
+  comment in it must be a listed review bot's or the run's own reply: a
+  comment by the `gh` account the run posts as (matched by its login, case and
+  a trailing `[bot]` aside, and by its account kind) whose text ends with
+  ` (addressed in <round commit>)`. Any other comment holds the PR for you,
+  with nothing posted: one ending in the suffix by anyone else, a listed review
+  bot included, and one by that account that only quotes it, unless the
+  account is itself a listed review bot. Answer it and
+  resolve the thread at the PR: your resolve is the answer, and the next run
+  records the thread `resolved-elsewhere` and goes on. It then posts one reply,
+  the plan's text followed by ` (addressed in <round commit>)`, unless the host
+  already shows that reply from that account, and resolves the thread, recording
+  `replied:<sha>` and then `resolved:<sha>` in `remark-round.json` after each
+  call. A thread the host already shows resolved without that reply, or no
+  longer has, gets no call and is recorded `resolved-elsewhere`. GitHub also
+  answers "not found" for a thread the `gh` account cannot see, so a thread
+  counts as gone only when the PR's own thread list no longer has it, read to
+  the end with no error and an id on every thread; one the PR still lists, or a
+  list that cannot be read so, stops the run with nothing posted. A dry run
+  (the stub publisher) prints each read and call this step would make, and
+  stops where the record alone would stop it. `held` and `declined` threads get no
+  reply, stay open on the PR and are recorded `declined`; no later round opens
+  for them, so if the host still blocks the merge on one, it is yours to answer
+  or resolve. The first call that fails stops the run non-zero, and a re-run
+  reads the threads again before it posts anything, so a reply is never posted
+  twice. A later run that meets a round with no rounds left whose publish is
+  not done (its merge is refused before its remarks are read) says `remark
+  rounds exhausted`, read from `remark-round.json` alone. A published round
+  stopped by this reply step, or by a merge gate after it, says what stopped
+  it, never `remark rounds exhausted`: that stop is not the remarks', and no
+  round opens on it. The bundle is never published the ordinary way
+  while `remark-round.json` exists. A discontinued round's PR stays open, the
+  human's to close.
+  Its dependents wait until the round has ended, with or without publishing,
+  even if its PR is merged by hand: only a merge-mode run that takes the bundle
+  ends the round, so a dependent held for one is told the step that lets a run
+  take it (such as putting back the `patch.diff` its round published, whose
+  sha256 `remark-round.json` keeps), or to drop the edge, never to merge the PR
+  by hand. An empty `patch.diff` (every thread declined) is no no-fix close
+  either, so `pdca cleanup` only reports the bundle and `pdca revert` refuses
+  it.
   With `[driver].worktree` turned off while a round is live, its Do and its gates
   fail instead of running on the target base; its Do also fails, instead of
   running in place, when its worktree cannot be resolved, created or reset, and
@@ -1227,12 +1269,43 @@ wave builds on, via `[driver].wave_mode`:
   for a head that moved. The
   accepted attempt the round archives is not counted as a spent round by the
   size backstop. `remark_rounds` is the only cap; auto-iterate's budget is not
-  used. Nothing in this release ends a live round. It ends only when you delete
-  `remark-round.json`, and only after the PR has merged with the round's commit
-  on it. Deleted before that, the bundle reads as an ordinary accepted one, and
-  `pdca publish` then cuts a fresh branch off the base and force-pushes
-  `patch.diff`, the round's delta alone, over the PR, dropping the accepted work
-  the PR holds. The stop line of a round whose publish is done says the same.
+  used. At a wave boundary a round's passes come out of the run's pool; a round
+  opened before wave 0 draws on one wave's allowance of its own, so it never
+  shrinks a wave's. The round's merge is pinned to a head holding its commit
+  under either `merge_requires` value (under `"required"`, the head the reply
+  step read), so a branch rewritten after the replies is refused by the host,
+  not merged. A round ends by itself, and only on the host's word. After
+  `gh pr merge` exits 0 (which a merge queue, or GitHub's already-merged path,
+  also does), the run reads the PR until it reports MERGED into the bundle's own
+  target base at a head holding the round's commit, fetching `refs/pull/<n>/head`
+  when the two differ, as after a squash merge. Only then does
+  `remark-round.json` get an `ended` entry; it stays, the record of what changed
+  on the PR after Check. The round's dependents are released and the waves go
+  on in the same run. An `ended` entry that does not read whole (the round, the
+  merged head's commit sha, the base and the date) is no end: the round stays
+  live, its dependents stay held, and the next run reads the host again. Nor is
+  one whose base is not the bundle's own target base, nor one while
+  `remark-round.json` and `publish.json` name two PRs; that line names both. A
+  dependent counts an ended round only when that base is its own too; each
+  such hold names both bases. The
+  run records `merge_requested` in `remark-round.json`
+  as soon as `gh pr merge` exits 0, before it reads the PR again. A PR still
+  OPEN after `merge_wait_secs` and one more read is queued, and a read that
+  fails shows nothing either: the run keeps the PR's ready-mark and stops
+  non-zero, and a later run only waits for it (never merging it again or
+  returning it to draft) until the PR reads MERGED. An entry that does not read
+  whole (its round, a commit `head` and a date) still means wait, and the run
+  says to remove it if it is stale. When the same run sees the
+  merge proven, `ended` takes the place of its `merge_requested`; after a wait
+  across runs, both stay. A PR merged into another
+  base, at a head without the round's commit, or at a head the host does not
+  name by its commit sha, does not end the round; the
+  run stops non-zero and names both, for you to check. Do not delete
+  `remark-round.json`: deleted before the round ends, the bundle reads as an
+  ordinary accepted one, and `pdca publish` then cuts a fresh branch off the
+  base and force-pushes `patch.diff`, the round's delta alone, over the PR,
+  dropping the accepted work the PR holds. The line of a round whose publish is
+  done says the same.
   Under either setting, before it readies a PR the driver reads the PR's base on
   the host and compares it with the bundle's own target base (the `Repo + branch
   target` publish used). If they differ, the driver retargets the PR

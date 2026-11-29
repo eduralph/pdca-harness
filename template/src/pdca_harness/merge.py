@@ -89,7 +89,8 @@ host instead of merged. Every refusal on that path undoes the ready-mark. The ba
 between the last read and the host executing the merge is a gap no client can close: a
 ``strict`` host refuses that merge, a non-strict one would merge it.
 ``merge_requires = "required"`` (trust the host's protection) is unchanged: no behind
-check, no update, no pin. Only the target-base check below (issue #500) runs under it too.
+check, no update, no pin, except that a remark round's merge (#923, below) is pinned to the
+head its reply step read. Only the target-base check below (issue #500) runs under it too.
 
 The head ``_base_read`` asks about lives where publish pushed the PR's branch, read from
 the publish record as the fold reads it (``integrate._published_ref``, issue #650), and a
@@ -130,14 +131,33 @@ refusals leave the PR draft or ready, as they found it. The base can be edited a
 the checks are read, so under ``"all"`` every later read of it (``_base_read``) is held to
 the target as well and refuses, ready-mark undone, rather than merge into another branch.
 A base edited after the last read is the same gap as a base tip that moves after it.
+
+A bundle whose remark round is published (issue #923) is merged by the same function. After
+the merge marker and before the settings, the target base and the ready-mark,
+``_round_replies`` answers the threads the round addressed: it checks that ``remark-round.json``
+and ``publish.json`` name the same PR, that the round's ``pushed`` entry and ``publish.json``'s
+``round_commits`` name the same commit and that the PR reads OPEN at a head holding it, reads
+every comment of each addressed thread, posts one reply naming that commit where the host
+shows none of ours, resolves the thread and records each step in ``remark-round.json``. A
+thread the host shows on another PR, a person's comment in the thread, or anything it cannot
+read, stops it with nothing posted, and held and declined threads get no call. A PR that
+already reads MERGED goes straight to the end-of-round check. The merge is pinned, under
+either ``merge_requires`` value, to a head holding that commit. After ``gh pr merge`` exits 0,
+``_round_end`` ends the round only once the host shows the PR merged into the bundle's target
+base at a head (a commit sha) holding that commit (``refs/pull/<n>/head`` fetched where the
+shas differ). A merge still queued is recorded (``merge_requested``) and keeps its
+ready-mark, and a re-run only waits for it instead of merging again.
 """
 
 from __future__ import annotations
 
+import datetime
 import json
+import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -147,6 +167,21 @@ from .config import Config
 # Patchable indirection so a test can drive the wait loop below with no real wall-clock
 # cost (issue #462) — tests replace this, never `time.sleep` itself.
 _sleep = time.sleep
+
+# What `_merge_one` returns for a bundle with a remark round when the merge itself went
+# through, or an earlier one was found (`gh pr merge` exited 0, the PR already read MERGED, or
+# a queued merge was waited on), but the round's end is not proven (issue #923): still queued,
+# merged without proof, or unreadable. Non-zero like every refusal, so every caller still
+# stops or holds; the run's one merge path (`flow._merge_rounds`) reads it to open no round,
+# since no remark blocked anything.
+NOT_ENDED = 2
+# What `_merge_one` returns when a published remark round's reply step stopped it (issue
+# #923, `_round_replies`): before any merge was asked for or any remark read, on a person's
+# comment, a read or a call that failed, or records that disagree — or, in a dry run, would
+# stop it on what its record says (`_round_plan`). Non-zero like every refusal; the run's one
+# merge path reads it to open no round and to say the reply step stopped the merge, never
+# that rounds are used up.
+REPLY_STOPPED = 3
 
 # `gh pr checks --json name,bucket` classifies every check into one of five buckets:
 # pass | fail | pending | skipping | cancel (`gh pr checks --help`). "pass" and "skipping"
@@ -614,14 +649,19 @@ def _author_type(node: dict) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
-def _review_threads(pr_url: str) -> list[dict] | None:
+def _review_threads(pr_url: str, *, every: bool = False) -> list[dict] | None:
     """PR ``pr_url``'s UNRESOLVED review threads (``gh api graphql``), one dict per thread
     — ``id``, ``path``, ``line``, ``outdated``, ``body``, ``author``, ``url``,
     ``association`` (the ``authorAssociation`` of its first comment, issue #921) and
     ``author_type`` (the kind of account that comment's author is, issue #922) — or None when
     a query fails or its answer cannot be read, whatever earlier pages held: None means
-    unknown, and a list always means all of them. It never raises, because it runs while the
-    PR is still marked ready. Every page is read, each one asked for with the end cursor of
+    unknown, and a list always means all of them. ``every`` (issue #923) keeps the resolved
+    ones too: every thread the PR still has, the list that shows a thread gone. So it reads
+    each page strictly: an answer that carries any GraphQL ``errors`` (``gh`` can exit 0 on
+    a partial one), a page with no ``hasNextPage`` to say whether more follow, or a thread
+    with no id is None too, never a list that leaves a thread out. It never raises, because
+    it runs while the PR is still marked ready. Every page is read, each one asked for with
+    the end cursor of
     the page before it: an unresolved thread can sit behind a full page of resolved ones. A
     next page claimed with no cursor, or with one already followed, cannot be read to the
     end, so that is None too, never an endless read. An outdated thread has no ``line`` (it
@@ -646,9 +686,15 @@ def _review_threads(pr_url: str) -> list[dict] | None:
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 return None
-            conn = json.loads(r.stdout or "")["data"]["resource"]["reviewThreads"]
+            answer = json.loads(r.stdout or "")
+            conn = answer["data"]["resource"]["reviewThreads"]
+            if every and (answer.get("errors") or not isinstance(conn["nodes"], list)
+                          or not isinstance(conn["pageInfo"].get("hasNextPage"), bool)
+                          or not all(isinstance(t, dict) and isinstance(t.get("id"), str)
+                                     and t["id"] for t in conn["nodes"])):
+                return None
             for t in conn["nodes"]:
-                if t.get("isResolved"):
+                if t.get("isResolved") and not every:
                     continue
                 first = ((t.get("comments") or {}).get("nodes") or [{}])[0] or {}
                 line = t.get("line")
@@ -809,6 +855,840 @@ def _remarks_block(d: Path, pr_url: str, wait_secs: int, merge_error: str) -> st
             f"reviewDecision: {decision or 'none'}.{unread} {written}")
 
 
+# -- a remark round's replies and its end (issue #923) ------------------------------------
+
+# One review thread, by its node id: the PR it is on, whether the host reports it resolved,
+# and every comment on it, page by page under `_review_threads`' paging rule. Each comment's
+# author is read as `_THREADS_QUERY` reads a thread's first one. A thread the host no longer
+# finds comes back as a null `node`.
+_THREAD_COMMENTS_QUERY = """\
+query($id: ID!, $cursor: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      isResolved
+      pullRequest { url }
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { body author { __typename login } }
+      }
+    }
+  }
+}"""
+
+# The account our replies are posted as: the authenticated `gh` user on the PR's host, by
+# its login and its kind (`User`, `Bot`).
+_VIEWER_QUERY = "query { viewer { login __typename } }"
+
+# The two mutations. Each asks for what shows it took effect (the new comment's id, the
+# thread's `isResolved`); an answer without it counts as a failed call.
+_REPLY_MUTATION = """\
+mutation($thread: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) {
+    comment { id }
+  }
+}"""
+
+_RESOLVE_MUTATION = """\
+mutation($thread: ID!) {
+  resolveReviewThread(input: {threadId: $thread}) { thread { id isResolved } }
+}"""
+
+# How often the end-of-round check reads a PR again while it still reads OPEN after its merge.
+_END_POLL = 5
+
+
+def _ask(host: str, query: str, **fields: str) -> tuple[int | None, dict | None, str]:
+    """One ``gh api graphql`` call on ``host`` (``--hostname``, as :func:`_review_threads`
+    sends its queries): ``(exit code, answer, said)``. ``answer`` is ``gh``'s stdout read as a
+    JSON object whatever it exited with (``gh`` prints an answer carrying GraphQL ``errors``
+    and exits 1, or 0), or None; ``said`` is its last line on stderr, for a message. The exit
+    code is None when ``gh`` could not run at all. Never raises."""
+    cmd = ["gh", "api", "graphql", "--hostname", host, "-f", f"query={query}"]
+    for k, v in fields.items():
+        cmd += ["-f", f"{k}={v}"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        return None, None, f"`gh` could not run ({exc})"
+    try:
+        answer = json.loads(r.stdout or "")
+    except ValueError:
+        answer = None
+    said = (r.stderr or "").strip().splitlines()
+    return (r.returncode, answer if isinstance(answer, dict) else None,
+            said[-1] if said else ((r.stdout or "").strip()[:200] or "no output"))
+
+
+def _errors(answer: dict | None) -> str:
+    """The first GraphQL error ``answer`` carries, as text, or "" when it carries none."""
+    errors = (answer or {}).get("errors")
+    if not errors:
+        return ""
+    first = errors[0] if isinstance(errors, list) else errors
+    return str(first.get("message") if isinstance(first, dict) else first)[:200] or "?"
+
+
+def _field(data: object, *path: str) -> object:
+    """``data[path[0]][path[1]]…``, or None where the answer stops short of it."""
+    for key in path:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+def _answered(rc: int | None, answer: dict | None, said: str) -> tuple[dict | None, str]:
+    """One :func:`_ask` answer, read: ``(data, "")``, or ``(None, why)`` when the call failed
+    — ``gh`` exiting non-zero OR an answer carrying GraphQL ``errors`` (either one), or an
+    answer with no ``data`` object. The caller still checks that ``data`` holds what it asked
+    for."""
+    if rc is None:
+        return None, said
+    if rc != 0:
+        return None, f"`gh api graphql` exited {rc} ({_errors(answer) or said})"
+    if answer is None:
+        return None, f"the answer is not JSON ({said})"
+    if _errors(answer):
+        return None, f"the answer carries GraphQL errors ({_errors(answer)})"
+    data = answer.get("data")
+    if not isinstance(data, dict):
+        return None, "the answer carries no `data`"
+    return data, ""
+
+
+def _graphql(host: str, query: str, **fields: str) -> tuple[dict | None, str]:
+    """One call through :func:`_ask`, read by :func:`_answered`."""
+    return _answered(*_ask(host, query, **fields))
+
+
+def _gone(answer: dict | None) -> bool:
+    """Whether ``answer``, a :data:`_THREAD_COMMENTS_QUERY` read, says the host finds no such
+    thread: its ``node`` is null, with no GraphQL error or only NOT_FOUND ones (GitHub's answer
+    for an id that resolves to nothing — and for one the `gh` account may not see, so
+    :func:`_still_listed` decides whether it is gone). Any other error is not that."""
+    data = (answer or {}).get("data")
+    if not (isinstance(data, dict) and "node" in data and data["node"] is None):
+        return False
+    errors = answer.get("errors")
+    return not errors or (isinstance(errors, list) and all(
+        isinstance(e, dict) and e.get("type") == "NOT_FOUND" for e in errors))
+
+
+def _still_listed(pr_url: str, tid: str, rc: int, answer: dict | None) -> str:
+    """"" when review thread ``tid``, whose node read found nothing (:func:`_gone`, ``gh``
+    exiting ``rc`` with ``answer``), is shown gone from PR ``pr_url``; else why that is not
+    shown. The node read alone never shows it: GitHub answers NOT_FOUND for an id the `gh`
+    account may not see as well. So the PR's whole thread list is read (:func:`_review_threads`
+    with ``every``: resolved threads included, every page, and only answers of the shape
+    asked for — no GraphQL error, a ``hasNextPage`` on each page, an id on every thread) and
+    must not list ``tid``. A list that cannot be read so, or that lists it, fails closed."""
+    said = (f"the host answered that it finds no such thread (`gh api graphql` exited {rc}"
+            f"{f': {_errors(answer)}' if _errors(answer) else ''})")
+    listed = _review_threads(pr_url, every=True)
+    if listed is None:
+        return (f"{said}, and the PR's whole thread list could not be read to the end, with "
+                "an id on every thread and no error, to show that it is gone")
+    if any(t.get("id") == tid for t in listed):
+        return (f"{said}, yet the PR still lists it, so the `gh` account may only be unable "
+                "to see it")
+    return ""
+
+
+def _viewer(host: str) -> tuple[str, str, str]:
+    """The account of the authenticated ``gh`` user on ``host`` (GraphQL ``viewer``), which our
+    replies are posted as: ``(login, kind, "")``, ``kind`` its ``__typename``. ``("", "",
+    why)`` when it cannot be read, or names a login no comment could be matched against
+    (``remark_round._bare`` of it is "")."""
+    data, why = _graphql(host, _VIEWER_QUERY)
+    login, kind = _field(data, "viewer", "login"), _field(data, "viewer", "__typename")
+    if (isinstance(login, str) and remark_round._bare(login) and isinstance(kind, str)
+            and kind):
+        return login, kind, ""
+    return "", "", why or "the answer names no login and account kind"
+
+
+def _thread_state(pr_url: str, host: str, tid: str, sha: str, viewer: tuple[str, str],
+                  bots: set[str]) -> tuple[dict | None, str]:
+    """Review thread ``tid`` of PR ``pr_url`` (on ``host``) as the host shows it, for round
+    commit ``sha``, whatever the round's record says. Every comment on it is read first, page
+    by page, under :func:`_review_threads`' paging rule.
+
+    ``({"gone": True}, "")`` when the host no longer has it: its read finds no such thread
+    (:func:`_gone`) and that is shown (:func:`_still_listed`). ``({"on": url}, "")`` when the
+    host shows it on another PR than ``pr_url`` (its ``pullRequest``), read no further: no
+    thread of another PR is this round's to answer. Otherwise
+    ``({"resolved": …, "ours": …, "person": …}, "")``: whether the host reports it resolved;
+    whether it holds our reply — a comment whose text ends with exactly `` (addressed in
+    <sha>)`` and whose author is ``viewer`` (``(login, kind)``: ``remark_round._bare`` of both
+    logins equal, and the same ``__typename``); and the login of the first comment on it that
+    is neither ours nor a listed review bot's (``remark_round._is_bot``), or None. Ours is
+    told first, so our reply is never skipped as a bot's, even when the viewer's login is a
+    listed one; a comment ending in our suffix by anyone else, a listed bot included, is a
+    person's. ``(None, why)`` when that cannot be told: a call that failed or carried any
+    other error, a thread not found that is not shown gone, an answer of another shape, or a
+    next page that cannot be read to the end — claimed with no cursor, or with one already
+    followed (never an endless read)."""
+    suffix = f" (addressed in {sha})"
+    me, my_kind = remark_round._bare(viewer[0]), viewer[1]
+    cursor: str | None = None
+    followed: set[str] = set()
+    unread = "its comments could not be read"
+    ours = False
+    person: str | None = None
+    while True:
+        fields = {"id": tid, **({"cursor": cursor} if cursor else {})}
+        rc, answer, said = _ask(host, _THREAD_COMMENTS_QUERY, **fields)
+        if rc is not None and _gone(answer):
+            why = _still_listed(pr_url, tid, rc, answer)
+            return (None, f"{unread}: {why}") if why else ({"gone": True}, "")
+        data, why = _answered(rc, answer, said)
+        if why:
+            return None, f"{unread}: {why}"
+        node = _field(data, "node")
+        on = _field(node, "pullRequest", "url")
+        resolved = _field(node, "isResolved")
+        nodes = _field(node, "comments", "nodes")
+        more = _field(node, "comments", "pageInfo", "hasNextPage")
+        if not (isinstance(on, str) and isinstance(resolved, bool) and isinstance(nodes, list)
+                and isinstance(more, bool)):
+            return None, f"{unread}: the answer is not the shape asked for"
+        if on != pr_url:
+            return {"on": on}, ""
+        for c in nodes:
+            body = _field(c, "body")
+            if not isinstance(body, str):
+                return None, f"{unread}: a comment on it has no text to read"
+            author = _field(c, "author")
+            login = author.get("login") if isinstance(author, dict) else None
+            kind = author.get("__typename") if isinstance(author, dict) else None
+            signed = body.endswith(suffix)
+            if (signed and isinstance(login, str) and remark_round._bare(login) == me
+                    and kind == my_kind):
+                ours = True
+            elif not signed and remark_round._is_bot(login, kind, bots):
+                continue
+            elif person is None:
+                person = login if isinstance(login, str) and login else "a deleted account"
+        if not more:
+            return {"resolved": resolved, "ours": ours, "person": person}, ""
+        cursor = _field(node, "comments", "pageInfo", "endCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in followed:
+            return None, (f"{unread} to the end: a next page with no cursor, or with one "
+                          "already followed")
+        followed.add(cursor)
+
+
+def _holds(cfg: Config, rec: dict | None, what: str, head: str, commit: str,
+           fetch: Callable[[Path], str]) -> str:
+    """"" when ``head``, the commit the host names as the PR's ``what`` (its head, or the head
+    it merged), contains commit ``commit`` (#923); else why not. Equal shas need no git;
+    otherwise ``git merge-base --is-ancestor`` decides (``_contains``) in the checkout publish
+    record ``rec`` names, once ``fetch(repo)`` has brought the commits in ("" or why not). A
+    head the host names that is not a commit sha (a branch name, say) is no head, before
+    anything is fetched: git would read it as a ref of the checkout's own."""
+    if not head:
+        return f"the host names no {what}"
+    if not remark_round._SHA.fullmatch(head):
+        return f"the host names its {what} as {head!r}, which is not a commit sha"
+    if head == commit:
+        return ""
+    repo_spec = rec.get("repo") if isinstance(rec, dict) else None
+    if not repo_spec:
+        return (f"its publish record names no repo, so there is no checkout to check its {what} "
+                f"{head} for {commit} in")
+    repo = publish._checkout_path(cfg, repo_spec)
+    why = fetch(repo)
+    if why:
+        return why
+    contains, why = _contains(repo, commit, head)
+    if contains is None:
+        return why
+    return "" if contains else f"its {what} {head} does not contain {commit}"
+
+
+def _round_commit(rec: dict, pub: dict | None) -> tuple[str, str, str]:
+    """The commit a bundle's remark round ``rec`` put on its PR (#923, B), with ``pub`` its
+    ``publish.json`` (None when it cannot be read): ``(commit, sha, "")``. Both records must
+    name the same PR (``pr_url``), as the round's publish requires them to
+    (``publish._publish_round``): the replies go to the round's PR and the merge to the one
+    ``pub`` names, so records that name two PRs would answer one and merge the other. ``sha``
+    is the round commit its replies name, read from ONE place, its ``pushed`` entry
+    (``remark_round.pushed_entry``, the record #922 writes first), and ``pub``'s
+    ``round_commits`` must end in it too. A round that changed nothing (``no-change``) has no
+    ``sha``: ``commit`` is then its ``pinned_head``, which the PR head must hold. ``("", "",
+    why)`` when the records cannot say, or disagree."""
+    url = rec.get("pr_url")
+    named = pub.get("pr_url") if isinstance(pub, dict) else None
+    if not (isinstance(url, str) and url and named == url):
+        return "", "", (f"publish.json's `pr_url` {named!r} is not the round's {url!r} in "
+                        f"{remark_round.RECORD}, so the two records disagree about which PR "
+                        "holds the round: its replies would go to one PR and its merge to the "
+                        "other. Check at the host which PR holds the round's commit, make both "
+                        "records name it, then re-run")
+    entry, bad = remark_round.pushed_entry(rec)
+    if entry is None:
+        return "", "", bad or f"{remark_round.RECORD} has no `{remark_round.PUSHED}` entry"
+    n = rec.get("rounds", "?")
+    if entry == remark_round.NO_CHANGE:
+        pinned = remark_round._pinned(rec)
+        if not pinned:
+            return "", "", (f"{remark_round.RECORD} names no usable `pinned_head` for round "
+                            f"{n}, which changed nothing, so there is no commit to check its "
+                            "PR for")
+        return pinned, "", ""
+    commits = pub.get("round_commits") if isinstance(pub, dict) else None
+    last = commits[-1] if isinstance(commits, list) and commits else None
+    if last != entry:
+        ends = (f"ends in {last}" if isinstance(last, str) and last
+                else "is empty or absent")
+        return "", "", (f"{remark_round.RECORD}'s `{remark_round.PUSHED}[\"{n}\"]` names "
+                        f"{entry}, but publish.json's `round_commits` {ends}, so the two "
+                        "records disagree about what the PR holds. Record the commit by hand, "
+                        f"as the round's publish line said (append \"{entry}\" to "
+                        "`round_commits` in publish.json), then re-run")
+    return entry, entry, ""
+
+
+def _judge(threads: list[tuple[str, dict]],
+           sha: str) -> tuple[list[tuple[str, dict, str]], str, str]:
+    """What the reply step does with each thread of the current round (#923, C), judged from
+    the record alone before any call: the one reading that the step (:func:`_round_replies`)
+    and a dry run's plan of it (:func:`_round_plan`) both use. ``sha`` is the round commit, ""
+    for a round that changed nothing.
+
+    ``(plan, "", "")``: one ``(thread id, entry, act)`` per thread, in the order given.
+    ``"act"`` — an ``open`` thread whose verdict is ``addressed``, in a round that pushed a
+    commit, or one recorded ``replied:<sha>`` — is read on the host, then replied on and
+    resolved as that shows. ``"decline"`` — any other ``open`` thread whose verdict is
+    addressed, held or declined — is recorded ``declined`` with no call. ``"done"`` —
+    ``resolved:<sha>``, ``resolved-elsewhere`` or ``declined`` — gets no call. Or ``(plan so
+    far, thread id, why)`` for the first thread the step stops on, with nothing posted on this
+    PR: a verdict or status it does not know (``replied:`` or ``resolved:`` with another sha
+    among them), or a thread it would reply on whose reply text is empty."""
+    plan: list[tuple[str, dict, str]] = []
+    mine = f"{remark_round.REPLIED}:{sha}"
+    finished = f"{remark_round.RESOLVED}:{sha}"
+    for tid, e in threads:
+        status, verdict = e.get("status"), e.get("verdict")
+        if sha and ((status == remark_round.OPEN and verdict == "addressed") or status == mine):
+            reply = e.get("reply")
+            if not (isinstance(reply, str) and reply.strip()):
+                return plan, tid, (f"its reply in {remark_round.RECORD} is empty, so there is "
+                                   "nothing to post; nothing was posted on this PR. Write the "
+                                   "reply into the record, then re-run")
+            plan.append((tid, e, "act"))
+        elif status == remark_round.OPEN:
+            if verdict not in ("addressed", "held", "declined"):
+                return plan, tid, (f"its verdict in {remark_round.RECORD} is {verdict!r}, none "
+                                   "of addressed / held / declined, so nothing more is posted "
+                                   "on this PR this run")
+            plan.append((tid, e, "decline"))
+        elif (sha and status == finished) or status in (remark_round.RESOLVED_ELSEWHERE,
+                                                         remark_round.DECLINED):
+            plan.append((tid, e, "done"))
+        else:
+            return plan, tid, (f"its status in {remark_round.RECORD} is {status!r}, which this "
+                               "round's merge step does not act on, so nothing more is posted "
+                               "on this PR this run")
+    return plan, "", ""
+
+
+def _round_replies(cfg: Config, d: Path, pr_url: str, *,
+                   held: str | None) -> tuple[str, str, dict | None]:
+    """Reply on and resolve the review threads bundle ``d``'s published remark round
+    addressed (issue #923). Returns ``(step, commit, read)``: ``"go"`` to go on to the merge
+    gates; ``"merged"`` when the PR already reads MERGED (nothing posted: the end-of-round
+    check comes next, :func:`_round_end`, on ``read``, the host's answer); ``"queued"`` when the
+    record has a :data:`remark_round.MERGE_REQUESTED` entry and the PR reads OPEN (that
+    check's wait only, on ``read``: no reply step, no second ``gh pr merge``); or ``"stop"``
+    after a refusal it has printed. A refusal is a plain stop through ``_next``: the PR is
+    still the draft #838's refusal left, with no ready-mark to undo. ``commit`` is the commit
+    every later head read must hold (:func:`_round_commit`).
+
+    Before anything is posted (B): the round commit, from the records, which must name the
+    same PR (:func:`_round_commit`); a host in the PR's URL; then one ``gh pr view``
+    (``merged._pr_view``) for the PR's state, head and base:
+    MERGED returns ``"merged"``, CLOSED or a read that fails stops; the record's threads must
+    be readable (a record that cannot say which threads the round has stops, never "nothing
+    to do"); and the head must hold ``commit``. Then (C) every thread of the current round
+    (``remark_round.reply_threads``, in thread-id order, whatever its status) is judged by
+    :func:`_judge`, as a dry run's plan judges it, still with no call that changes anything:
+    ``open`` by its verdict (``addressed`` acts in a round that pushed a commit; ``held`` /
+    ``declined``, or any thread of a ``no-change`` round, is recorded ``declined``);
+    ``replied:<sha>`` acts again (the host decides whether the reply is there);
+    ``resolved:<sha>``, ``resolved-elsewhere`` and ``declined`` get no call; any other status,
+    or a reply to post that is empty, stops, nothing more posted on this PR. Each thread that
+    acts is read on the host (:func:`_thread_state`, the ``gh`` viewer read once first): a
+    read that cannot be finished stops the step, and so does a thread the host shows on
+    another PR, or a person's comment on a thread the host shows unresolved — a person's
+    word there is the human's to answer, and once the human resolves the thread at the PR
+    that resolve is the answer. Only then, thread by thread: gone, or resolved with no reply
+    of ours (a person's comment on it or not), gets no call and is recorded
+    ``resolved-elsewhere``; our reply there is recorded ``replied:<sha>`` and is not posted
+    again; otherwise our reply is posted as one ``addPullRequestReviewThreadReply`` of
+    ``<reply> (addressed in <sha>)``, recorded ``replied:<sha>``; then one
+    ``resolveReviewThread`` unless the host shows it resolved already, recorded
+    ``resolved:<sha>``. Each record is written before the next call. The first call that fails
+    (``gh`` non-zero, GraphQL ``errors``, or an answer that does not show the change), or
+    record write that fails, stops the step; the threads after it stay as they are for the
+    re-run."""
+    rec = remark_round.read(d) or {}
+    n = rec.get("rounds", "?")
+    record = d / remark_round.RECORD
+    named = [""]        # the round's commit, once the records have named it
+
+    def stop(why: str, tid: str = "") -> tuple[str, str, None]:
+        end = _next(held, "STOP: later waves are NOT run; resolve that, then re-run (the run "
+                          "resumes idempotently).", _THAT)
+        print(f"\n!!! merge: {d.name} ({pr_url}) was NOT merged — remark round {n}"
+              f"{f' ({named[0]})' if named[0] else ''}{f', thread {tid}' if tid else ''}: "
+              f"{why}. {end}\n", file=sys.stderr)
+        return "stop", "", None
+
+    def write(tid: str, done: str) -> bool:
+        try:
+            remark_round._write(record, rec)
+        except OSError as exc:
+            stop(f"{done}, but writing {record} failed ({exc}); nothing more was posted, and "
+                 "a re-run reads the thread's comments before it posts anything", tid)
+            return False
+        return True
+
+    pub = publish._publish_record(d)
+    commit, sha, why = _round_commit(rec, pub)
+    if why:
+        return stop(f"{why}. Nothing was posted")
+    named[0] = (f"round commit {sha}" if sha else
+                f"it changed nothing; its PR must hold pinned_head {commit}")
+    try:
+        host = urlsplit(pr_url).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return stop("its PR URL names no host to reply on; nothing was posted")
+    info = merged._pr_view(pr_url, "state,headRefOid,baseRefName")
+    st = info.get("state") if info else None
+    head = info.get("headRefOid") if info else None
+    head = head if isinstance(head, str) else ""
+    queued = remark_round.MERGE_REQUESTED in rec
+    if st == "MERGED":
+        print(f"   merge: {d.name} ({pr_url}) already reads MERGED — nothing is posted for "
+              f"remark round {n} and its thread records stay as they are; checking that it "
+              f"merged into its target base with {commit}")
+        return "merged", commit, info
+    if not isinstance(st, str):
+        return stop("its PR's state could not be read (`gh pr view`); nothing was posted")
+    if st != "OPEN":
+        way = (f" Its `{remark_round.MERGE_REQUESTED}` entry stays in {remark_round.RECORD}: "
+               "reopen the PR, or remove the entry once the PR is closed for good"
+               if queued else "")
+        return stop(f"its PR reads {st}, not OPEN; nothing was posted.{way}")
+    threads, unreadable = remark_round.reply_threads(rec)
+    if queued:
+        entry = rec.get(remark_round.MERGE_REQUESTED)
+        # Read whole or not, the entry means wait; one that is not whole for this round (its
+        # `round`, a commit `head`, a `date`) may be stale, and the line says so.
+        ok = remark_round.requested_entry(rec) is not None
+        done = {remark_round.RESOLVED_ELSEWHERE, remark_round.DECLINED,
+                *([f"{remark_round.RESOLVED}:{sha}"] if sha else [])}
+        # str(): a status that is no string (a list, say) is not done, and never a crash.
+        left = [tid for tid, e in threads or () if str(e.get("status")) not in done]
+        print(f"   merge: {d.name} ({pr_url}) — its merge was requested "
+              f"(`{remark_round.MERGE_REQUESTED}` in {remark_round.RECORD}), so this run only "
+              "waits for the PR to read MERGED: no reply step, no second `gh pr merge`, and "
+              "its ready-mark stays"
+              + ("" if ok else f". The entry, {json.dumps(entry)}, is not a whole request for "
+                               f"round {n} (its `round`, a commit `head` and a `date`); it "
+                               "still counts, so remove it if it is stale")
+              + (f". Thread(s) {', '.join(left)} of the round are not resolved, resolved "
+                 f"elsewhere or declined; nothing is posted on them this run" if left else "")
+              + (f". Its threads cannot be read ({unreadable}); nothing is posted on them this "
+                 "run" if threads is None else ""),
+              file=sys.stderr)
+        return "queued", commit, info
+    if threads is None:
+        # A record whose threads cannot be read never says "nothing to do": which thread to
+        # answer, and whether every one is answered, is unknown, so the merge is held.
+        return stop(f"its threads in {remark_round.RECORD} cannot be read — {unreadable} — so "
+                    "which of them to reply on cannot be told; nothing was posted. Correct the "
+                    "record, then re-run")
+    ref = integrate._published_ref(d)       # the fetch `_base_read` makes, then `_have`
+    why = _holds(cfg, pub, "head", head, commit,
+                 lambda repo: _fetch(cfg, repo, ref) or _have(cfg, repo, ref, head))
+    if why:
+        return stop(f"{why}; nothing was posted")
+
+    # Judged first, with nothing posted: a status this step does not know, a verdict it does
+    # not know, a reply with no text, a thread that cannot be read, or a person's comment on
+    # an unresolved thread stops it before any call that changes anything.
+    plan, tid, why = _judge(threads, sha)
+    if why:
+        return stop(why, tid)
+    mine = f"{remark_round.REPLIED}:{sha}"
+    finished = f"{remark_round.RESOLVED}:{sha}"
+    seen: dict[str, dict] = {}
+    if any(act == "act" for _t, _e, act in plan):
+        login, kind, why = _viewer(host)
+        if not login:
+            return stop(f"the `gh` account on {host} could not be read ({why}), so our reply "
+                        "cannot be told from anyone else's; nothing was posted")
+        bots = remark_round._bots(cfg)
+        for tid, _e, act in plan:
+            if act != "act":
+                continue
+            where, why = _thread_state(pr_url, host, tid, sha, (login, kind), bots)
+            if where is None:
+                return stop(f"{why}, so it is not shown that our reply is not on it; nothing "
+                            "was posted", tid)
+            if "on" in where:       # any other PR URL, "" included, is not this one
+                return stop(f"the host shows it on {where['on'] or 'a PR with an empty URL'}, "
+                            f"not on {pr_url}, the PR both records name, so it is not this "
+                            "round's to answer; no call was made and nothing was posted. Check "
+                            f"the round's `threads` in {remark_round.RECORD}, and both records' "
+                            "`pr_url`, against the PR at the host, then re-run", tid)
+            if where.get("person") and not where.get("resolved"):
+                # A thread the host shows resolved goes on below, a person's comment on it or
+                # not: whoever resolved it gave the answer.
+                return stop(f"a comment on it is by {where['person']} and is neither a listed "
+                            f"review bot's nor our reply (by {login}, ending in \" (addressed "
+                            f"in {sha})\"), and the host shows the thread unresolved: a "
+                            "person's word in the thread is the human's to answer at the PR. "
+                            "No call was made on it and nothing was posted. Answer it and "
+                            "resolve the thread at the PR: a re-run then records it "
+                            f"{remark_round.RESOLVED_ELSEWHERE}, with no call, and goes on", tid)
+            seen[tid] = where
+
+    for tid, e, act in plan:
+        if act == "done":
+            continue
+        if act == "decline":
+            e["status"] = remark_round.DECLINED
+            if not write(tid, "it was recorded declined"):
+                return "stop", "", None
+            print(f"   merge: thread {tid} of {pr_url} — verdict {e.get('verdict')}: no reply, "
+                  f"no resolve (recorded {remark_round.DECLINED})")
+            continue
+        where = seen[tid]
+        if where.get("gone") or (where["resolved"] and not where["ours"]):
+            said = "no longer finds it" if where.get("gone") else "reports it resolved"
+            e["status"] = remark_round.RESOLVED_ELSEWHERE
+            if not write(tid, f"the host {said}"):
+                return "stop", "", None
+            print(f"   merge: thread {tid} of {pr_url} — the host {said}; no call (recorded "
+                  f"{remark_round.RESOLVED_ELSEWHERE})")
+            continue
+        if where["ours"]:
+            if e.get("status") != mine:
+                e["status"] = mine
+                if not write(tid, "our reply was found on the host"):
+                    return "stop", "", None
+                print(f"   merge: thread {tid} of {pr_url} already holds our reply naming "
+                      f"{sha} — not posted again")
+        else:
+            if e.get("status") == mine:
+                # The record says replied and the host shows no reply of ours (it was
+                # deleted): the host decides, so the record says what it shows until the
+                # reply is posted again.
+                e["status"] = remark_round.OPEN
+                if not write(tid, "the host shows no reply of ours on it"):
+                    return "stop", "", None
+                print(f"   merge: thread {tid} of {pr_url} — {remark_round.RECORD} said it was "
+                      "replied to, but the host shows no reply of ours; posting it again")
+            print(f"→ gh api graphql addPullRequestReviewThreadReply {tid}")
+            data, why = _graphql(host, _REPLY_MUTATION, thread=tid,
+                                 body=f"{e['reply']} (addressed in {sha})")    # `_judge` read it
+            cid = _field(data, "addPullRequestReviewThreadReply", "comment", "id")
+            if not why and not (isinstance(cid, str) and cid):
+                why = "the answer names no comment it posted"
+            if why:
+                return stop(f"the reply failed ({why}); it stays {e.get('status')}, nothing "
+                            "more was posted, and a re-run reads its comments before it posts "
+                            "again", tid)
+            e["status"] = mine
+            if not write(tid, "our reply was posted"):
+                return "stop", "", None
+        if where["resolved"]:
+            # Our reply is there and the thread is resolved: we resolved it, and the write
+            # after that failed. No call; the record now says so.
+            e["status"] = finished
+            if not write(tid, "the host shows it resolved with our reply"):
+                return "stop", "", None
+            print(f"   merge: thread {tid} of {pr_url} — resolved with our reply; no call "
+                  f"(recorded {finished})")
+            continue
+        print(f"→ gh api graphql resolveReviewThread {tid}")
+        data, why = _graphql(host, _RESOLVE_MUTATION, thread=tid)
+        if not why and _field(data, "resolveReviewThread", "thread", "isResolved") is not True:
+            why = "the answer does not show the thread resolved"
+        if why:
+            return stop(f"our reply is on it, and the resolve failed ({why}); it stays {mine}",
+                        tid)
+        e["status"] = finished
+        if not write(tid, "it was resolved"):
+            return "stop", "", None
+    return "go", commit, info
+
+
+def _merged_holds(cfg: Config, pub: dict | None, pr_url: str, commit: str, head: str) -> str:
+    """:func:`_holds` for the head ``head`` the PR merged at (#923, D), in the checkout the
+    bundle's publish record ``pub`` names. Where the shas differ, ``refs/pull/<n>/head``
+    (``<n>`` from the ``/pull/<n>`` in ``pr_url``) is fetched from ``base_remote``: the host
+    keeps that ref after a merge, a deleted head branch and a squash or rebase merge, where
+    ``headRefOid`` is still the PR's own head. A ``pr_url`` with no ``<n>``, a fetch that
+    fails, or either commit missing after it is no proof, said with the object that is
+    missing."""
+
+    def fetch(repo: Path) -> str:
+        try:
+            m = re.search(r"/pull/(\d+)/?$", urlsplit(pr_url).path)
+        except ValueError:
+            m = None
+        if not m:
+            return (f"its PR URL has no `/pull/<n>` to fetch `refs/pull/<n>/head` by, so its "
+                    f"merged head {head} cannot be fetched to check it for {commit}")
+        ref = f"refs/pull/{m.group(1)}/head"
+        r = _git(repo, "fetch", cfg.base_remote, ref)
+        if r.returncode != 0:
+            return (f"{_git_failed(repo, f'fetch {cfg.base_remote} {ref}', r)}: the object "
+                    f"missing is {ref} on {cfg.base_remote}, so its merged head {head} could "
+                    f"not be checked for {commit}")
+        for what, obj in (("its merged head", head), ("the round's commit", commit)):
+            if _git(repo, "cat-file", "-e", f"{obj}^{{commit}}").returncode != 0:
+                return (f"the object missing is {what} {obj}: it is not in {repo} after "
+                        f"fetching {ref} from {cfg.base_remote}")
+        return ""
+
+    return _holds(cfg, pub, "merged head", head, commit, fetch)
+
+
+def _round_end(cfg: Config, d: Path, pr_url: str, commit: str, wait_secs: int, *,
+               held: str | None, requested: bool, again: bool = False,
+               first: dict | None = None, at: str = "") -> int:
+    """End bundle ``d``'s remark round on proof only (#923, D): after a ``gh pr merge`` that
+    exited 0, under either ``merge_requires`` (``requested``), when a re-run waits for a merge
+    an earlier run requested (``again``), or when the reply step found the PR already MERGED
+    (``first``, its read). An exit 0 proves nothing: ``gh`` also exits 0 on its already-merged
+    path without applying ``--match-head-commit``, and a merge queue only queues.
+
+    It does prove the host took the request, so a fresh one (``requested``, not ``again``) is
+    recorded first, before the PR is read: a :data:`remark_round.MERGE_REQUESTED` entry naming
+    the round, ``at`` (the head the merge was asked for) and the date. A read that then fails,
+    or a run stopped while it waits, still leaves it, so the next run only waits: it never
+    asks for a second merge, and never undoes the ready-mark, which would pull the PR out of a
+    merge queue. A write of it that fails says so on the stop line, with the manual step.
+
+    The read is one ``gh pr view --json state,headRefOid,baseRefName`` (``merged._pr_view``,
+    ``first`` standing in for the first one). While it reads OPEN it is read again through
+    ``_sleep`` for ``wait_secs`` (what is left of ``merge_wait_secs``), and then, whatever is
+    left (zero included), once more a poll interval later, so a host that reports MERGED a
+    moment after the merge call is never taken for a queue. MERGED into the bundle's own
+    target base (``publish._resolve_target``, and ``merged.counts_into`` of its publish record)
+    at a head holding ``commit`` (:func:`_merged_holds`) → an :data:`remark_round.ENDED` entry
+    naming the round, the merged head, the base and the date is written into the record, which
+    stays, and 0; in the same write a fresh request's entry is dropped (the end says the rest),
+    while one an earlier run left stays beside it. Still OPEN (queued), MERGED into another
+    base, at a head without ``commit``, anything that cannot be read, or a write that fails →
+    the round not ended, and the ready-mark is NOT undone: a queue needs it. Each of those says
+    why on one line, ending as ``_next`` ends it, and returns :data:`NOT_ENDED`."""
+    rec = remark_round.read(d) or {}
+    n = rec.get("rounds", "?")
+    record = d / remark_round.RECORD
+    today = datetime.date.today().isoformat()
+
+    def put(key: str, value: dict) -> str:
+        """``value`` under ``key`` in the record, written at once: "" or why it was not."""
+        if not rec:
+            return f"{record} cannot be read as a round record, so nothing was written to it"
+        rec[key] = value
+        try:
+            remark_round._write(record, rec)
+        except OSError as exc:
+            del rec[key]
+            return f"writing `{key}` into {record} failed ({exc})"
+        return ""
+
+    asked = {"round": rec.get("rounds"), "head": at or commit, "date": today}
+    unwritten = put(remark_round.MERGE_REQUESTED, asked) if requested and not again else ""
+    manual = (f"{unwritten}. Do not re-run until the PR reads MERGED at the host, or add the "
+              f"entry by hand (`\"{remark_round.MERGE_REQUESTED}\": {json.dumps(asked)}` in "
+              f"{record}): a re-run without it takes the ordinary merge path, whose failure "
+              "undoes the ready-mark and pulls the PR out of the queue") if unwritten else ""
+
+    def read() -> dict | None:
+        return merged._pr_view(pr_url, "state,headRefOid,baseRefName")
+
+    info = first if first is not None else read()
+    waited = 0
+    while info is not None and info.get("state") == "OPEN" and waited < wait_secs:
+        step = min(_END_POLL, wait_secs - waited)
+        _sleep(step)
+        waited += step
+        info = read()
+    if requested and info is not None and info.get("state") == "OPEN":
+        _sleep(_END_POLL)       # the one more read, a poll interval later
+        info = read()
+
+    def stop(why: str, wave_text: str = "STOP: later waves are NOT run; check the merge at "
+                                        "the PR, then re-run.", todo: str = _THAT) -> int:
+        print(f"\n!!! merge: {d.name} ({pr_url}) — remark round {n} is not ended: {why}. Its "
+              f"dependents stay held. {_next(held, wave_text, todo)}\n", file=sys.stderr)
+        return NOT_ENDED
+
+    st = info.get("state") if info else None
+    head = info.get("headRefOid") if info else None
+    head = head if isinstance(head, str) else ""
+    base = info.get("baseRefName") if info else None
+    base = base if isinstance(base, str) else ""
+    later = ("STOP: later waves are NOT run; re-run once the PR has merged.",
+             "re-run once the PR has merged")
+    if not isinstance(st, str):
+        if not requested or again:
+            return stop("the PR's state could not be read (`gh pr view`), so its merge is not "
+                        "shown")
+        unread = ("its merge was requested (`gh pr merge` exited 0), but the PR's state could "
+                  "not be read after it (`gh pr view`), so its merge is not shown. Its "
+                  "ready-mark stays (a merge queue needs it)")
+        if manual:
+            return stop(f"{unread}, and {manual}", *later)
+        return stop(f"{unread}; `{remark_round.MERGE_REQUESTED}` is recorded in {record}, so a "
+                    "re-run only waits for the PR to read MERGED, with no second `gh pr merge`, "
+                    "and ends the round once it does", *later)
+    if st == "OPEN" and requested:
+        if again:
+            return stop(f"its merge was requested and the PR still reads OPEN after "
+                        f"{wait_secs}s and one more read, so it is still queued. Its ready-mark "
+                        "stays; a re-run ends the round once the PR reads MERGED. If the queue "
+                        "dropped it, re-queue it at the PR, or remove the "
+                        f"`{remark_round.MERGE_REQUESTED}` entry from {record} so the next run "
+                        "merges it again", *later)
+        queued = (f"its merge is queued: `gh pr merge` was accepted and the PR still reads OPEN "
+                  f"after {wait_secs}s and one more read, so it is not merged yet. Its "
+                  "ready-mark stays (a queue needs it)")
+        if manual:
+            return stop(f"{queued}, but {manual}", *later)
+        return stop(f"{queued}; `{remark_round.MERGE_REQUESTED}` is recorded in {record}, and a "
+                    "re-run ends the round once the PR reads MERGED", *later)
+    if st != "MERGED":
+        return stop(f"it reads {st}, not MERGED, so its merge is not shown")
+    try:
+        repo_spec, target = publish._resolve_target(d)[:2]
+    except (OSError, ValueError):
+        repo_spec, target = "", ""
+    pub = publish._publish_record(d)
+    if not (target and base == target):
+        return stop(f"it reads MERGED at {head or '?'} into `{base or '?'}`, but its target "
+                    f"base is `{target or '?'}` ({repo_spec or '?'}, the brief's `Repo + branch "
+                    f"target`), so the round's work, {commit}, is not shown on its target base. "
+                    "That is the human's to check at the PR")
+    if not (isinstance(pub, dict) and merged.counts_into(pub, repo_spec, target)):
+        rec_at = (f"{pub.get('repo') or '?'} @ {pub.get('base') or '?'}"
+                  f"{' (an `Onto branch` commit)' if pub.get('mode') == 'stacked' else ''}"
+                  if isinstance(pub, dict) else "nothing it can read")
+        return stop(f"it reads MERGED at {head or '?'} into `{base}`, its target base, but its "
+                    f"publish record names {rec_at}, so the merge does not count as one into "
+                    f"{repo_spec or '?'} @ {target} (`merged.counts_into`), as no dependent "
+                    f"would count it; the round's work, {commit}, is not shown on its target "
+                    "base. That is the human's to check at the PR")
+    why = _merged_holds(cfg, pub, pr_url, commit, head)
+    if why:
+        return stop(f"it reads MERGED into `{base}` at {head or '?'}, but {why}; so the round's "
+                    f"work, {commit}, is not shown on its target base. That is the human's to "
+                    "check at the PR")
+    # Only an end every reader can read back is written (`remark_round.end_entry`, which
+    # `ended` asks): one it could not read would let this merge go on as the round's end
+    # while every dependent stays held for a round that never ends.
+    end = {"round": rec.get("rounds"), "head": head, "base": base, "date": today}
+    if remark_round.end_entry({**rec, remark_round.ENDED: end}) is None:
+        return stop(f"it reads MERGED into `{base}` at {head}, which holds {commit}, but its "
+                    f"end, {json.dumps(end)}, would not read back as round {n}'s from "
+                    f"{record} (its `rounds` is {json.dumps(rec.get('rounds'))}), so nothing "
+                    "was written. Correct the record, then re-run")
+    if requested and not again:
+        rec.pop(remark_round.MERGE_REQUESTED, None)     # this run's own: the end says the rest
+    why = put(remark_round.ENDED, end)
+    if why:
+        return stop(f"its PR merged into `{base}` at {head}, which holds {commit}, but {why}; "
+                    "a re-run that names it ends the round", todo="re-run")
+    print(f"   merge: {d.name} ({pr_url}) merged into `{base}` at {head}, which holds "
+          f"{commit}: remark round {n} ended ({remark_round.RECORD} stays)")
+    return 0
+
+
+def _round_plan(d: Path, pr_url: str) -> str:
+    """A dry run's account of the reply step for ``d``'s published round (#923), from its
+    record alone, judged as the step judges it — the same record reads and the same
+    :func:`_round_commit` and :func:`_judge` — so it never plans what the step would refuse:
+    each read and mutation the step would make, one line each. Nothing is sent and nothing is
+    written. Returns ``"go"`` when the step would go on to the merge gates (the caller prints
+    its ``gh pr merge`` line); ``"wait"`` when the record has a merge request, so the step
+    would only wait for the PR to read MERGED, with no second ``gh pr merge``; or ``"stop"``
+    when the record alone makes it refuse, said on one line, with no merge."""
+    rec = remark_round.read(d) or {}
+    n = rec.get("rounds", "?")
+
+    def say(what: str) -> None:
+        print(f"merge --dry-run — {d.name}: {what}")
+
+    def refuse(why: str, tid: str = "") -> str:
+        say(f"would refuse — remark round {n}{f', thread {tid}' if tid else ''}: {why} (no "
+            "`gh pr merge` would be asked for)")
+        return "stop"
+
+    commit, sha, why = _round_commit(rec, publish._publish_record(d))
+    if why:
+        return refuse(f"{why}. Nothing would be posted")
+    try:
+        host = urlsplit(pr_url).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return refuse("its PR URL names no host to reply on; nothing would be posted")
+    say(f"would read {pr_url} (`gh pr view --json state,headRefOid,baseRefName`): MERGED goes "
+        f"to the end-of-round check alone; otherwise it must read OPEN, at a head holding "
+        f"{commit}")
+    if remark_round.MERGE_REQUESTED in rec:
+        say(f"its merge was requested ({remark_round.MERGE_REQUESTED}): it would only wait for "
+            "the PR to read MERGED, with no reply step, no second `gh pr merge` and its "
+            "ready-mark kept")
+        return "wait"
+    threads, unreadable = remark_round.reply_threads(rec)
+    if threads is None:
+        return refuse(f"its threads in {remark_round.RECORD} cannot be read — {unreadable}; "
+                      "nothing would be posted")
+    plan, tid, why = _judge(threads, sha)
+    if why:
+        return refuse(why, tid)
+    if any(act == "act" for _t, _e, act in plan):
+        say(f"would read the `gh` account on {host} (`gh api graphql`: viewer)")
+    for tid, e, act in plan:
+        if act == "act":
+            body = json.dumps(f"{e['reply']} (addressed in {sha})", ensure_ascii=False)
+            say(f"would read every comment on thread {tid} (`gh api graphql`, page by page): on "
+                f"a PR other than {pr_url}, or with a person's comment on it while it is "
+                "unresolved, it would stop the step; resolved "
+                f"with no reply of ours, or gone, it would be recorded "
+                f"{remark_round.RESOLVED_ELSEWHERE} with no call")
+            say(f"would post addPullRequestReviewThreadReply on thread {tid} with {body}, "
+                "unless our reply is already on it")
+            say(f"would post resolveReviewThread on thread {tid}, unless it is resolved already")
+        elif act == "decline":
+            say(f"would record thread {tid} {remark_round.DECLINED} (verdict "
+                f"{e.get('verdict')}): no call")
+        else:
+            say(f"thread {tid} is {e.get('status')}: no call")
+    return "go"
+
+
+def _refresh_base(cfg: Config, repo_spec: str | None, fetched: set[str]) -> None:
+    """Refresh the base after a merge, so the NEXT wave's worktree resets to the merged
+    result; once per checkout (``fetched``)."""
+    if repo_spec and repo_spec not in fetched:
+        repo = publish._checkout_path(cfg, repo_spec)
+        subprocess.run(["git", "-C", str(repo), "fetch", cfg.base_remote],
+                       capture_output=True, text=True)
+        fetched.add(repo_spec)
+
+
 def _target_base(cfg: Config, d: Path, pr_url: str) -> tuple[str, str]:
     """Put ``d``'s PR on its bundle's own target base before it is readied (issue #500):
     ``(target, "")`` once the host reports the PR on ``target``, or ``("", why)`` to refuse.
@@ -865,25 +1745,34 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     post-merge base fetch across bundles that share a checkout. ``mark`` (``merge_wave``
     only, issue #839) records that a merge-mode run opened this PR as a non-final wave.
     ``held`` ("<dependent> is held") is the pre-wave merge of a prerequisite, where the run
-    goes on: each refusal says that and what clears it, in place of its "STOP" (``_next``)."""
+    goes on: each refusal says that and what clears it, in place of its "STOP" (``_next``).
+    A bundle whose remark round is published and has not ended (issue #923) has its threads
+    answered first (``_round_replies``) and returns 0 only once ``_round_end`` has ended the
+    round; :data:`REPLY_STOPPED` when the reply step stopped it, and :data:`NOT_ENDED` when the
+    merge went through but its end is not proven. A dry run prints the reply step's plan
+    (``_round_plan``) instead, and returns :data:`REPLY_STOPPED` where the record alone would
+    stop the step."""
     if state.state(d) != state.COMPLETE:
         return 0  # not accepted — nothing of this bundle's to merge
     # Issue #921: a bundle with a live remark round holds, as its patch.diff, a delta built
     # on its PR's head. Until the round's publish pushes it (#922) the PR's head is the
-    # pre-round one, and even once it is pushed the round's threads are still open: nothing
-    # here replies to or resolves them (#923). Readying or merging that PR would land a head
-    # the remarks still block, so it is refused before any `gh` call, in a dry run too, and
-    # before the remarks file is touched, for as long as the round is live. It comes before
-    # the no-fix return below: a round that changed nothing (every thread declined) has an
-    # empty delta, yet its PR still holds the accepted work, unmerged.
-    if remark_round.live(d):
+    # pre-round one: readying or merging that PR would land a head the remarks still block,
+    # so it is refused before any `gh` call, in a dry run too, and before the remarks file is
+    # touched. Once the round's publish is done (its `pushed` entry: a commit, or no-change),
+    # the reply step below answers the threads it addressed (#923) and the PR goes on to the
+    # merge gates; an ended round is over and is read like any other bundle. A bundle with a
+    # round record, ended or not, is never a close / no-fix below: a round that changed
+    # nothing (every thread declined) has an empty delta, yet its PR holds the accepted work.
+    rr = remark_round.read(d)
+    in_round = rr is not None and not remark_round.ended(d)
+    if in_round and remark_round.pushed_entry(rr)[0] is None:
         end = _next(held, "STOP: later waves are NOT run.",
                     "it is held until the round ends")
         print(f"\n!!! merge: {d.name} was NOT merged — it has a live remark round "
               f"({state.state(d)}): {remark_round.line(d)}. {end}\n", file=sys.stderr)
         return 1
     patch = d / "patch.diff"
-    if not patch.is_file() or not patch.read_text(encoding="utf-8").strip():
+    if rr is None and (not patch.is_file() or not patch.read_text(encoding="utf-8").strip()):
         return 0  # close / no-fix disposition — no contribution to merge
     # Issue #838: `merge-remarks.json` names the review remarks an attempt stopped on. Each
     # attempt removes one an earlier run left before anything below can stop it, so a PR
@@ -922,7 +1811,14 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
 
     cmd = ["gh", "pr", "merge", str(pr_url), f"--{method}"]
     if dry_run:
-        print(f"merge --dry-run — {d.name}: {' '.join(cmd)}")
+        # Issue #923: what the reply step would do, judged as it judges: a refusal the record
+        # alone makes is said and stops here, as the step would; a merge an earlier run
+        # requested is only waited for, with no second `gh pr merge`.
+        step = _round_plan(d, str(pr_url)) if in_round else "go"
+        if step == "stop":
+            return REPLY_STOPPED
+        if step == "go":
+            print(f"merge --dry-run — {d.name}: {' '.join(cmd)}")
         return 0
     iid = d.name.removeprefix("issue_")
     if merged.is_merged(cfg, iid):
@@ -944,6 +1840,27 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
         except OSError as e:
             print(f"   merge: could not mark {d.name} in publish.json ({e}); if it does not "
                   "merge now, a later run will not merge it for you", file=sys.stderr)
+    # Issue #923: a published remark round's threads are answered here, after the marker
+    # (so a refusal here leaves the PR marked, as #839 intends) and before the settings, the
+    # target base and the ready-mark. Every caller reaches it: `merge_wave` and the pre-wave
+    # merge (`flow._merge_prereqs`) alike. The PR is still the draft #838's refusal left, so a
+    # refusal is a plain stop with nothing to undo. A PR that already reads MERGED, or whose
+    # merge an earlier run requested, goes straight to the end-of-round check, with no
+    # setting, base edit, ready-mark, rollup or second `gh pr merge`. `round_commit` is the
+    # commit the head the merge is pinned to must hold too ("" outside a round).
+    round_commit = pin = ""
+    seen: dict | None = None
+    if in_round:
+        step, round_commit, seen = _round_replies(cfg, d, str(pr_url), held=held)
+        if step == "stop":
+            return REPLY_STOPPED
+        if step in ("merged", "queued"):
+            rc = _round_end(cfg, d, str(pr_url), round_commit,
+                            cfg.merge_wait_secs if step == "queued" else 0, held=held,
+                            requested=step == "queued", again=step == "queued", first=seen)
+            if rc == 0:
+                _refresh_base(cfg, repo_spec, fetched)
+            return rc
     # Issue #621: a malformed [driver].expected_checks fails closed. Config.load keeps the
     # list empty and records why; merging on that empty list would be the weakest reading
     # of a setting the operator wrote to be stricter. Refused before the ready-mark, so the
@@ -1098,7 +2015,26 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
             return _refuse(d, pr_url, "its base moved while its checks were being read, so "
                            "the green rollup is not of the combination it would merge; "
                            "re-run to bring it up to date and verify it again", held)
+        # Issue #923: the head the merge is pinned to must hold the round's commit, which the
+        # reply step just named in its replies: a branch rewritten since is refused here. The
+        # read above fetched that head into `repo`, so git answers from there.
+        if round_commit and head != round_commit:
+            holds, why = _contains(repo, round_commit, head)
+            if not holds:
+                why = why or f"its head {head} does not contain {round_commit}"
+                return _refuse(d, pr_url, f"{why}, though its head held it when its threads "
+                               "were answered, so merging it would not land the round's work",
+                               held, _THAT)
         cmd += ["--match-head-commit", head]
+        pin = head
+    elif in_round:
+        # Issue #923: under "required" nothing above reads the head again, so a round's merge
+        # is pinned to the head its reply step read and found holding the round's commit (a
+        # commit sha, `_holds`): a branch rewritten since is refused by the host, not
+        # merged under replies that name a commit it does not hold. `_round_end` still proves
+        # what merged.
+        pin = str((seen or {}).get("headRefOid") or "")
+        cmd += ["--match-head-commit", pin]
 
     print(f"→ {' '.join(cmd)}")
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -1121,10 +2057,17 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
               f"that requires up-to-date branches. {end}\n", file=sys.stderr)
         _undo_ready(pr_url)
         return 1
+    # Issue #923: for a remark round, `gh pr merge` exiting 0 proves nothing (a merge queue
+    # only queues; gh's already-merged path exits 0 too): the round ends only once the host
+    # shows the PR merged into its target base at a head holding its work, and until then
+    # this bundle has not merged for its dependents. The request itself is recorded first
+    # (`merge_requested`, naming the head the merge was pinned to), so whatever happens after
+    # it a re-run only waits. A queued merge keeps its ready-mark.
+    if in_round:
+        rc = _round_end(cfg, d, str(pr_url), round_commit, max(0, cfg.merge_wait_secs - waited),
+                        held=held, requested=True, at=pin)
+        if rc:
+            return rc
     # Refresh the base so the NEXT wave's worktree resets to the merged result.
-    if repo_spec and repo_spec not in fetched:
-        repo = publish._checkout_path(cfg, repo_spec)
-        subprocess.run(["git", "-C", str(repo), "fetch", cfg.base_remote],
-                       capture_output=True, text=True)
-        fetched.add(repo_spec)
+    _refresh_base(cfg, repo_spec, fetched)
     return 0

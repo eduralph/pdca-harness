@@ -91,13 +91,15 @@ ACCEPTED_LINE = ACCEPTED
 # publish's own line.
 NOT_PUBLISHED = "its round publish did not complete — see the publish line above"
 OPEN_PR_STOP = f"publish: issue_{P} — the round publish stopped at the open-PR lookup"
-# How a live round ends (nothing ends it yet): the line of a round whose publish is done says
-# it, after the rest, as the no-change line of an accepted round that changed nothing does.
-ENDS = (f"The round ends only when {ROUND} is deleted, and only after the PR has merged: "
-        "deleted before that, the next publish of this bundle would force-push patch.diff, "
-        "this delta alone, over the PR")
-NO_CHANGE = (f"remark round 1 for {PR} accepted with no code change; replying to and "
-             "resolving its threads and merging are not available yet — do them at the PR. "
+# How a live round ends (#923: by itself, after a verified merge): the line of a round whose
+# publish is done says it, after the rest, as the no-change line of an accepted round that
+# changed nothing does.
+ENDS = ("The round ends by itself once a merge-mode run sees the PR merged into its target "
+        f"base at a head holding the round's work; do not delete {ROUND}: deleted before "
+        "that, the next publish of this bundle would force-push patch.diff, this delta alone, "
+        "over the PR")
+NO_CHANGE = (f"remark round 1 for {PR} accepted with no code change; a merge-mode run (`pdca "
+             "flow`) replies on and resolves the threads it addressed, then merges the PR. "
              f"{ENDS}")
 # The review bots the threads below are by (#922).
 BOTS = ["lint-bot", "codex-bot", "style-bot", "docs-bot"]
@@ -1223,6 +1225,9 @@ class RemarkRoundOpen(unittest.TestCase):
         self.round_edits = {}
         self.responses = {"T1": {"addressed": False, "reply": "Declined.\nSecond line."},
                           "T2": {"addressed": False, "reply": "Kept as it is."}}
+        # Checked at the round's sign-off, while its threads are open: once an accepted round
+        # is merged, the merge step records each thread's outcome (#923).
+        self.decisions[P] = ["accept"] + [None] * 5
         d = self._scenario()
         self.assertEqual((d / "patch.diff").read_text(encoding="utf-8"), "")
         rc, said = self._contribcheck()
@@ -1443,7 +1448,9 @@ class RemarkRoundOpen(unittest.TestCase):
         d = self._scenario()
         self.assertEqual(state.state(d), state.COMPLETE, self.err)
         self.assertEqual((d / "patch.diff").read_text(encoding="utf-8"), "")
-        self.assertIn(NO_CHANGE, self.err)
+        # Recorded as done: the merge step then went on to the PR (#923), which this host
+        # never merges, so the round stays live with that line.
+        self.assertEqual(self._record(d).get("pushed"), {"1": "no-change"}, self.err)
         for host in ("OPEN", "MERGED"):
             if host == "MERGED":
                 self.fx._merge_pr(P)

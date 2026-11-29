@@ -20,6 +20,7 @@ rebuilds; ``iterate-plan`` re-opens Plan) and bounded so a cycle can't spin fore
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import datetime
 import re
 import sys
@@ -703,12 +704,16 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
 
     A prerequisite that is not COMPLETE on disk (archived ``completed/`` too, #171) is never
     ready, whichever field names it — e.g. a prereq DISCONTINUED earlier never gets there,
-    and its dependent is skipped loudly. Nor is one with a live remark round (#921), whatever
-    its state, in this batch or not, publishing or not: its ``patch.diff`` is a delta on its
-    PR's head that is merged nowhere yet (pushed to the PR or not, #922), so no base of this
-    run has that work, even once the PR is merged by hand. Its dependent is held, named on
-    ONE stderr line with the round's own
-    line (``remark_round.line``). A prerequisite **in this run's batch** is carried
+    and its dependent is skipped loudly. Nor is one with a remark round that has not ended
+    (#921, #923), whatever its state, in this batch or not, publishing or not: its
+    ``patch.diff`` is a delta on its PR's head, and until a merge-mode run has seen the PR
+    merged into its target base at a head holding it (``remark_round.ended``) no base of this
+    run is shown to have that work, even once the PR is merged by hand. Its dependent is held,
+    named on ONE stderr line with the way out: the round's own line (``remark_round.line``),
+    or, in a publishing merge-mode run, what the pre-wave merge found or the way out its record
+    leaves (:func:`_merge_way_out`, which gives the round's line only when nothing else
+    applies). An ended round is judged like any other prerequisite. A prerequisite **in this
+    run's batch** is carried
     into the dependent's base by the wave fold once it reaches COMPLETE (it sits in an
     earlier wave), so COMPLETE is the bar. An in-batch prerequisite named in ``held``
     (bundle dir names, #593) is not ready either: it is COMPLETE, but this run pushed no
@@ -829,11 +834,17 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
         for dep in deps:
             p = cfg.find_bundle(dep)
             out_of_batch = p.name not in batch_names
-            if remark_round.live(p):
-                # A live remark round (#921), in this batch or not, publishing or not: its
-                # patch.diff is a delta on its PR's head that no PR holds yet, so no base this
-                # run could give d has its work, the PR merged by hand included.
-                rounds.append((p.name, remark_round.line(p)))
+            if remark_round.live(p) and not remark_round.ended(p):
+                # A remark round not ended (#921, #923), in this batch or not, publishing or
+                # not: its patch.diff is a delta on its PR's head, and nothing has shown the PR
+                # merged with it, so no base this run could give d is shown to have its work,
+                # the PR merged by hand included. Where the pre-wave merge ran (#839) the way
+                # out is what it found, or the one the record leaves (#923).
+                way = ((merge_notes.get((p.name, repo, base))
+                        or _merge_way_out(cfg, p.name, d.name, repo, base))
+                       if in_merge_mode and hold_unmerged and targeted
+                       else remark_round.line(p))
+                rounds.append((p.name, way))
                 continue
             if state.state(p) != state.COMPLETE:  # archived prereq too (#171)
                 unmet.append(dep)  # not ready, whichever field names it
@@ -1648,26 +1659,50 @@ def _merge_way_out(cfg: Config, name: str, dependent: str, repo: str, base: str)
     marker, so a human merges either way: the new PR (the old one closed first, since ``gh pr
     create`` fails while it is open and the record would then name no PR at all), or this one
     as it stands. A prerequisite of a prerequisite may not have finished its own cycle at all,
-    so that comes first."""
+    so that comes first.
+
+    A remark round that has not ended (#921, #923): while its publish is not done (or that
+    cannot be read), its patch.diff is a delta its PR does not hold yet, so the round's own
+    line is the way out. Once it is done, the checks below come first, in their order, and
+    the round's line only when none applies — so a dependent is never told the round ends by
+    itself when no run will take its prerequisite — and a PR state that cannot be read is said
+    as such, never as the round's line. Merging its PR by hand is never the way out of such a
+    hold: only a merge-mode run that takes the bundle (:func:`_merge_prereqs`, which needs the
+    marker, :func:`merged.marked_for_merge`) ends the round, and until then
+    :func:`_runnable` holds every dependent. So each line names the step that lets a run take
+    it, or the dropped edge. An ended round is over: read like any other, except that one
+    ended on another base than ``base`` is told so, with both bases and the dropped edge."""
     iid = name.removeprefix("issue_")
     p = cfg.find_bundle(iid)
-    # A live remark round (#921): its patch.diff is a delta its PR does not hold yet, so no
-    # merge of that PR — by hand or by a run — gives the dependent the reviewed work, and no
-    # publish of it exists yet. The round's own line is the way out.
-    if remark_round.live(p):
+    in_round = remark_round.live(p) and not remark_round.ended(p)
+    rr = remark_round.read(p) or {}
+    if in_round and remark_round.pushed_entry(rr)[0] is None:
         return remark_round.line(p)
+    land = (f"get its work onto {base}, remove the edge to {iid} from {dependent}'s brief, "
+            f"then re-run")
+    end = remark_round.end_of(p)[0]
+    if end is not None and end["base"] != base:
+        return f"its remark round ended with its PR merged into {end['base']}, not {base}; {land}"
+    # What a round bundle's line says in place of a merge by hand (#923).
+    taken = ("only a merge-mode run that takes it ends its remark round, and with it the hold "
+             "(a merge by hand does not)")
     st = state.state(p)
     if st != state.COMPLETE:
+        if in_round:
+            return (f"it is {st}, not COMPLETE, and {taken}; finish its round's cycle, then "
+                    f"re-run, or {land}")
         return f"it is {st}, not COMPLETE; finish its cycle, merge its PR, then re-run"
     rec = publish._publish_record(p)
     rec = rec if isinstance(rec, dict) else {}
     own = _own_target(p)
-    land = (f"get its work onto {base}, remove the edge to {iid} from {dependent}'s brief, "
-            f"then re-run")
     if rec.get("mode") == "stacked":
         return (f"it is an `Onto branch` commit on another PR, which never counts as merged "
                 f"into {base}; {land}")
     if not rec.get("pr_url"):
+        if in_round:
+            return (f"its publish.json names no PR, yet its remark round is on "
+                    f"{rr.get('pr_url') or '?'} ({remark_round.RECORD}), and {taken}; put that "
+                    f"URL back as `pr_url` in its publish.json, then re-run, or {land}")
         if own is None:
             return (f"it has no PR on record and no readable brief.md to publish one from; "
                     f"restore its brief, publish it (`pdca publish {iid}`), merge the PR by hand, "
@@ -1680,27 +1715,218 @@ def _merge_way_out(cfg: Config, name: str, dependent: str, repo: str, base: str)
         return (f"its PR is on record for {rec.get('base') or '?'} ({rec.get('repo') or '?'}), "
                 f"so its merge does not count as one into {base}; {land}")
     pr = merged.pr_state(str(rec["pr_url"]))
+    if pr is None and in_round:
+        return "its PR's state could not be read; re-run"
     if pr is not None and pr[0] == "CLOSED":
+        if in_round:
+            return (f"its PR is closed, so no merge-mode run merges it, and {taken}; reopen it, "
+                    "then re-run (a merge-mode run then answers its threads, merges it and ends "
+                    f"the round), or {land}")
         return (f"its PR is closed, so no merge-mode run merges it; reopen it and merge it by "
                 f"hand, or {land}")
     by_hand = "merge the PR by hand, then re-run"
     if rec.get("merge_eligible") is not True:
+        if in_round:
+            return (f"no merge-mode run may merge it (it is not marked), and {taken}; set "
+                    "`merge_eligible` to true in its publish.json (accepting its round allowed "
+                    f"its merge), then re-run, or {land}")
         return f"no merge-mode run may merge it (it is not marked), so {by_hand}"
     if own != (repo, base):
         why = "it has no readable brief.md" if own is None else f"its brief does not target {base}"
+        if in_round:
+            fix = ("restore its brief.md" if own is None
+                   else f"set its brief's `Repo + branch target` back to {repo} @ {base}")
+            return (f"no merge-mode run merges it for {dependent} ({why}), and {taken}; {fix}, "
+                    f"then re-run, or {land}")
         return f"no merge-mode run merges it for {dependent} ({why}), so {by_hand}"
+    # The round's own hash of what its PR holds (#923, E): the file a round bundle must hold.
+    n = rr.get("rounds", "?")
+    hashed = f"`{remark_round.PATCHES}[\"{n}\"]` in its {remark_round.RECORD}"
     if merged.has_patch(p) is None:
+        if in_round:
+            return (f"no merge-mode run merges it for {dependent} (its patch.diff cannot be "
+                    f"read), and {taken}; make its patch.diff readable again — the one its "
+                    f"round published, whose sha256 is {hashed} — then re-run, or {land}")
         return (f"no merge-mode run merges it for {dependent} (its patch.diff cannot be read), "
                 f"so {by_hand}")
-    if not merged.marked_for_this_patch(p, rec):
+    if not merged.marked_for_merge(p, rec):     # the one marker rule (#923)
+        if in_round:
+            return (f"its patch.diff is not shown to be what its remark round published "
+                    f"({hashed} is missing or names another patch.diff), so no merge-mode run "
+                    f"merges it, and {taken}; put back the patch.diff the round published, or, "
+                    "if its PR holds the patch.diff there now, set that entry to the file's "
+                    f"sha256 by hand; then re-run")
         return (f"its PR was published for a different patch.diff, so its head may be an older "
                 f"attempt and no merge-mode run merges it; close it, re-publish "
                 f"(`pdca publish {iid}`) and merge the new PR by hand, or merge this PR by hand "
                 f"as it stands, then re-run")
+    if in_round:
+        return remark_round.line(p)
     return f"let a merge-mode run merge it (it is marked), or {by_hand}"
 
 
-def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | None = None
+@dataclasses.dataclass
+class _RoundRun:
+    """What the run's one merge path (:func:`_merge_rounds`, #923) needs from the run to
+    drive a remark round inside a merge: who signs and on which date, one wave's pass
+    ``allowance``, the passes ``left`` to it of the pool the rounds it opens draw on, and how
+    many of those it ``spent``; and ``pushed``, the bundles whose branch this run pushed, to
+    which each round publish that returns 0 here is added. ``rounds`` collects the round
+    bundles it opened a round for, and before wave 0 those it met live, for the run's
+    ``"round"`` hold."""
+    by: str
+    today: str
+    allowance: int
+    left: int
+    pushed: set[str]
+    spent: int = 0
+    rounds: set[str] = dataclasses.field(default_factory=set)
+
+
+def _round_step(cfg: Config, p: Path, run: _RoundRun, *, pushed: bool) -> tuple[str, str]:
+    """After bundle ``p``'s merge did not go through: open a remark round when its stop calls
+    for one (``remark_round.open_round``, called from here only), drive it (:func:`_drive_wave`,
+    on what is left of ``run``'s pool) and publish it once accepted (``publish.publish``, its
+    round path). ``("again", "")`` when the round was published: merge ``p`` again, and a new
+    round may open after that one, budget allowing. ``("round", outcome)`` when a round opened
+    and did not reach the PR: not accepted (DISCONTINUED, waiting on its sign-off, or out of
+    passes), or its publish failed or raised; the state is read here, never a merge's 0.
+    ``("none", why)`` when no round opened, ``why`` the line to add to the stop, if any."""
+    opened, why = remark_round.open_round(cfg, p, pushed=pushed,
+                                          passes_left=run.left - run.spent)
+    if not opened:
+        return "none", why
+    print(f"flow: {p.name} — {why}.", file=sys.stderr)
+    run.rounds.add(p.name)
+    run.spent += _drive_wave(cfg, [p], by=run.by, today=run.today,
+                             max_passes=min(run.allowance, run.left - run.spent))
+    pid = p.name.removeprefix("issue_")
+    if state.state(p) != state.COMPLETE:
+        return "round", remark_round.line(p)
+    try:
+        rc = publish.publish(cfg, pid, dry_run=cfg.publisher.mode == "stub", by=run.by,
+                             today=run.today)
+    except Exception as exc:  # noqa: BLE001 — named; the bundle is not merged this run
+        return "round", (f"its round publish raised ({type(exc).__name__}: {exc}); check "
+                         f"{remark_round.RECORD}'s `{remark_round.PUSHED}` before running "
+                         f"`pdca publish {pid}`")
+    if rc != 0:
+        # Not `line(p)` after a failure: once the commit is pushed and a record write failed,
+        # publish says not to re-run it, and the line would say `pdca publish` pushes it.
+        return "round", "its round publish did not complete — see the publish line above"
+    run.pushed.add(p.name)
+    return "again", ""
+
+
+def _no_round(p: Path, why: str) -> None:
+    """The lines a merge that opened no round adds to its stop: ``why`` (``open_round``'s), and
+    the declined threads of ``p``'s round the host still reports open (#923)."""
+    if why:
+        print(f"flow: {p.name} — {why}.", file=sys.stderr)
+    still = remark_round.declined_open(p)
+    if still:
+        print(f"flow: {p.name} — {still}.", file=sys.stderr)
+
+
+def _reply_stopped(p: Path) -> None:
+    """The line for bundle ``p``'s merge that its remark round's reply step stopped
+    (``merge.REPLY_STOPPED``, #923): before any merge was asked for or any remark read, so no
+    round opens on it, and the cap line (``remark_round.exhausted``) is not said either."""
+    n = (remark_round.read(p) or {}).get("rounds", "?")
+    print(f"flow: {p.name} — its merge was stopped by the reply step of its remark round {n} "
+          "(see the `merge:` line above), not by review remarks, so no remark round opens on "
+          "this stop.", file=sys.stderr)
+
+
+def _merge_rounds(cfg: Config, bundles: list[Path], run: _RoundRun, *, dry: bool = False,
+                  held: Mapping[str, str] | None = None,
+                  fetched: set[str] | None = None) -> dict[str, tuple[str, str]]:
+    """The run's one merge path that can open a remark round (#923): merge ``bundles`` in
+    order, and for a bundle whose merge stops on remarks that call for one, open a round,
+    drive it, publish it and merge it again (:func:`_round_step`), while a new round opens
+    (``[driver].remark_rounds`` the cap, ``remark_round.exhausted`` its line). A merged bundle
+    goes on to the next, so a member the stop left unattempted may open its own round in the
+    same run. Returns, for each bundle that did not merge, ``(kind, what to say)``: ``"round"``
+    (a round opened and did not reach the PR, its outcome), ``"none"`` (no round opened: the
+    merge's own refusal stands), ``"reply"`` (its round's reply step stopped it:
+    ``merge.REPLY_STOPPED``, said on one ``flow:`` line, no round opens and no cap line),
+    ``"unproven"`` (the merge went through, but its round is not shown ended:
+    ``merge.NOT_ENDED``, so no round can open) or ``"error"`` (its merge raised, ``_isolate``
+    named it). A round bundle a round is opened for goes into ``run.rounds``, and so, before
+    wave 0, does one met live; at a wave boundary the wave loop has already held each live
+    round bundle of the wave it drove.
+
+    At a wave boundary (``held`` None) the bundles go through ``merge.merge_wave``, which
+    stops on the first that does not merge: that one is the only key returned, and the rest
+    were never attempted. Its ``pushed`` is ``run.pushed``. Before wave 0 (``held``: bundle name
+    → "<who> is held") each bundle is merged on its own through ``merge._merge_one``
+    (isolated), and a refusal holds only that bundle: a round that does not reach the PR is
+    named on one ``flow:`` line, and the rest go on. There ``open_round``'s ``pushed`` is
+    whether this run pushed its round or the bundle is marked for the patch it holds
+    (``merged.marked_for_merge``); its caller (:func:`_merge_prereqs`) passes each bundle once.
+    A dry run opens no round."""
+    failed: dict[str, tuple[str, str]] = {}
+    ends = {merge.NOT_ENDED: "unproven", merge.REPLY_STOPPED: "reply"}
+    if held is None:
+        # A round bundle of the wave met live is already in the run's "round" hold: the wave
+        # loop put it there when it drove it. Only a round opened here is added (`_round_step`).
+        todo = list(bundles)
+        while todo:
+            stopped: list[Path] = []
+            rc = merge.merge_wave(cfg, todo, dry_run=dry, method=cfg.merge_method,
+                                  pushed=run.pushed, stopped=stopped)
+            if not rc:
+                return failed
+            p = stopped[0] if stopped else todo[0]
+            if dry or not stopped or rc in ends:
+                if ends.get(rc) == "reply":
+                    _reply_stopped(p)
+                failed[p.name] = (ends.get(rc, "none"), "")
+                return failed
+            kind, why = _round_step(cfg, p, run, pushed=p.name in run.pushed)
+            if kind == "again":
+                todo = todo[todo.index(p):]     # p again, then the members it left unattempted
+                continue
+            if kind == "none":
+                _no_round(p, why)
+            failed[p.name] = (kind, why)
+            return failed
+        return failed
+    fetched = set() if fetched is None else fetched
+    for p in bundles:
+        if remark_round.live(p) and not remark_round.ended(p):
+            run.rounds.add(p.name)
+        while True:
+            rc = _isolate(p, "merge before wave 0", lambda p=p: merge._merge_one(
+                cfg, p, dry_run=False, method=cfg.merge_method, fetched=fetched,
+                held=held.get(p.name)))
+            if rc == 0:
+                break
+            if rc is None:
+                failed[p.name] = ("error", "")
+                break
+            if rc in ends:
+                if ends[rc] == "reply":
+                    _reply_stopped(p)
+                failed[p.name] = (ends[rc], "")
+                break
+            rec = publish._publish_record(p)
+            mine = p.name in run.pushed or (isinstance(rec, dict)
+                                            and merged.marked_for_merge(p, rec))
+            kind, why = _round_step(cfg, p, run, pushed=mine)
+            if kind == "again":
+                continue
+            if kind == "none":
+                _no_round(p, why)
+            else:
+                print(f"flow: {p.name} — {why}.", file=sys.stderr)
+            failed[p.name] = (kind, why)
+            break
+    return failed
+
+
+def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | None = None,
+                   *, run: _RoundRun | None = None
                    ) -> tuple[dict[tuple[str, str, str], str], set[tuple[str, str, str]]]:
     """Before wave 0 of a publishing merge-mode run, merge the marked prerequisites the drive
     set waits for (#839) — the merge-mode analogue of :func:`_carry_finished`. Returns what
@@ -1735,6 +1961,15 @@ def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | N
     ending with who is held. It runs once, before the waves: a split child adopted later is
     held, not merged for.
 
+    Each one is merged through the run's one merge path (:func:`_merge_rounds`, #923), so a
+    merge stopped by review-bot remarks may open, drive and publish a remark round and merge
+    again. Those rounds draw on ``run``'s pool, one wave's allowance of their own, never on the
+    waves' (``None``, a library call, drives none). A bundle with a round record counts as
+    marked only by the one marker rule (``merged.marked_for_merge``), with no ``patch.diff``
+    test (a round that changed nothing has an empty one), and one whose round has not ended is
+    taken while its PR reads MERGED as well, so the end-of-round check runs for it before its
+    dependents are judged.
+
     ``claims`` is the CLI run's claim scope (#565). The walk claims each prerequisite it reaches
     before it reads it, so two runs cannot update one PR, undo each other's ready-mark or
     rewrite its record at once. A prerequisite it cannot claim, because another live run holds
@@ -1765,14 +2000,18 @@ def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | N
     def takes(p: Path, target: tuple[str, str]) -> bool:
         if (p.name, target) not in taken:
             rec = publish._publish_record(p)
+            # A remark round not ended (#923) is merged through its round: its patch.diff is
+            # only the last round's delta, empty or not, and a PR that already reads MERGED
+            # still has the end-of-round check to run.
+            rnd = remark_round.live(p) and not remark_round.ended(p)
             may = (state.state(p) == state.COMPLETE
-                   and merged.has_patch(p) is True and isinstance(rec, dict)
-                   and rec.get("merge_eligible") is True
-                   and merged.marked_for_this_patch(p, rec) and bool(rec.get("pr_url"))
+                   and (rnd or merged.has_patch(p) is True) and isinstance(rec, dict)
+                   and merged.marked_for_merge(p, rec) and bool(rec.get("pr_url"))
                    and rec.get("mode") != "stacked" and rec.get("repo") == target[0]
                    and _own_target(p) == target)
             pr = merged.pr_state(str(rec["pr_url"])) if may else None
-            taken[p.name, target] = pr is not None and pr[0] == "OPEN"
+            taken[p.name, target] = pr is not None and (pr[0] == "OPEN"
+                                                        or (rnd and pr[0] == "MERGED"))
         return taken[p.name, target]
 
     def visit(iid: str, target: tuple[str, str], who: str, seen: set[str]) -> None:
@@ -1804,6 +2043,8 @@ def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | N
             visit(dep, target, b.name, seen)
 
     fetched: set[str] = set()
+    # A library call drives no round: no pass of any pool is left for one (`open_round`).
+    run = run or _RoundRun(by="", today="", allowance=0, left=0, pushed=set())
     for name, (p, (repo, base)) in order.items():
         blockers = list(dict.fromkeys(
             cfg.find_bundle(dep).name for dep in waves.declared_deps(p / "brief.md")
@@ -1824,21 +2065,29 @@ def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | N
               f"{', '.join(who)} {'waits' if len(who) == 1 else 'wait'} for it.",
               file=sys.stderr)
         held = f"{', '.join(who)} {'is' if len(who) == 1 else 'are'} held"
-        rc = _isolate(p, "merge before wave 0", lambda: merge._merge_one(
-            cfg, p, dry_run=False, method=cfg.merge_method, fetched=fetched, held=held))
-        # A live remark round, refused above whatever its PR reads (#921): at its cap, no
-        # further round opens for it, as the trigger says of a wave's stop (#922).
-        capped = remark_round.exhausted(cfg, p) if rc and remark_round.live(p) else ""
-        if capped:
-            print(f"flow: {name} — {capped}.", file=sys.stderr)
-        if rc is None:      # `_isolate` caught and named an error: `_merge_one` decided nothing
+        # The run's one merge path (#923): a merge stopped by review-bot remarks may open,
+        # drive and publish a remark round and merge again, on `run`'s pool. A round at its cap
+        # says so there (`remark_round.exhausted`, through `open_round`), as at a wave's stop.
+        kind, said = _merge_rounds(cfg, [p], run, held={name: held},
+                                   fetched=fetched).get(name, ("", ""))
+        if kind == "error":  # `_isolate` caught and named an error: `_merge_one` decided nothing
             notes[name, repo, base] = ("its merge stopped on an error, see its `flow:` line "
                                        "above; fix that, then re-run")
-        elif rc and cfg.expected_checks_error:  # no PR can pass: nothing at this one clears it
+        elif kind == "round":
+            notes[name, repo, base] = (f"its remark round did not reach its PR in this run — "
+                                       f"{said}; see the `flow:` lines above")
+        elif kind == "unproven":
+            notes[name, repo, base] = ("its PR's merge is not shown to end its remark round "
+                                       "(still queued, or merged without proof), see the "
+                                       "`merge:` line above; resolve that, then re-run")
+        elif kind == "reply":
+            notes[name, repo, base] = ("the reply step of its remark round stopped its merge, "
+                                       "see the `merge:` line above; resolve that, then re-run")
+        elif kind and cfg.expected_checks_error:  # no PR can pass: nothing at this one clears it
             notes[name, repo, base] = ("[driver].expected_checks is malformed, so no PR can be "
                                        "merged, see the `merge:` line above; fix the setting in "
                                        "pdca.toml, then re-run")
-        elif rc:
+        elif kind:
             notes[name, repo, base] = ("its PR did not pass the merge gates, see the `merge:` "
                                        "lines above; resolve that, then re-run")
     if claims is not None:
@@ -3236,9 +3485,10 @@ def _drive_and_act(
     built (:func:`_bundle_bases`): not driven this run — PLANNED in the map, for one not
     built yet — and named on stderr with the cause and the fix. ``"round"`` (#921) for one
     with a live remark round this run met: reopened here after its PR was blocked by review
-    threads, or driven in a wave, with or without publishing, whatever its sign-off — a round
-    reopened here is published onto its PR once accepted (#922), but none is merged while it
-    is live. ``cli._flow`` reads this
+    threads, or met in a wave or before wave 0, with or without publishing, whatever its
+    sign-off — a round reopened here is published onto its PR once accepted (#922) and merged
+    once its threads are answered (#923); one whose round this run ended is not held.
+    ``cli._flow`` reads this
     to exit 3 instead of 0 (``cli._results_rc``). It
     also names each bundle whose carried branch was rewritten after the run's last fold
     read it (#695, :func:`_report_late_rewrites`), a branch a base's refusal named included:
@@ -3370,9 +3620,23 @@ def _drive_and_act(
     # only reads state: a merge can wait `merge_wait_secs` and changes the host.
     merge_notes: dict[tuple[str, str, str], str] | None = None
     merge_busy: set[tuple[str, str, str]] = set()
+    # Bundles with a remark round this run met (#921): opened here, or met live in a wave or
+    # before wave 0. Each leaves this set only once `remark_round.ended` reads true after this
+    # run's merge proved it (#923): every other outcome — queued, merged without proof, its
+    # reply step refused, a mutation failed, not accepted, its publish failed — ends the run
+    # held ("round"). Their dependents are held by `_runnable`, which reads the round record
+    # itself, so a round an earlier run left holds them too, with publishing on or off.
+    held_round: set[str] = set()
     if merge_mode:
-        merge_notes, merge_busy = (_merge_prereqs(cfg, bundles, claims) if hold_unmerged
-                                   else ({}, set()))
+        merge_notes, merge_busy = {}, set()
+        if hold_unmerged:
+            # The pre-wave step (#839) goes through the run's one merge path (#923). Rounds it
+            # opens draw on a pool of their own, one wave's allowance shared by all of them, and
+            # their passes are not added to `spent`: no wave's allowance shrinks for one.
+            prewave = _RoundRun(by=by, today=today, allowance=allowance, left=allowance,
+                                pushed=set())
+            merge_notes, merge_busy = _merge_prereqs(cfg, bundles, claims, run=prewave)
+            held_round |= prewave.rounds
     requested = set(named) | {cfg.bundle(str(i).removeprefix("issue_")).name
                               for i in (batch or ())}
     # The loop stopped on a fold error or a red re-gate: that run already ends non-zero, and
@@ -3385,11 +3649,6 @@ def _drive_and_act(
     # base refused as rewritten is judged there too (#695 wins: still carried at the end of
     # the run, it fails the run). Only a broken shared worktree stops the loop at a base.
     held_base: set[str] = set()
-    # Bundles with a live remark round this run met (#921): accepted or not, their round's
-    # work is on no PR yet, so none is published or merged, and the run ends held ("round").
-    # Their dependents are held by `_runnable`, which reads the round record itself, so a
-    # round an earlier run left holds them too, with publishing on or off.
-    held_round: set[str] = set()
     for k, wave in enumerate(wave_list):
         # What each bundle of the wave is built on (#727), asked once: `_bundle_bases` points
         # it there below, and `_runnable` judges a merged prerequisite on the run's line for
@@ -3513,11 +3772,13 @@ def _drive_and_act(
         # the merge step below (`publish.publish`'s round path, #922); this one is named with
         # the round's line, which says whether its commit is on the PR yet and the way on,
         # and held, so the run does not end as a success; never drafted or published here.
+        # An ended round (#923) is never published again either, and holds nothing.
         for d in sorted(runnable, key=lambda p: p.name):
             if remark_round.live(d) and d.name not in held_round:
-                print(f"flow: {d.name} — {remark_round.line(d)}.", file=sys.stderr)
                 published.add(d.name)
-                held_round.add(d.name)
+                if not remark_round.ended(d):
+                    print(f"flow: {d.name} — {remark_round.line(d)}.", file=sys.stderr)
+                    held_round.add(d.name)
         if do_publish:
             to_publish = [d for d in complete if d.name not in published]
             # #295: draft ALL publishing texts (commit-msg.txt + pr-description.md) and
@@ -3565,58 +3826,32 @@ def _drive_and_act(
         if k < len(wave_list) - 1 and do_publish:
             dry = cfg.publisher.mode == "stub"
             if cfg.wave_mode == "merge":
-                stopped: list[Path] = []
-                if merge.merge_wave(cfg, complete, dry_run=dry, method=cfg.merge_method,
-                                    pushed=pushed, stopped=stopped):
-                    # A remark round (#921): only the bundle THIS call stopped on counts —
-                    # a remarks file on any other bundle of the wave is an earlier run's.
-                    # `open_round` decides whether its remarks open one — only for a bundle
-                    # whose branch this run pushed, so its PR holds the patch accepted
-                    # here, and only with a pass of the run's pool left to drive it in;
-                    # when they do not, the run stops as #838 leaves it, with at most one
-                    # line more.
-                    p = stopped[0] if stopped and not dry else None
-                    opened, why = (remark_round.open_round(cfg, p, pushed=p.name in pushed,
-                                                           passes_left=budget - spent)
-                                   if p else (False, ""))
-                    if why:
-                        print(f"flow: {p.name} — {why}.", file=sys.stderr)
-                    if not opened:
+                # The run's one merge path (#923): `merge_wave` merges the wave's PRs in order.
+                # For the bundle it stops on — only that one: a remarks file on any other
+                # bundle of the wave is an earlier run's — a remark round opens only when its
+                # remarks call for one (`open_round`: for a bundle whose branch, or round, this
+                # run pushed, with a pass of the waves' pool left); it is driven here through
+                # the same Do → Check → sign-off as any bundle, published once accepted (one
+                # commit onto its PR's branch, #922), and merged again, its addressed threads
+                # replied on and resolved first, while a new round may open. A merged bundle
+                # goes on to the members its stop left unattempted, each of which may open its
+                # own. Anything that does not merge stops the run, as before (decision 4).
+                run = _RoundRun(by=by, today=today, allowance=allowance, left=budget - spent,
+                                pushed=pushed)
+                failed = _merge_rounds(cfg, complete, run, dry=dry)
+                spent += run.spent
+                held_round |= run.rounds
+                if failed:
+                    name, (kind, outcome) = next(iter(failed.items()))
+                    if kind != "round":
                         print(f"flow: wave {k} did not merge; STOPPING — later waves not run.",
                               file=sys.stderr)
                         break
-                    # P reads PLANNED again: re-driven here, in this wave, through the same
-                    # Do → Check → sign-off as any bundle, on its PR's head. Accepted, its
-                    # round is published (#922): one commit pushed onto its PR's branch, by
-                    # the real publisher this path always has (`dry` is False here) and with
-                    # no `texts_prevalidated`, so the round gates its own texts once. Whatever
-                    # its sign-off, nothing merges again in this run and no later wave runs:
-                    # the round's threads are still open (#923).
-                    held_round.add(p.name)
-                    spent += _drive_wave(cfg, [p], by=by, today=today,
-                                         max_passes=min(allowance, budget - spent))
-                    rest = complete[complete.index(p) + 1:]   # merge_wave never got to them
-                    pid = p.name.removeprefix("issue_")
-                    outcome = remark_round.line(p)
-                    if state.state(p) == state.COMPLETE:
-                        try:
-                            rc = publish.publish(cfg, pid, dry_run=cfg.publisher.mode == "stub",
-                                                 by=by, today=today)
-                        except Exception as exc:  # noqa: BLE001 — named; the run stops anyway
-                            outcome = (f"its round publish raised ({type(exc).__name__}: "
-                                       f"{exc}); check {remark_round.RECORD}'s "
-                                       f"`{remark_round.PUSHED}` before running "
-                                       f"`pdca publish {pid}`")
-                        else:
-                            # Not `line(p)` after a failure: once the commit is pushed and a
-                            # record write failed, publish says not to re-run it, and the
-                            # line would say `pdca publish` pushes it.
-                            outcome = (remark_round.line(p) if rc == 0 else "its round "
-                                       "publish did not complete — see the publish line above")
-                    print(f"flow: wave {k} stopped on {p.name}'s remark round — {outcome}. "
-                          f"Not merged (never attempted): "
-                          f"{', '.join(d.name for d in rest) or 'none'}. "
-                          f"STOPPING — later waves not run.", file=sys.stderr)
+                    names = [d.name for d in complete]
+                    rest = names[names.index(name) + 1:]   # merge_wave never got to them
+                    print(f"flow: wave {k} did not merge; STOPPING — later waves not run. It "
+                          f"stopped on {name}'s remark round — {outcome}. Not merged (never "
+                          f"attempted): {', '.join(rest) or 'none'}.", file=sys.stderr)
                     break
             else:  # default: stack — fold onto a per-target integration branch
                 # An accepted, patched, targeted bundle whose branch was not pushed this run
@@ -3710,7 +3945,9 @@ def _drive_and_act(
         holds.update({n.replace("issue_", ""): "unpushed" for n in sorted(held_unpushed)})
         holds.update({n.replace("issue_", ""): "conflict" for n in held_conflict})
         holds.update({n.replace("issue_", ""): "base" for n in sorted(held_base)})
-        holds.update({n.replace("issue_", ""): "round" for n in sorted(held_round)})
+        # A round this run's merge ended (#923) is no hold: its PR merged with its work.
+        holds.update({n.replace("issue_", ""): "round" for n in sorted(held_round)
+                      if not remark_round.ended(cfg.find_bundle(n.removeprefix("issue_")))})
         holds.update({n.replace("issue_", ""): why for n, why in late.items()})
     return results
 
@@ -3951,8 +4188,9 @@ def flow_ids(
 
     ``holds`` is handed to :func:`_drive_and_act` unchanged (#693); an id skipped here is
     never held, but for a terminal one with a live remark round (#921, ``"round"``),
-    accepted or discontinued: its round's work has reached no PR, or its PR is still open,
-    so the run does not end as a success.
+    accepted or discontinued, that has not ended by the end of the run (#923): its round's
+    work has reached no PR, or its PR is not shown merged with it, so the run does not end as
+    a success. One the pre-wave merge ends in this run is not held.
     """
     today = today or datetime.date.today().isoformat()
 
@@ -3985,6 +4223,7 @@ def flow_ids(
     bundles: list[Path] = []
     skipped: dict[str, str] = {}   # asked for, not driven — still gets a disposition (#468)
     seeds: list[Path] = []       # terminal on a split — examined for stranded kids (#473)
+    rounds: list[str] = []       # terminal with a remark round: held unless it ends (#921, #923)
     for iid in ids:
         d = cfg.bundle(iid)
         s = state.state(d)
@@ -4000,8 +4239,8 @@ def flow_ids(
             if hint:
                 print(f"  {hint}", file=sys.stderr)
             skipped[iid] = s
-            if holds is not None and remark_round.live(d):
-                holds[iid] = "round"      # #921: accepted or discontinued, its round still live
+            if remark_round.live(d) and not remark_round.ended(d):
+                rounds.append(iid)        # #921: accepted or discontinued, its round still live
             seed = _is_split_parent(d)
             if claims is not None and not seed:
                 # Nothing to drive here, and nothing left to read either — which is the one
@@ -4030,16 +4269,28 @@ def flow_ids(
             skipped[iid] = s
             continue
         bundles.append(d)
+
+    def round_holds() -> None:
+        # A terminal id with a remark round is held (#921) unless the round has ended by now:
+        # the pre-wave merge of this run may have ended it (#923).
+        if holds is not None:
+            for iid in rounds:
+                if not remark_round.ended(cfg.bundle(iid)):
+                    holds[iid] = "round"
+
     if not bundles and not seeds:
+        round_holds()
         return skipped
     bundles.sort(key=lambda p: p.name)
     # The batch is the ids AS ASKED FOR (#591), skipped ones included, so a re-issued run
     # whose finished bundles are now skipped still folds onto the same integration line
     # (`integrate.batch_key` normalises `500` / `issue_500`, order and repeats).
-    return skipped | _drive_and_act(cfg, bundles, adopt_seeds=seeds, do_publish=do_publish,
-                                    do_act=do_act, by=by, today=today,
-                                    max_passes=max_passes, claims=claims,
-                                    batch=list(ids), holds=holds)
+    results = skipped | _drive_and_act(cfg, bundles, adopt_seeds=seeds, do_publish=do_publish,
+                                       do_act=do_act, by=by, today=today,
+                                       max_passes=max_passes, claims=claims,
+                                       batch=list(ids), holds=holds)
+    round_holds()
+    return results
 
 
 def _bundle_dirs(cfg: Config) -> set[str]:

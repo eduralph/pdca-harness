@@ -8,11 +8,13 @@ every remark on its PR is a review bot's: it archives the accepted attempt, reco
 round in ``remark-round.json``, appends the bots' threads to ``brief.md`` and drives the
 bundle again, built on the PR's own head. Once the round is accepted, ``publish.publish``
 pushes its ``patch.diff`` as one commit onto the PR's branch (#922); the record's ``pushed``
-entry for the round says that is done (:func:`pushed_entry`). Nothing here replies to,
-resolves or merges anything (#923): :func:`line` is the one sentence every refusal of a
-round bundle gives, and nothing here ends a live round: the human deletes its record, and
-only once the PR has merged (:data:`ENDS`, which the line of a round whose commit is pushed
-carries).
+entry for the round says that is done (:func:`pushed_entry`), and its :data:`PATCHES` entry
+holds the sha256 of the ``patch.diff`` that publish read (#923). The merge step then replies
+on and resolves the threads the round addressed and merges the PR (#923,
+``merge._round_replies``), writing each thread's ``status`` as it goes, and the round ends
+only once the host shows the PR merged into the bundle's target base at a head holding the
+round's work: the record gets an :data:`ENDED` entry and stays (:func:`ended`). :func:`line`
+is the one sentence every refusal of a round bundle gives (:data:`ENDS` says how it ends).
 
 What opens a round (:func:`open_round`), checked in this order, each "no" leaving the run
 exactly as #838 leaves it:
@@ -30,8 +32,9 @@ exactly as #838 leaves it:
   read, or a ``reviewDecision`` of CHANGES_REQUESTED with no change request standing hold the
   PR for the human instead: one line names them (never their text), no round opens, and the
   run stops as #838 leaves it, the PR unmerged and its dependents held. A person's reply
-  inside a bot thread is not seen (only a thread's first comment is read): #923 reads every
-  comment of a thread before it resolves one or merges;
+  inside a bot thread is not seen here (only a thread's first comment is read): the merge
+  step reads every comment of an addressed thread before it replies on it, and holds the PR
+  on a person's while the host shows the thread unresolved (#923);
 * at least one thread is open, and at least one is new to the record;
 * this run pushed the bundle's branch, so its PR holds the patch accepted here (an earlier
   attempt's PR head would leave that patch out of the round);
@@ -52,13 +55,13 @@ builder which threads to answer, from the record (:func:`builder_notice`), gives
 per-fix verifier ``PDCA_BASE = origin/<branch>`` after checking the PR head has not moved
 (:func:`head_check`), makes ``drift`` apply the archives already on the PR before
 ``patch.diff`` (:func:`contribution_patches`), and adds the reply plan to SUMMARY.md
-(:func:`record_reply_plan`) whose texts T4 checks (:func:`reply_problems`). The driver never
-merges its PR, and no dependent is built while the round is live, publishing or not
-(``flow._runnable``; ``merged.merged_into`` reads it as not merged whatever its PR reads):
-until its commit is pushed no PR holds the round's work, and once it is, its threads are
-still open. Nothing else may take ``patch.diff``, the round's delta, for the contribution
-either: the round's publish commits it onto ``pinned_head`` alone; with ``[driver].worktree``
-off a live round is neither
+(:func:`record_reply_plan`) whose texts T4 checks (:func:`reply_problems`). No dependent is
+built while the round is live and not ended, publishing or not (``flow._runnable``;
+``merged.merged_into`` reads it as not merged whatever its PR reads): until its commit is
+pushed no PR holds the round's work, and until the merge step has seen the PR merged with
+it, nothing shows the base has it. Nothing else may take ``patch.diff``, the round's delta,
+for the contribution either, ended or not: the round's publish commits it onto
+``pinned_head`` alone; with ``[driver].worktree`` off a live round is neither
 built nor gated (``worktree.ensure`` / ``for_gate`` fail closed with :data:`NEEDS_WORKTREE`),
 nor is it with no worktree to be had for it (``ensure`` / ``for_gate`` /
 ``rebuild_for_gate`` fail closed rather than run in place), ``pdca cleanup`` only reports
@@ -73,6 +76,7 @@ Imports only ``state`` and ``config`` at load: ``worktree``, ``gates``, ``merge`
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import os
 import re
@@ -97,6 +101,30 @@ BOT = "Bot"
 # string: the commit it pushed, or NO_CHANGE for an accepted round with an empty delta.
 PUSHED = "pushed"
 NO_CHANGE = "no-change"
+# The record's key for the sha256 of the patch.diff each round's publish read (#923), keyed by
+# round number as PUSHED is: what the PR holds for that round. A round bundle's merge marker
+# is read against it (`merged.marked_for_merge`), never against an archive.
+PATCHES = "patch_sha256"
+# What the merge step did with each thread of the current round (#923), as its `status`: our
+# reply naming the round commit posted (`replied:<sha>`), then the thread resolved
+# (`resolved:<sha>`); an addressed thread the host already reports resolved with no reply of
+# ours, or no longer finds, gets no call (`resolved-elsewhere`); a held or declined one gets
+# none either (`declined`), and no later round opens for it.
+REPLIED = "replied"
+RESOLVED = "resolved"
+RESOLVED_ELSEWHERE = "resolved-elsewhere"
+DECLINED = "declined"
+# The record's end-of-round entries (#923). ENDED once the host shows the PR merged into the
+# bundle's target base at a head holding the round's work, `{"round", "head", "base",
+# "date"}`; the record stays, the bundle's account of what changed on the PR after Check.
+# MERGE_REQUESTED as soon as `gh pr merge` exits 0 for the round, before the PR is read again
+# (so a read that fails, or a run stopped while it waits, still leaves it), `{"round", "head",
+# "date"}`: while the record has it, a merge-mode run only waits for the PR to read MERGED,
+# and never merges it again or returns it to draft (a merge queue needs it ready). The run
+# that wrote it drops it in the write that ends the round; a later run that ends the round
+# after waiting keeps it beside ENDED, the record that the merge was queued.
+ENDED = "ended"
+MERGE_REQUESTED = "merge_requested"
 # A reply is posted as one comment line on the thread: one line, and short.
 MAX_REPLY = 500
 # Why a round needs worktrees: said when one cannot open (:func:`open_round`) and when a
@@ -104,15 +132,19 @@ MAX_REPLY = 500
 NEEDS_WORKTREE = ("a remark round needs [driver].worktree = true — it builds on the PR's own "
                   "head in a worktree, and with worktrees off Do would build on the target "
                   "base")
-# How a live round ends in this stage, which has nothing that ends one (#923): by hand, and
-# only once its PR has merged. Deleted before that, the bundle reads as an ordinary
-# accepted one, whose publish cuts a fresh branch off the base and force-pushes it over the
-# PR (`publish.publish`): patch.diff, the round's delta, without the accepted work.
-ENDS = (f"The round ends only when {RECORD} is deleted, and only after the PR has merged: "
-        "deleted before that, the next publish of this bundle would force-push patch.diff, "
-        "this delta alone, over the PR")
+# How a round ends (#923): by itself, once a merge-mode run sees its PR merged into the
+# bundle's target base at a head holding the round's work. Deleted by hand before that, the
+# bundle reads as an ordinary accepted one, whose publish cuts a fresh branch off the base and
+# force-pushes it over the PR (`publish.publish`): patch.diff, the round's delta, without the
+# accepted work.
+ENDS = ("The round ends by itself once a merge-mode run sees the PR merged into its target "
+        f"base at a head holding the round's work; do not delete {RECORD}: deleted before "
+        "that, the next publish of this bundle would force-push patch.diff, this delta alone, "
+        "over the PR")
 
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_HASH = re.compile(r"[0-9a-f]{64}")
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ARCHIVE = re.compile(r"iteration-v\d+")
 _LINE_BREAK = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85  ]")
 
@@ -130,9 +162,125 @@ _OCTAL = re.compile(rb"[0-3][0-7]{2}")
 # -- the record --------------------------------------------------------------------------
 
 def live(d: Path) -> bool:
-    """True while bundle ``d`` has a remark round: its ``remark-round.json`` exists."""
+    """True while bundle ``d`` has a remark round: its ``remark-round.json`` exists. An ended
+    round's record stays, so this stays true for it too (:func:`ended`)."""
     p = d / RECORD
     return p.exists() or p.is_symlink()
+
+
+def ended(d: Path) -> bool:
+    """True once bundle ``d``'s round record has a readable :data:`ENDED` entry for its
+    current round, on the bundle's own target base, for the PR its publish.json names (#923,
+    :func:`end_of`): a merge-mode run saw that PR merged into that base at a head holding the
+    round's work. A record that cannot be read is not ended. It sits beside :func:`live`, which
+    keeps its meaning: only the readers that treat an ended round as over ask this, and every
+    other reader of :func:`live` keeps the live-round answer, since ``patch.diff`` is still only
+    the last round's delta."""
+    return end_of(d)[0] is not None
+
+
+def end_of(d: Path) -> tuple[dict | None, str]:
+    """Bundle ``d``'s round end as every reader that treats a round as over reads it: ``(entry,
+    "")`` when :func:`end_entry` reads one, its ``base`` is ``d``'s target base
+    (``publish._resolve_target``, the base the merge step proves) and ``d``'s publish.json
+    names the record's PR, as the merge step requires (``merge._round_commit``): an end shown
+    on one PR says nothing of another. ``(None, why)``, naming both bases or both PRs, when
+    either is not so or the target cannot be read; ``(None, "")`` with no whole entry. Not
+    ended either way: its dependents stay held."""
+    from . import publish    # lazy: publish imports this module
+    rec = read(d)
+    end = end_entry(rec) if rec else None
+    if end is None:
+        return None, ""
+    try:
+        target = publish._resolve_target(d)[1]
+    except (OSError, ValueError):
+        target = ""
+    if end["base"] != target:
+        return None, (f"its {RECORD} `{ENDED}` entry says its PR merged into `{end['base']}`, "
+                      f"but its target base is `{target or '?'}`")
+    pub = publish._publish_record(d)
+    url, named = rec.get("pr_url"), pub.get("pr_url") if isinstance(pub, dict) else None
+    if isinstance(url, str) and url and named == url:
+        return end, ""
+    return None, f"its {RECORD} is for PR {url!r}, but its publish.json names {named!r}"
+
+
+def end_entry(rec: dict) -> dict | None:
+    """Record ``rec``'s :data:`ENDED` entry when it can be read whole, as the merge step writes
+    it, and is for the current round: :func:`_round_entry`, and a ``base`` that names a branch.
+    None otherwise (#923): an entry short of any field, or with one that cannot be read, is no
+    end, so every reader keeps the round live and its dependents held."""
+    entry = _round_entry(rec, ENDED)
+    base = entry.get("base") if entry else None
+    return entry if isinstance(base, str) and base else None
+
+
+def requested_entry(rec: dict) -> dict | None:
+    """Record ``rec``'s :data:`MERGE_REQUESTED` entry when it can be read whole, as the merge
+    step writes it, and is for the current round (:func:`_round_entry`); None otherwise (#923).
+    Whatever the entry holds, its presence alone means a merge-mode run only waits; this tells
+    only whether it reads as this round's request, so that a run meeting one that does not can
+    say to remove it if it is stale."""
+    return _round_entry(rec, MERGE_REQUESTED)
+
+
+def _round_entry(rec: dict, key: str) -> dict | None:
+    """``rec[key]`` when it is an object whose ``round`` is ``rec``'s ``rounds`` (a round number),
+    whose ``head`` is a commit sha and whose ``date`` is a ``YYYY-MM-DD`` date, else None: what
+    both end-of-round entries hold."""
+    entry = rec.get(key)
+    if not isinstance(entry, dict):
+        return None
+    n, head, date = entry.get("round"), entry.get("head"), entry.get("date")
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1 or n != _rounds(rec):
+        return None
+    if not (isinstance(head, str) and _SHA.fullmatch(head) and isinstance(date, str)
+            and _DATE.fullmatch(date)):
+        return None
+    try:
+        datetime.date.fromisoformat(date)
+    except ValueError:
+        return None
+    return entry
+
+
+def round_patch(rec: dict) -> str | None:
+    """The sha256 the current round's publish recorded for the ``patch.diff`` it read
+    (:data:`PATCHES`, #923), or None when there is none that can be read."""
+    got = rec.get(PATCHES)
+    entry = got.get(str(rec.get("rounds"))) if isinstance(got, dict) else None
+    return entry if isinstance(entry, str) and _HASH.fullmatch(entry) else None
+
+
+def reply_threads(rec: dict) -> tuple[list[tuple[str, dict]] | None, str]:
+    """Every thread of record ``rec``'s current round, whatever its ``status``, in thread-id
+    order: what the merge step walks (#923). Not :func:`_this_round`, which keeps only the
+    ``open`` ones and so would hide a ``replied:<sha>`` thread a re-run must finish. A thread
+    of an earlier round is never here.
+
+    ``(threads, "")``, or ``(None, why)`` when the record's threads cannot be read: its
+    ``rounds`` is no round number, its ``threads`` is not a JSON object, an entry is not one
+    or names no round of the record (a whole number from 1 to ``rounds``), or no thread is of
+    the current round, which a round only opens for (:func:`open_round`). The merge step
+    then refuses with nothing posted: a record it cannot read never says "nothing to do"."""
+    threads = rec.get("threads")
+    n = _rounds(rec)
+    if n < 1:
+        return None, f"its `rounds` is {json.dumps(rec.get('rounds'))}, not a round number"
+    if not isinstance(threads, dict):
+        return None, f"its `threads` is {type(threads).__name__}, not a JSON object"
+    found = []
+    for tid, e in threads.items():
+        got = e.get("round") if isinstance(e, dict) else None
+        if isinstance(got, bool) or not isinstance(got, int) or not 1 <= got <= n:
+            return None, (f"its thread {tid} is {json.dumps(e)[:200]}, which names no round "
+                          f"from 1 to {n}")
+        if got == n:
+            found.append((tid, e))
+    if not found:
+        return None, f"no thread in it is of round {n}, the round it records"
+    return sorted(found, key=lambda x: x[0]), ""
 
 
 def read(d: Path) -> dict | None:
@@ -194,13 +342,26 @@ def pushed_entry(rec: dict) -> tuple[str | None, str]:
 def line(d: Path) -> str:
     """The one sentence that says what a round bundle is waiting for, keyed on the current
     round's :func:`pushed_entry` once it is accepted: not pushed yet (``pdca publish`` pushes
-    it), pushed, or accepted with no code change. Replying to and resolving the threads and
-    merging the PR are not built yet (#923), so a round whose publish is done says to do them
-    at the PR, and how the round ends (:data:`ENDS`)."""
+    it), pushed, or accepted with no code change. A round whose publish is done says that a
+    merge-mode run replies on and resolves the threads it addressed and merges the PR (#923),
+    or, once that run's merge was requested and the round is not shown ended (a merge queue,
+    or a read after the merge that failed), that a merge-mode run only waits and ends the
+    round once the host shows the merge; and how the round ends (:data:`ENDS`). An ended
+    round names the base and the head its PR merged at; an end :func:`end_of` does not take
+    (another base than the target, or two PRs in the records) is named as not ended, with
+    both."""
     rec = read(d) or {}
     n = rec.get("rounds", "?")
     url = rec.get("pr_url") or "?"
     iid = d.name.removeprefix("issue_")
+    end, off = end_of(d)
+    if end is not None:
+        return (f"remark round {n} for {url} ended: its PR merged into {end['base']} at "
+                f"{end['head']}, which holds the round's work; {RECORD} stays as the record of "
+                "what changed on the PR after Check")
+    if off:
+        return (f"remark round {n} for {url} is not ended: {off}, so the round's work is not "
+                "shown on its target base; that is the human's to check at the PR")
     st = state.state(d)
     if st == state.COMPLETE:
         entry, bad = pushed_entry(rec)
@@ -210,8 +371,13 @@ def line(d: Path) -> str:
         if entry is None:
             return (f"remark round {n} for {url} accepted; its commit is not on the PR yet — "
                     f"`pdca publish {iid}` pushes it")
-        rest = ("replying to and resolving its threads and merging are not available yet — "
-                f"do them at the PR. {ENDS}")
+        if MERGE_REQUESTED in rec:
+            rest = ("its merge was requested (a merge queue may hold it) and the round is not "
+                    "shown ended yet; a merge-mode run only waits for the host to show the PR "
+                    f"merged with the round's work, and ends the round then. {ENDS}")
+        else:
+            rest = ("a merge-mode run (`pdca flow`) replies on and resolves the threads it "
+                    f"addressed, then merges the PR. {ENDS}")
         if entry == NO_CHANGE:
             return f"remark round {n} for {url} accepted with no code change; {rest}"
         return (f"remark round {n} for {url}: round commit {entry} pushed to "
@@ -302,19 +468,21 @@ def _exhausted(pr_url: str, used: int, cap: int, threads: str) -> str:
 def exhausted(cfg: Config, d: Path) -> str:
     """The cap line for bundle ``d`` when its live round has used every round
     ``[driver].remark_rounds`` allows, else "" (rounds off, no round, one below the cap, or a
-    record that cannot be read). From the record alone: once a round is live no merge reads
-    its PR's remarks again (``merge._merge_one`` refuses it first) and the reopen archived the
-    remarks file that opened it, so this is how a later run that meets the round says no
-    further one opens — the trigger (:func:`open_round`) and the merge before wave 0 that
-    refuses it (``flow._merge_prereqs``). It lists the threads its record still has open: no
-    stage before #923 resolves one."""
+    record that cannot be read). From the record alone: the merge of a round whose publish is
+    not done stops before it reads the PR's remarks, so it leaves no remarks file, and the
+    reopen archived the one that opened the round; this is how such a stop says no further
+    round opens — the trigger (:func:`open_round`), wherever the run's one merge path asks it
+    (``flow._merge_rounds``). A published round's stop before its remarks (its reply step, a
+    merge gate, #923) gets no cap line: that stop is not the remarks'. It lists the threads
+    its record has not seen resolved on the host: ``open`` and ``replied:<sha>`` (#923)."""
     cap = getattr(cfg, "remark_rounds", 0)
     rec = read(d)
     if not isinstance(cap, int) or cap <= 0 or not rec or _rounds(rec) < cap:
         return ""
     known = rec.get("threads")
     still = [{**t, "id": tid} for tid, t in (known.items() if isinstance(known, dict) else ())
-             if isinstance(t, dict) and t.get("status") == OPEN]
+             if isinstance(t, dict) and (t.get("status") == OPEN
+                                         or str(t.get("status")).startswith(f"{REPLIED}:"))]
     return _exhausted(rec.get("pr_url") or "?", _rounds(rec), cap,
                       f"threads open in its {RECORD}: {_listing(still) or 'none'}")
 
@@ -330,6 +498,27 @@ def _remarks(d: Path, pr_url: str) -> dict | None:
     if not isinstance(data, dict) or data.get("pr_url") != pr_url:
         return None
     return data
+
+
+def declined_open(d: Path) -> str:
+    """For round bundle ``d`` whose merge stopped on remarks again after its round (#923): the
+    threads its ``merge-remarks.json`` (for the PR its record names) lists open that its record
+    has :data:`DECLINED`, as one clause, else "". No round opens for a declined thread, so it
+    is the human's to answer or resolve at the PR."""
+    rec = read(d)
+    url = rec.get("pr_url") if rec else None
+    remarks = _remarks(d, url) if isinstance(url, str) and url else None
+    raw = remarks.get("threads") if remarks else None
+    known = rec.get("threads") if rec else None
+    if not isinstance(raw, list) or not isinstance(known, dict):
+        return ""
+    declined = [t for t in raw if isinstance(known.get(_tid(t)), dict)
+                and known[_tid(t)].get("status") == DECLINED]
+    if not declined:
+        return ""
+    return (f"still open on {url} after its remark round, recorded {DECLINED}: "
+            f"{_listing(declined)} — no round opens for a declined thread, so it is the "
+            "human's to answer or resolve at the PR")
 
 
 def _human_remarks(cfg: Config, pr_url: str, threads: object, decision: object) -> str:
@@ -389,9 +578,14 @@ def _fetch_head(primary: Path, branch: str) -> tuple[str, str]:
 
 
 def _not_only_pushed_here(cfg: Config, primary: Path, branch: str, head: str,
-                          base: object) -> str:
+                          base: object, last_round: str = "") -> str:
     """"" when PR head ``head`` holds only work this run pushed, else the reason it does not,
     naming the commit this run pushed and the head found.
+
+    ``last_round`` (#923) is the last round commit ``publish.json`` records (``round_commits``)
+    for a bundle whose round record is there, when there is one: the last commit a round's
+    publish pushed onto the PR, on top of the first one. A later round opens on a head that
+    holds it, so it stands in for the local branch the first publish cut.
 
     The commit this run pushed is the local ``<branch>`` its publish cut, committed and
     pushed in the checkout ``primary`` (the round opens only for a bundle pushed this run).
@@ -404,7 +598,8 @@ def _not_only_pushed_here(cfg: Config, primary: Path, branch: str, head: str,
     commit — is work the round's record would not list, so ``drift`` and the round's build
     would disagree about what the PR holds. Read only from local refs the run has just
     fetched; any git failure is a refusal."""
-    r = _git(primary, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+    ref = last_round or f"refs/heads/{branch}"
+    r = _git(primary, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     mine = (r.stdout or "").strip()
     if r.returncode != 0 or not _SHA.fullmatch(mine):
         return (f"the commit this run pushed to {branch} cannot be read in {primary}, so the "
@@ -491,8 +686,10 @@ def open_round(cfg: Config, d: Path, *, pushed: bool,
                passes_left: int) -> tuple[bool, str]:
     """Reopen accepted bundle ``d`` as a remark round, if its stop calls for one.
 
-    ``d`` is the bundle ``merge.merge_wave`` stopped on in this run (its caller passes no
-    other), and ``pushed`` says whether this run pushed its branch. An iterate keeps an
+    ``d`` is a bundle whose merge just stopped in this run, at a wave boundary or before wave
+    0: its caller, the run's one merge path (``flow._merge_rounds``, #923), passes no other.
+    ``pushed`` says whether this run pushed its branch, or round, at a wave boundary, and
+    before wave 0 whether its PR is marked for the patch it holds. An iterate keeps an
     earlier attempt's ``publish.json``, so a bundle accepted again but not pushed (its
     publish texts failed, say) still names a PR, whose head is that earlier attempt: a
     round on it would record the patch accepted here as on the PR when it is not, and build
@@ -520,16 +717,22 @@ def open_round(cfg: Config, d: Path, *, pushed: bool,
     cap = getattr(cfg, "remark_rounds", 0)
     if not isinstance(cap, int) or cap <= 0:
         return False, ""
+    if ended(d):
+        return False, ""    # #923: an ended round's PR has merged; no round opens on it
     pub = publish._publish_record(d)
     pr_url = pub.get("pr_url") if isinstance(pub, dict) else None
     if not isinstance(pr_url, str) or not pr_url:
         return False, ""
     remarks = _remarks(d, pr_url)
     if remarks is None:
-        # No remarks of this stop for this PR. A live round's stop never has any (the merge
-        # refuses it before it reads them, and the reopen archived the file that opened it),
-        # so a round at its cap says so from its record; anything else stops as #838 leaves it.
-        return False, exhausted(cfg, d)
+        # No remarks of this stop for this PR. The stop of a round whose publish is not done
+        # never has any (the merge refuses it before it reads them, and the reopen archived the
+        # file that opened it), so at its cap it says so from its record. A published round's
+        # merge reads them when it stops on them (#923): with none, it stopped on something
+        # else (its reply step, a merge gate), which its own line names, so the cap line would
+        # point at the wrong cause; it stops as #838 leaves it, as anything else does.
+        rec = read(d)
+        return False, exhausted(cfg, d) if pushed_entry(rec or {})[0] is None else ""
     raw = remarks.get("threads")
     old = read(d)
     if old == {}:
@@ -577,7 +780,12 @@ def open_round(cfg: Config, d: Path, *, pushed: bool,
     if why:
         return False, (f"remark round not opened for {pr_url}: the PR head could not be "
                        f"read — {REMOTE}/{branch}: {why}")
-    why = _not_only_pushed_here(cfg, primary, branch, pinned, pub.get("base"))
+    # A later round (#923) opens on a head that holds the commits earlier rounds pushed: the
+    # last one `publish.json` records stands in for the branch the first publish cut.
+    commits = pub.get("round_commits") if old else None
+    last = commits[-1] if isinstance(commits, list) and commits else ""
+    last = last if isinstance(last, str) and _SHA.fullmatch(last) else ""
+    why = _not_only_pushed_here(cfg, primary, branch, pinned, pub.get("base"), last)
     if why:
         return False, f"remark round not opened for {pr_url}: {why}"
 
@@ -734,8 +942,10 @@ def _carry_forward(n: int, pr_url: str, branch: str, pinned: str, arch: str,
                f"The reply is the exact text a later step posts on the thread: one line, at "
                f"most {MAX_REPLY} characters.\n")
     out.append("- Once the round is accepted, `patch.diff` is pushed as one commit onto "
-               f"{branch}; nothing is replied to, resolved or merged in this round: the human "
-               "signs off the reply plan in SUMMARY.md.\n")
+               f"{branch}. The human's sign-off of the reply plan in SUMMARY.md lets the merge "
+               "step of the same run post the reply on each thread the round addressed, naming "
+               "that commit, resolve it and merge the PR; a held or declined thread gets no "
+               "reply.\n")
     return "".join(out)
 
 
@@ -854,8 +1064,10 @@ def responses(d: Path) -> tuple[dict | None, str]:
 
 
 def _this_round(rec: dict) -> list[tuple[str, dict]]:
-    """The review-bot threads the current round opened, in record order. The round's publish
-    leaves their ``status`` as it is, so they stay here for the replies (#923)."""
+    """The review-bot threads the current round opened that are still ``open``, in record
+    order: the builder's notice, the reply plan and T4 read these. The round's publish leaves
+    their ``status`` as it is; the merge step walks every status (:func:`reply_threads`,
+    #923)."""
     threads = rec.get("threads")
     n = _rounds(rec)
     return [(tid, e) for tid, e in (threads.items() if isinstance(threads, dict) else ())
@@ -989,7 +1201,8 @@ def record_reply_plan(d: Path, rows: list[str]) -> list[str]:
     * **declined** — everything else; every thread when the responses file is missing or
       cannot be read.
 
-    Nothing is posted: this only records what a later stage (#923) will post."""
+    Nothing is posted here: this records what the merge step posts once the round is accepted
+    and published (#923, ``merge._round_replies``)."""
     rec = read(d)
     if rec is None:
         return []
@@ -1016,8 +1229,10 @@ def record_reply_plan(d: Path, rows: list[str]) -> list[str]:
     _write(d / RECORD, rec)
     out = [f"## Remark round {n} — reply plan", "",
            "Each review-bot thread this round answers, the verdict the driver gives it and "
-           "the exact reply a later step posts (nothing is posted, resolved or merged by this "
-           "round). T4 checks every reply.", ""]
+           "the exact reply. Accepting this round lets the merge step, once the round's commit "
+           "is on the PR, post the reply on each **addressed** thread, naming that commit, "
+           "resolve it and merge the PR in the same run; a held or declined thread gets no "
+           "reply and stays open. T4 checks every reply.", ""]
     if missing:
         out.append(f"- {_shown(missing)}, so every thread is declined.")
     elif unread:
