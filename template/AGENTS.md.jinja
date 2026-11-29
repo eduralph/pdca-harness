@@ -17,10 +17,13 @@ guarded `gh` shim first on `PATH` that refuses those calls (single-sourced from
 
 ## Boundaries
 
-- Write only the artifacts your role names, into the bundle directory the prompt gives you
-  (e.g. `patch.diff`, `build-notes.md`, `check-review.md`, `commit-msg.txt`,
-  `pr-description.md`). Do **not** branch, push, or open PRs yourself — the deterministic
-  `pdca` steps do the git/PR mechanics after you finish.
+- Write only the artifacts your role names, where the prompt tells you to. The builder
+  writes `patch.diff`, the test and `build-notes.md` into its own output directory
+  (`$PDCA_DO_OUTPUT`), never into the bundle — the driver copies them in after it exits.
+  Every other role writes into the bundle directory the prompt gives it (e.g.
+  `check-review.md`, `commit-msg.txt`, `pr-description.md`). Do **not** branch, push, or
+  open PRs yourself — the deterministic `pdca` steps do the git/PR mechanics after you
+  finish.
 - Ground `path:line` citations on `$PDCA_TARGET` / `$PDCA_WORKTREE` (the driver sets them);
   do not search unrelated checkouts on the machine.
 

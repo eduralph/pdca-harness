@@ -474,6 +474,7 @@ scripts can read them.
 | The driver exports | To whom, meaning |
 |---|---|
 | `PDCA_WORKTREE` | Gates and leaves: the per-cycle worktree Do edited — the tree a bundle-scoped gate must test. |
+| `PDCA_DO_OUTPUT` | A command Do builder: its own output directory, where it writes `patch.diff`, the test and `build-notes.md`; the driver copies them into the bundle after it exits 0 ([04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)). |
 | `PDCA_TARGET` | The reviewer and advisory leaves: the read-only grounding checkout (the same worktree, patch applied). |
 | `PDCA_BUNDLE` | Gates, leaves, `notes_cmd` and plan sources: the bundle directory. |
 | `PDCA_LANE` | Gates, when lanes > 1: this worker's slot, `0..N-1`, for namespacing shared resources. Unset on the serial path. |
