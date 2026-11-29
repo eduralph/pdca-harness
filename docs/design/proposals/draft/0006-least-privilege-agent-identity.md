@@ -1088,8 +1088,8 @@ visible organization and environment variable (Variables: read, and Environments
 allowlist the maintainer records (name and a hash of the value, each attested as not a
 credential), so a new or changed variable fails until the maintainer has looked at it;
 pattern matching alone would miss an opaque token or a plain password; every
-environment, whether it holds a secret or not, has the deployment policy and, where
-section 4 requires it, the approval rule, with `prevent_self_review` false (administrator
+environment, whether it holds a secret or not, has the deployment policy and the
+approval rule (section 4 requires both on every environment), with `prevent_self_review` false (administrator
 bypass is not readable through the API; section 4 confirms it at setup instead). The policy list API returns a policy's name but
 not whether it matches branches or tags, so `repo-settings.py` records the IDs of the
 policies it created (with their type) and the auditor fails when an environment's policy
