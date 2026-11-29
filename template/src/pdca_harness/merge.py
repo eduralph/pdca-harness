@@ -69,6 +69,13 @@ between the last read and the host executing the merge is a gap no client can cl
 ``strict`` host refuses that merge, a non-strict one would merge it.
 ``merge_requires = "required"`` (trust the host's protection) is unchanged: no base read,
 no update, no pin.
+
+Merge mode also readies and merges only a PR whose head is in its base repository (issue
+#806). A PR on a fork is a contribution to someone else's project, so its ready-mark and merge
+stay the human's. ``_merge_one`` asks the host on every attempt (``_own_repo``), since
+``contribution_model`` can be wrong, and goes on only on the JSON boolean ``false`` for
+``isCrossRepository``: any other answer, or a read that fails, refuses too. It asks before
+the ready-mark, so a refused PR is left as found, with nothing to undo.
 """
 
 from __future__ import annotations
@@ -243,6 +250,31 @@ def _pr_head(pr_url: str) -> tuple[str, str, str]:
     return "", "", f"its head and base could not be read (`gh pr view`: {err or 'no output'})"
 
 
+def _own_repo(pr_url: str) -> tuple[bool | None, str]:
+    """Whether the host says PR ``pr_url``'s head is in its base repository (issue #806), from
+    one ``gh pr view``: ``(True, "")`` only on the JSON boolean ``false`` for
+    ``isCrossRepository``, ``(False, why)`` on ``true``, and ``(None, why)`` when the answer
+    cannot be interpreted. The host's answer rather than ``contribution_model``, which can be
+    wrong. A caller goes on only on ``True``, so a read that failed refuses as a fork does."""
+    r = subprocess.run(["gh", "pr", "view", str(pr_url), "--json", "isCrossRepository"],
+                       capture_output=True, text=True)
+    try:
+        pr = json.loads(r.stdout or "") if r.returncode == 0 else None
+    except ValueError:
+        pr = None
+    cross = pr.get("isCrossRepository") if isinstance(pr, dict) else None
+    if cross is False:
+        return True, ""
+    rule = "merge mode readies and merges only PRs whose head is in the base repository"
+    if cross is True:
+        return False, f"its head is on a fork, and {rule}"
+    # `gh`'s errors run over several lines (a bad token's advice, every field it knows): joined,
+    # so the refusal that quotes one stays a single line with its way out at the end.
+    err = " ".join((r.stderr or r.stdout or "").split())[:200]
+    return None, (f"whether its head is in the base repository could not be read (`gh pr "
+                  f"view`: {err or 'no output'}), and {rule}")
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
 
@@ -386,6 +418,22 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     iid = d.name.removeprefix("issue_")
     if merged.is_merged(cfg, iid):
         return 0  # already merged (a resumed run) — idempotent
+
+    # Issue #806: merge mode is own-repo only. A PR whose head is on a fork is a contribution
+    # to someone else's project, so its ready-mark and merge stay the human's. Asked on every
+    # attempt, before the ready-mark, so a refused PR is left as found with nothing to undo.
+    own, why = _own_repo(str(pr_url))
+    if not own:
+        # What clears it depends on why. A read that failed has not shown the PR is on a fork,
+        # so it is not sent to a merge by hand. A fork contributor may hold no merge rights on
+        # the base, so the way out also names the wave mode that needs none.
+        fix = ("Fix what stopped the read" if own is None else
+               "Merge the PR by hand, or run this batch in the default [driver] "
+               "wave_mode = \"stack\"")
+        print(f"\n!!! merge: {d.name} ({pr_url}) was NOT merged — {why}. STOP: later waves "
+              f"are NOT run, and the PR is left draft or ready, as it was. {fix}, then re-run "
+              f"(the run resumes idempotently).\n", file=sys.stderr)
+        return 1
 
     # The publisher opens every PR as a draft (STOP discipline), but `gh pr merge` refuses a
     # draft — so in merge mode a non-final wave's PRs must be readied before they can advance
