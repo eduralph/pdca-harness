@@ -287,7 +287,8 @@ status: active
   so the next wave builds on them within one run (one per `(repo, base)` target); it carries the
   PRs' own commits, only grows within a run, and is never merged into the target — **nothing is
   merged into the target by the harness** ([09](09-parallel-lanes.md)).
-- **wave_mode (`stack` / `merge`)** — how a wave's work reaches the next base (`[driver].wave_mode`):
+- **wave_mode (`stack` / `merge` / `none`)** — how a wave's work reaches the next base
+  (`[driver].wave_mode`):
   **`stack`** (default, fork-safe) folds onto a push-only integration branch and cuts each
   dependent off it; every PR, own-repo or fork, targets the real base. A later wave's PR carries
   every earlier-wave branch on the line, not only its prerequisites', and shows their changes
@@ -295,7 +296,9 @@ status: active
   the base — see [09](09-parallel-lanes.md)). In stack mode the harness **never merges** (you merge
   the PR stack bottom-up with a merge commit, not squash or rebase). **`merge`** (own-repo /
   CD only, needs merge rights) instead **`gh pr merge`s each non-final wave** so the next wave
-  builds on the genuinely-merged base ([09](09-parallel-lanes.md)).
+  builds on the genuinely-merged base. **`none`** carries nothing: each bundle is built on and
+  opens its draft PR against its own target base, nothing is folded, readied or merged, and a
+  bundle the run would build may declare no dependency edge ([09](09-parallel-lanes.md)).
 - **Overlap audit** — a post-Do check flagging two same-wave bundles whose patches touch a
   shared file but declared no `Conflicts with` — a likely planner omission ([09](09-parallel-lanes.md)).
 - **regate_between_waves** — opt-in (`[driver].regate_between_waves`): re-run the repo-scoped

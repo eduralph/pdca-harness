@@ -1244,7 +1244,7 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
         for m in mine:
             head = heads[m.name]
             if head is not None:                   # a gone branch is judged by _gone_branch
-                cuts[m.name] = _member_cut_point(wt, d, m, refs[m.name], head)
+                cuts[m.name] = _member_cut_point(cfg, wt, d, m, refs[m.name], head)
         existing = _rev(wt, f"origin/{branch}")    # origin's copy, as just fetched
         _reset_tree(wt, "HEAD")
         if _git(wt, "checkout", "-B", branch, base_ref) != 0:
@@ -1282,13 +1282,13 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
     return branch, tip
 
 
-def _member_cut_point(wt: Path, d: Path, m: Path, published: tuple[str, str, bool],
-                      head: str) -> str | None:
+def _member_cut_point(cfg: Config, wt: Path, d: Path, m: Path,
+                      published: tuple[str, str, bool], head: str) -> str | None:
     """Where member ``m``'s published branch (``published``, its tip ``head``) was cut from,
     as recorded when it was published (#723): the commit its own work on ``d``'s base is
-    counted above (:func:`build_bundle_base`). Its ``stack-base-tip``
-    (``publish.read_stack_base_tip``) when it has a ``stack-base`` record
-    (``publish.read_stack_base``); for a member never stacked, the base commit its branch
+    counted above (:func:`build_bundle_base`). Its ``stack-base-tip`` when it has a
+    ``stack-base`` record, both as the marker decision applies them
+    (``publish.applied_stack_base``, #927); for a member never stacked, the base commit its branch
     was cut from (``publish.json``'s ``cut_from``, or its ``host_ci_base``, the same commit),
     so base commits a later rewind or force-push of the base dropped are never its own.
     Read from the bundle's own files only, never from which integration refs exist on
@@ -1298,7 +1298,7 @@ def _member_cut_point(wt: Path, d: Path, m: Path, published: tuple[str, str, boo
     point cannot be trusted:
 
     1. a ``stack-base`` record with no tip (a dry-run fold records none, and so did a marker
-       older than #593). ``read_stack_base_tip`` gives "" both for that and for no record,
+       older than #593). The tip reader gives "" both for that and for no record,
        so the record itself is read;
     2. a tip that is not an ancestor of ``head``, or that this clone does not have: the
        branch was cut, or cut again, from somewhere else since it was recorded;
@@ -1324,9 +1324,10 @@ def _member_cut_point(wt: Path, d: Path, m: Path, published: tuple[str, str, boo
         raise refuse(f"{m.name} was published as an `Onto branch` commit on another PR's "
                      f"branch {ref}, and no cut point is recorded for one",
                      "as a PR of its own (no `Onto branch` in its brief)")
-    stack = publish.read_stack_base(m)
+    marker = publish.applied_stack_base(cfg, m)   # stack mode builds these bases (#727)
+    stack = marker.branch()
     if stack:
-        tip = publish.read_stack_base_tip(m)
+        tip = marker.tip()
         if not tip:
             raise refuse(f"{m.name} has a recorded stack base ({stack}) but no recorded tip, "
                          f"the commit its branch was cut from",

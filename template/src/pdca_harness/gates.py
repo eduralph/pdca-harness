@@ -565,7 +565,9 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
             env = {**(env or {}), "PDCA_BASE": f"{onto[0]}/{onto[1]}"}
         else:
             from . import publish  # lazy: publish imports leaves→gates; avoid an import cycle
-            stack_base = publish.read_stack_base(bundle)
+            # The stack base publish applies (#927): none under `[driver].wave_mode = "none"`,
+            # where publish commits onto the brief's base, so the gate is told that (rung 3).
+            stack_base = publish.applied_stack_base(cfg, bundle).branch()
             if stack_base:
                 env = {**(env or {}), "PDCA_VERIFY_BASE": f"origin/{stack_base}"}
             else:
