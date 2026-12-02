@@ -341,7 +341,10 @@ class SandboxDeps(unittest.TestCase):
 
     def test_present_deps_pass(self) -> None:
         cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION)
-        with self._deps(True):
+        # "Present" includes a bwrap that can nest a user namespace (#950): the real probe
+        # would answer for THIS host (MISSING on an AppArmor-restricted Ubuntu), so fake it.
+        with self._deps(True), mock.patch.object(
+                doctor, "_nested_userns_probe", return_value=(doctor.OK, "")):
             rc, out = self._run(cfg)
         self.assertIn("leaf sandbox", out)
         self.assertEqual(rc, 0)

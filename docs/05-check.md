@@ -961,26 +961,94 @@ every claude Check leaf, so where Claude Code's sandbox cannot start, the
 leaf comes back as a placeholder review and a §6 item, never an unconfined
 review. That sandbox runs on macOS, Linux and WSL2 only: on native Windows
 it is every claude Check leaf, so run the flow under WSL2. On Ubuntu 24.04
-and later it includes the stock `/usr/bin/bwrap`, which its AppArmor profile
-stops from creating the nested user namespaces the sandbox needs. The fix is
-an AppArmor profile that grants `userns` to a copy of `bwrap`, with that
-copy first on the flow's `PATH` and alone in its directory (anything else
-there would shadow the same name further down `PATH`).
+and later it includes the stock `/usr/bin/bwrap`: with
+`kernel.apparmor_restrict_unprivileged_userns = 1` (the default), Ubuntu's
+`bwrap-userns-restrict` profile lets `bwrap` create one user namespace but
+runs what it starts under `unpriv_bwrap`, which denies every capability. Claude
+Code's seccomp helper needs a capability inside a *nested* namespace, so every
+sandboxed Bash call fails with `apply-seccomp: write /proc/self/setgroups …
+Permission denied`. A local AppArmor override cannot loosen that `deny`.
+
+`pdca doctor` reports it before a run. Under `== leaf sandbox ==` it looks up
+`bwrap` and `socat` on the `PATH` a claude leaf gets, the installed copy below
+included. On Linux, with a `bwrap` there, the REQUIRED row `nested user
+namespaces (bwrap)` runs `<bwrap> --ro-bind / / --dev /dev --proc /proc
+--unshare-user unshare --user --map-root-user true` with the `bwrap` that leaf
+would run. `MISSING` names the fix:
+
+```bash
+scripts/install-leaf-sandbox.sh --print   # every file it would install, with contents; no root
+make sandbox-install                      # runs sudo scripts/install-leaf-sandbox.sh
+make sandbox-uninstall                    # unload the profile, remove every installed file
+```
+
+The installer is opt-in; `make install` never runs it. It copies
+`/usr/bin/bwrap` to `/usr/local/lib/pdca-harness/sandbox-bin/bwrap`, alone in
+that directory, and loads an AppArmor profile that grants `userns` to that one
+path and nothing else:
 
 ```text
-# /etc/apparmor.d/pdca-bwrap — load with: sudo apparmor_parser -r /etc/apparmor.d/pdca-bwrap
-abi <abi/4.0>,
-include <tunables/global>
-
-profile pdca-bwrap /usr/local/lib/pdca-bwrap/bwrap flags=(unconfined) {
+profile pdca-harness-bwrap /usr/local/lib/pdca-harness/sandbox-bin/bwrap flags=(unconfined) {
   userns,
 }
 ```
 
-```bash
-# Prepend, never replace: the rest of PATH must still resolve
-export PATH="/usr/local/lib/pdca-bwrap:$PATH"
-```
+It also installs a refresh script,
+`/usr/local/lib/pdca-harness/refresh-sandbox-bwrap` (outside `sandbox-bin/`),
+and an apt `DPkg::Post-Invoke` hook that runs it, so a bubblewrap upgrade
+refreshes the copy. A refresh that fails never fails apt. It removes a copy it
+cannot refresh. If it can neither refresh nor remove the copy, it withdraws the
+copy's grant instead: it unloads the profile and removes its file, so the grant
+does not return at the next boot. `pdca doctor` then reports `MISSING` until
+you re-run the installer. Removing bubblewrap removes the copy too.
+
+Before it writes anything, the installer checks every path it will use: a
+directory there must be root's and writable by root alone, and `sandbox-bin/`
+may hold nothing but `bwrap`. It also refuses when the profile is loaded but
+its file is gone, and names `--uninstall` as the fix. Then it runs the nested
+check as the user who ran `sudo` (`$SUDO_USER`; root is not restricted, so a
+root check proves nothing). A run that fails puts the host back as it found it.
+What it added is removed. What it replaced is restored, including a working
+earlier install, the owner and mode of a directory it reused, and the profile
+the kernel had loaded. On a host where `/usr/bin/bwrap` already passes, it says
+"not needed" and installs nothing. Re-running it is safe: identical files are
+left alone. `--uninstall` unloads the profile first; when the profile will not
+unload, it exits non-zero and removes nothing.
+
+One run at a time: an install, an `--uninstall` and the apt refresh each take
+one lock, a `flock` on `/run/pdca-harness-leaf-sandbox.lock`, before they read
+what they will change, and keep it until they exit, a rollback included. So an
+`--uninstall` started during a reinstall that then fails waits for its
+rollback, and then removes everything. A run that is still waiting after 60
+seconds stops with nothing changed. The lock file is root's alone (`0600`), so
+no other user can hold it. It stays until the next boot, `--uninstall`
+included: removing it while a run waits on it would let two runs lock two
+different files.
+
+The harness puts `sandbox-bin/` first on the `PATH` of every claude leaf,
+interactive or headless, also when the rest of that `PATH` has no `bwrap`,
+only while all of these hold:
+
+- that directory and its `bwrap` are owned by root, not group- or
+  other-writable, and not symlinks;
+- the directory holds nothing else;
+- the leaf can execute that `bwrap`;
+- that `bwrap` has the same bytes as `/usr/bin/bwrap`, so a stale copy is
+  never used.
+
+A directory on `PATH` that someone else can write would let them plant any
+command, and anything beside `bwrap` would shadow a command of that name. If a
+leaf has the `gh` guard shim, the shim stays first. That applies only to a
+directory the harness made for the shim; a directory that is merely named like
+one gets no place ahead of the copy. codex and generic leaves are never changed.
+
+**The cost.** One program on the host, the copy, may create user namespaces
+under an unconfined profile. That is what the stock restriction exists to
+limit: anyone who can run that path can use the kernel's user-namespace
+surface. `/usr/bin/bwrap` and every other program keep Ubuntu's restriction.
+The alternative, `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`,
+lifts the restriction for every program on the host. Both are your decision,
+not the harness's.
 
 #### Letting the reviewer settle prior art mechanically (opt-in)
 
