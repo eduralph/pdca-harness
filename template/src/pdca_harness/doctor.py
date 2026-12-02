@@ -7,7 +7,8 @@ authenticated for publish/merge, the bundle root must be writable, and the
 tracker ``notes_cmd``'s tool must resolve. When the harness will actually seed a
 **bounded leaf sandbox** — a `[leaves.sandbox]` exemption, on a leaf whose family
 can be confined to it — its dependencies are checked too, because a sandbox that
-cannot start does not fail: it silently does not confine (#289).
+cannot start does not fail: it silently does not confine (#289). On Linux the leaf's
+``bwrap`` is also probed for the nested user namespace the sandbox needs (#950).
 Instance-specific prerequisites
 (a Docker engine image, sibling checkouts, a scraper browser, …) are declared
 as data in ``pdca.toml``::
@@ -62,7 +63,19 @@ class _Report:
 
 
 def _have(cmd: str) -> bool:
-    return shutil.which(cmd) is not None
+    """``cmd`` resolves on PATH. A leaf sandbox dependency (:data:`_SANDBOX_DEPS`) is looked up
+    where the leaf looks for it, on :func:`_leaf_path` (#950): a ``bwrap`` row is OK exactly
+    when a claude leaf would find a ``bwrap``, the installer's trusted copy included."""
+    return shutil.which(cmd, path=_leaf_path() if cmd in _SANDBOX_DEPS else None) is not None
+
+
+def _leaf_path() -> str | None:
+    """The ``PATH`` a claude leaf started from here gets: this process's, under the rule
+    ``leaves._invoke`` applies (:func:`leaves.sandbox_path`, #950). None when this process has
+    no ``PATH``: the leaf then has none either, and a lookup uses the default."""
+    from . import leaves  # lazy: doctor stays import-light
+    path = os.environ.get("PATH")
+    return None if path is None else leaves.sandbox_path(path)
 
 
 def _footprint_counts(cfg: Config) -> tuple[int, int, int]:
@@ -169,6 +182,41 @@ _SANDBOX_DEPS = {
     "bwrap": ("bubblewrap — the leaf sandbox's jail", "bubblewrap"),
     "socat": ("the leaf sandbox's network proxy", "socat"),
 }
+
+
+_USERNS_FIX = ("sudo scripts/install-leaf-sandbox.sh (or make sandbox-install) — a bwrap copy "
+               "with an AppArmor userns grant for that one path; or, host-wide, "
+               "sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0")
+
+
+def _nested_userns_probe() -> tuple[str, str]:
+    """(status, hint) for: can the ``bwrap`` a claude leaf runs create the NESTED user
+    namespace Claude Code's seccomp helper needs (issue #950)? Ubuntu ≥ 24.04's AppArmor
+    `bwrap-userns-restrict` lets /usr/bin/bwrap make one namespace but denies capabilities
+    inside a second, so every sandboxed Bash call dies on `setgroups`.
+
+    The ``bwrap`` probed is the one a claude leaf started from here would run: looked up, as
+    the leaf's own lookup does, on :func:`_leaf_path`, the ``PATH`` ``leaves._invoke`` gives
+    it. A trusted copy is probed even where it is the only ``bwrap`` on that ``PATH``; a copy
+    the leaf would not get (untrusted or stale) is not. Anything that keeps the probe from
+    answering is MISSING: fail closed."""
+    if not _have("unshare"):
+        return MISSING, "could not probe: `unshare` (util-linux) not found on PATH"
+    bwrap = shutil.which("bwrap", path=_leaf_path())
+    if bwrap is None:
+        return MISSING, "could not probe: no `bwrap` on the PATH a claude leaf gets"
+    argv = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--unshare-user", "unshare", "--user", "--map-root-user", "true"]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        return MISSING, f"could not probe with {bwrap}: {e}"
+    if proc.returncode == 0:
+        return OK, ""
+    why = (proc.stderr or proc.stdout or "").strip().splitlines()
+    return MISSING, (f"{bwrap} cannot nest a user namespace"
+                     f"{' (' + why[-1] + ')' if why else ''} — the leaf sandbox cannot start. "
+                     f"Fix: {_USERNS_FIX}")
 
 
 def _sandbox_expected(cfg: Config) -> bool:
@@ -762,6 +810,15 @@ def run(cfg: Config, *, strict: bool = False) -> int:
                   f"sudo apt install {package} — without it the leaf sandbox silently does NOT "
                   "engage and the bounded exemption does not hold",
                   required=True)
+        # Present is not enough on an AppArmor host that restricts user namespaces: the
+        # sandbox then cannot START (#950). Linux only (bwrap is Linux's); no bwrap ⇒ the
+        # row above already says so, and there is nothing to probe. `_have` looks those rows'
+        # tools up on the PATH a claude leaf gets (`_leaf_path`), so the `bwrap` row is OK
+        # exactly when the leaf has a `bwrap`, the installer's copy included, and the probe
+        # runs the one the leaf would run.
+        if sys.platform.startswith("linux") and _have("bwrap"):
+            status, hint = _nested_userns_probe()
+            r.row(status, "nested user namespaces (bwrap)", hint, required=True)
 
     print()
     print("== workspace ==")

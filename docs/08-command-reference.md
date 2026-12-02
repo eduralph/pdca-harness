@@ -40,6 +40,7 @@ real answers.
 | `make install-check` | The same checks, installing nothing: one `OK\|MISSING\|INSTALLED\|FAILED\|WARN` row per tool. Exit non-zero only if a REQUIRED tool is missing — the CI preflight. | [01](01-render-and-integrate.md#make-install--provision-every-tool-flow-needs) |
 | `scripts/bootstrap-tools.sh [--check]` | What `make install` and `make install-check` call. Ships verbatim from the template; your toolchain goes in `scripts/bootstrap-tools.d/*.sh` and `[install].extra_bootstrap`. | [01](01-render-and-integrate.md#make-install--provision-every-tool-flow-needs) |
 | `pwsh -File scripts/install.ps1` | Windows: the equivalent of `make install` plus `make setup`, where GNU make is not standard. | [01](01-render-and-integrate.md#1d-install--doctor-verify-the-toolchain) |
+| `make sandbox-install` / `make sandbox-uninstall` | Opt-in, needs `sudo`: runs `scripts/install-leaf-sandbox.sh` (`--uninstall`), which lets Claude Code's leaf sandbox start on a host whose AppArmor restricts user namespaces (Ubuntu 24.04 and later). It installs a `bwrap` copy with an AppArmor `userns` grant for that one path; a failed run puts the host back as it was. `scripts/install-leaf-sandbox.sh --print` shows every file it would install, without root. `make install` never runs it. | [05](05-check.md#the-leaf-sandbox) |
 | `make setup` | One-time, Claude leaves only: writes the gitignored `.claude/settings.local.json` granting the interactive leaves read of the sibling workspace and `/tmp`, so they don't prompt per file. Permissions, not trust — the first interactive `pdca flow` still asks once to trust the project. | [01](01-render-and-integrate.md#make-setup--grant-the-interactive-claude-leaves-workspace-read) |
 | `pdca doctor [--strict]` | Reports every prerequisite — derived from `pdca.toml` plus your `[[doctor.checks]]` rows — and changes nothing. Run it after `make install` and whenever a red gate might be a missing tool. Full contract [below](#pdca-doctor--report-every-prerequisite-change-nothing). | [01](01-render-and-integrate.md#pdca-doctor--verify-prerequisites-change-nothing) |
 | `make check` | The fast offline self-test: the driver's unit tests (`python3 -m unittest discover -s tests`), about a second. | [02](02-rehearse-offline.md) |
@@ -398,7 +399,13 @@ config:
 - the tracker `notes_cmd`'s tool resolvable;
 - the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a bounded
   `[leaves.sandbox]` exemption will be seeded — REQUIRED, because a sandbox
-  that cannot start does not fail, it silently does not confine.
+  that cannot start does not fail, it silently does not confine. Both are
+  looked up on the `PATH` a claude leaf gets, which puts the
+  `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
+  with a `bwrap` there, the same section adds `nested user namespaces
+  (bwrap)`, REQUIRED: whether the `bwrap` a claude leaf resolves on its `PATH`
+  can create the nested user namespace the sandbox needs. `MISSING` names
+  `make sandbox-install` ([05](05-check.md#the-leaf-sandbox)).
 
 **Rows you declare**, one `[[doctor.checks]]` table each:
 
