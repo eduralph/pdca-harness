@@ -346,7 +346,8 @@ def publish(
     # A fork-based PR's --head must be OWNER:BRANCH — `gh` resolves a bare branch name
     # against the *base* repo (where the fork branch doesn't exist) and fails with
     # "Head ref must be a branch". The branch lives on origin (the fork).
-    head = f"{_fork_owner(repo) or repo_spec.split('/')[0]}:{branch}"
+    owner = _fork_owner(repo) or repo_spec.split("/")[0]
+    head = f"{owner}:{branch}"
     # Normalize the PR body's tracker refs (#233 + #238 review): bare the closing-keyword
     # trailer so GitHub auto-closes on merge, and deterministically ensure a clickable
     # `[#id](url)` reference off that trailer when a URL pattern is configured. Done AFTER
@@ -450,8 +451,28 @@ def publish(
                                             f"{type(exc).__name__}: {exc}")
         out = (r.stdout or "").strip()
         if r.returncode != 0:
-            pr_failed = True
             print(r.stderr, file=sys.stderr)
+            # Under `[driver].wave_mode = "none"` (#928) a failed create, whatever failed, is
+            # followed by one look for an open PR from the branch: an iterated bundle's earlier
+            # attempt may still be open from it, which the push above updated and for which
+            # `gh pr create` opens no second one. A PR found is recorded on the evidence a
+            # create that succeeded gives (this push, this branch and owner, `pr_base`), and
+            # publish ends as if it had opened it. Any other answer is no PR, as before; other
+            # modes never look.
+            if cfg.wave_mode == "none":
+                pr_url = _one_open_pr(repo_spec, branch, owner, pr_base)
+            pr_failed = not pr_url
+            if pr_url:
+                edit = ["gh", "pr", "edit", pr_url, "--title", summary_line,
+                        "--body-file", str((d / PR_BODY).resolve())]
+                print(f"publish: {pr_url}, the open PR from {branch} into {pr_base}, now holds "
+                      "the pushed branch; it is recorded as this bundle's PR.", file=sys.stderr)
+                print("publish: its title and body may come from an earlier attempt; to update "
+                      "them, run: " + " ".join(shlex.quote(x) for x in edit), file=sys.stderr)
+        else:
+            print(out)
+            pr_url = out.splitlines()[-1] if out else ""
+        if pr_failed:
             # A PR opened by hand, or one already open from this branch (`gh pr create` opens
             # no second one, and the push above updated it), is on no record until its URL is
             # in publish.json, and the flow holds the bundle as on no PR till then (#926).
@@ -467,9 +488,6 @@ def publish(
                   f"{d / 'publish.json'}'s `pr_url`: until then `pdca flow` holds {d.name} as "
                   "on no PR. This is NOT done.\n",
                   file=sys.stderr)
-        else:
-            print(out)
-            pr_url = out.splitlines()[-1] if out else ""
 
     record = {
         "mode": "stacked-pr" if stack_branch else "new-pr",
@@ -644,6 +662,55 @@ def _existing_pr(pr_list_cmd: list[str], branch: str, owner: str) -> str:
                 and (pr.get("headRepositoryOwner") or {}).get("login") == owner):
             return pr.get("url", "")
     return ""
+
+
+#: The row cap of none mode's open-PR lookup (#928, :func:`_one_open_pr`): a list this long
+#: may be cut short, so it names no PR.
+_PR_LIST_LIMIT = 100
+#: The fields that lookup asks for. A row without one of them is output of another shape.
+_PR_LIST_FIELDS = ("url", "number", "headRefName", "headRepositoryOwner", "baseRefName")
+
+
+def _one_open_pr(repo_spec: str, branch: str, owner: str, base: str) -> str:
+    """The URL of the one open PR from ``owner``'s ``branch`` into ``base`` on ``repo_spec``,
+    or "" (#928). Asked once, by :func:`publish` under ``[driver].wave_mode = "none"`` only,
+    after a ``gh pr create`` that failed, for whatever reason, once the branch was pushed.
+
+    One ``gh pr list --head <branch> --state open``: the bare branch name, as
+    :func:`_publish_stacked` asks (``gh`` matches no ``owner:branch`` there, #58), so the owner
+    is checked here, as :func:`_existing_pr` checks it, and so is the base, which that one
+    does not check. A URL only when exactly one row has that head name, owner and base, and
+    its ``url`` is a non-empty string, in a list shorter than its ``--limit`` (one that long
+    may be cut short). Anything else is "": no such row or two of them, output of another
+    shape or that does not parse, a ``gh`` that exits non-zero (its stderr printed, as
+    :func:`_existing_pr` prints it) or raises (the exception printed). The caller then records
+    no PR, as before. Never raises: the branch is pushed, and losing the record write after
+    the push is the #632 failure."""
+    cmd = ["gh", "pr", "list", "--repo", repo_spec, "--head", branch, "--state", "open",
+           "--limit", str(_PR_LIST_LIMIT), "--json", ",".join(_PR_LIST_FIELDS)]
+    print(f"→ gh pr list --head {branch} --state open …")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+    except Exception as exc:  # noqa: BLE001 — any raise here comes after the push (#632)
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return ""
+    if r.returncode != 0:
+        print(r.stderr, file=sys.stderr)
+        return ""
+    try:
+        rows = json.loads(r.stdout)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    if (not isinstance(rows, list) or len(rows) >= _PR_LIST_LIMIT
+            or not all(isinstance(row, dict) and all(f in row for f in _PR_LIST_FIELDS)
+                       for row in rows)):
+        return ""
+    hits = [row for row in rows
+            if row["headRefName"] == branch and row["baseRefName"] == base
+            and isinstance(row["headRepositoryOwner"], dict)
+            and row["headRepositoryOwner"].get("login") == owner]
+    url = hits[0]["url"] if len(hits) == 1 else ""
+    return url if isinstance(url, str) and url.strip() else ""
 
 
 # ----------------------------------------------------------------------------
