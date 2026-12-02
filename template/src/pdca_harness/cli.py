@@ -372,7 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     # worktrees of target checkouts, never bundles.
     p_sweep = sub.add_parser("sweep",
                              help="reclaim harness worktree/build footprint (lane, "
-                                  "integration, overflow trees; #297)")
+                                  "integration, overflow trees, leftover publisher "
+                                  "copies; #297)")
     p_sweep.add_argument("--remove", action="store_true",
                          help="remove lane worktrees entirely (default: clean their build "
                               "state, keep the checkouts warm)")

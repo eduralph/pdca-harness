@@ -1248,8 +1248,9 @@ other is tracker sync — and neither should run mid-flow (both can race a live
 session):
 
 **`pdca sweep`** reclaims the harness's *own* worktree/build footprint — lane
-worktrees, integration worktrees, orphaned overflow trees — never bundle
-artifacts, never the primary checkout. It runs automatically at the
+worktrees, integration worktrees, orphaned overflow trees, and the publisher's
+copies left by a driver that was killed while it built one or while the publisher
+ran — never bundle artifacts, never the primary checkout. It runs automatically at the
 publish/freeze boundary (once a run's waves complete) and on demand:
 
 ```bash
@@ -1260,14 +1261,26 @@ pdca sweep --remove     # remove lane worktrees too, not just their build state
 
 `[driver].sweep_worktrees` sets the automatic behaviour: `"clean"` (default —
 strip build state via `git clean -fdxq` + `reset --hard`, keep the checkouts
-warm; remove integration/overflow trees outright since they never get reused
-anyway), `"remove"` (lane worktrees go too — Do / `pdca try` recreate on
-demand), or `"off"` (never sweep automatically; `pdca sweep` still works
-explicitly). This exists because it's a real failure mode, not a hypothetical
-one: a long-running instance let its lane build dirs (`target/`, `node_modules/`,
-…) accumulate past 200 GB, and *gating* gates started false-redding with `Disk
-quota exceeded` — an environment fault that read, at first, like a real
-regression in the patch.
+warm; remove integration/overflow trees and leftover publisher copies outright
+since they never get reused anyway), `"remove"` (lane worktrees go too — Do /
+`pdca try` recreate on demand), or `"off"` (never sweep automatically; `pdca
+sweep` still works explicitly). This exists because it's a real failure mode,
+not a hypothetical one: a long-running instance let its lane build dirs
+(`target/`, `node_modules/`, …) accumulate past 200 GB, and *gating* gates
+started false-redding with `Disk quota exceeded` — an environment fault that
+read, at first, like a real regression in the patch.
+
+A publisher copy (`<checkout>.pdca-publish-<pid>-*`, the directory holding the
+clone the publisher leaf reads, [03](03-plan.md#stop-discipline)) is removed by
+the run that made it, even on Ctrl-C. Only a driver killed outright leaves one
+behind, even halfway through the clone, or a removal that stops partway (a file
+another process holds open on Windows), which the driver reports on stderr. The
+sweep removes it once that driver's pid has exited, and only if it holds the
+marker file the driver writes there before it clones and removes last, or is
+empty (the driver died before it wrote the marker, so there is nothing to lose).
+A directory that merely has a matching name, or a symlink, is left alone, and so
+is one whose driver is still running. A sweep that can't remove all of one says
+so, and the next sweep tries again.
 
 **`pdca cleanup`** reconciles bundle state against the **issue tracker** instead
 — a different drift entirely: an issue closed by decision in-thread while its

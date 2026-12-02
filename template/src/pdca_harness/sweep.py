@@ -4,7 +4,9 @@ The isolation model leaves durable siblings next to every target checkout: per-l
 Do/Check worktrees (``<name>.pdca-wt[-l<slot>]``, reset-and-reused but never removed),
 per-base integration worktrees (``<name>.pdca-integ-<base>``, reused across folds,
 never removed), and — after a crash — orphaned overflow trees (``<name>.pdca-wt-ovf-*``,
-whose sweeper existed but had no caller). Their build dirs (``target/``, ``node_modules``,
+whose sweeper existed but had no caller) and orphaned publisher copies
+(``<name>.pdca-publish-<pid>-*``, the clone the publisher leaf cites, issue #932, left by
+a killed driver). Their build dirs (``target/``, ``node_modules``,
 …) dominate: a long-running instance accumulated >200 GB and its *gating* gates started
 false-redding with ``Disk quota exceeded`` — an environment fault misattributed to the
 patch until a human traced it.
@@ -16,7 +18,8 @@ after a run's waves complete, when nothing reuses the trees) and on demand via
 * ``"clean"`` (default) — lane worktrees are kept as warm checkouts but stripped of
   build state (``git clean -fdxq`` + ``reset --hard``, the bulk of the footprint);
   integration and overflow trees are removed outright (each fold resets its tree to a
-  freshly fetched ref — the base, or the run's pushed tip — so their reuse value is nil).
+  freshly fetched ref — the base, or the run's pushed tip — so their reuse value is nil),
+  and so are orphaned publisher copies (nothing ever reuses one).
 * ``"remove"`` — lane worktrees are removed too (Do/``pdca try`` recreate on demand).
 * ``"off"`` — the flow never sweeps; ``pdca sweep`` still works (explicit mode).
 
@@ -29,13 +32,14 @@ same lanes (the flow's own call sites run after all lane threads join).
 from __future__ import annotations
 
 import contextlib
+import glob
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from . import integrate, worktree
+from . import integrate, leaves, worktree
 from .config import Config
 
 MODES = ("clean", "remove", "off")
@@ -89,6 +93,50 @@ def _integ_dirs(primary: Path) -> list[Path]:
     """The integration worktrees for ``primary`` (``<name>.pdca-integ-<base>``)."""
     return sorted(p for p in primary.parent.glob(primary.name + integrate.INTEG_INFIX + "*")
                   if p.is_dir())
+
+
+def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
+    """The publisher leaf's copies of ``primary`` (``leaves._publisher_copy``), as
+    (proven orphans, how many a live process still holds, those not provably ours).
+
+    A copy is a standalone clone, not a worktree, so registration cannot vouch for it.
+    The marker file the harness writes into the copy's directory BEFORE it clones, and
+    removes after everything else (``leaves._remove_publisher_copy``), does: a driver
+    killed halfway through the clone, or a removal that stopped partway, leaves a marked
+    directory. An orphan needs that marker AND a creator pid
+    (``<name>.pdca-publish-<pid>-*``) that positively no longer exists: a live pid may be
+    another process's publisher session, still citing from it. An EMPTY directory with
+    such a pid counts as marked: the driver died between creating it and writing the
+    marker (or removed the marker and then could not remove the directory), and removing
+    an empty directory loses nothing. A symlink, a name with no pid (or a number no pid
+    can be), or a non-empty directory with no marker proves nothing, so it is never
+    removed. Files are not trees and are skipped."""
+    prefix = primary.name + leaves.PUBLISH_COPY_INFIX
+    named = re.compile(re.escape(prefix) + r"([1-9][0-9]{0,9})-.+")
+    orphans: list[Path] = []
+    unowned: list[Path] = []
+    live = 0
+    for p in sorted(primary.parent.glob(glob.escape(prefix) + "*")):
+        if not (p.is_dir() or p.is_symlink()):
+            continue
+        m = named.fullmatch(p.name)
+        # A pid past a C int is no process's: os.kill would raise OverflowError there.
+        if m is None or p.is_symlink() or int(m.group(1)) > 0x7FFFFFFF:
+            unowned.append(p)
+            continue
+        marker = p / leaves.PUBLISH_COPY_MARKER
+        try:
+            ours = ((marker.is_file() and not marker.is_symlink())
+                    or not any(p.iterdir()))
+        except OSError:                      # unreadable: nothing proves it is ours
+            ours = False
+        if not ours:
+            unowned.append(p)
+        elif worktree._pid_alive(int(m.group(1))):
+            live += 1
+        else:
+            orphans.append(p)
+    return orphans, live, unowned
 
 
 def _registered_worktree(primary: Path, wt: Path) -> bool:
@@ -231,6 +279,29 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
             if not dry_run:
                 for ovf in orphans:
                     worktree.overflow_remove(primary, ovf)
+            # Publisher copies (#932): the run that made one removes it, but a driver
+            # killed while it built the copy or while its leaf ran (SIGKILL, a closed
+            # terminal) runs no cleanup, and one whose removal stopped partway leaves the
+            # rest. In clean and remove mode alike a proven orphan goes; nothing reuses a
+            # copy.
+            copies, live_copies, unowned_copies = _publisher_copies(primary)
+            for unowned in unowned_copies:
+                lines.append(f"sweep: left {unowned.name} (not a marked publisher copy — "
+                             "not ours to remove)")
+            if copies:
+                lines.append(f"sweep: {verb}remove {len(copies)} orphaned publisher "
+                             f"copy tree(s) next to {primary.name}")
+            if live_copies:
+                lines.append(f"sweep: left {live_copies} publisher copy tree(s) next to "
+                             f"{primary.name} (owner process still alive)")
+            if not dry_run:
+                for copy in copies:
+                    # The marker goes last, so whatever a removal that stops partway
+                    # leaves, the next sweep can still prove ours.
+                    left = leaves._remove_publisher_copy(copy)
+                    if left:
+                        lines.append(f"sweep: could not remove all of {copy.name} "
+                                     f"({left}); the next sweep tries again")
             for integ in _integ_dirs(primary):
                 if not _registered_worktree(primary, integ):
                     lines.append(f"sweep: left {integ.name} (not a worktree registered "

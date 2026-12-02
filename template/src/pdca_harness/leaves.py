@@ -1261,11 +1261,13 @@ def _format_leaf_attempt(exc: Exception, attempt: int) -> str:
 # never granted (:func:`_plan_fallback_target` refuses exactly that). So there are TWO
 # grants, and which one a call site may use is a property of its ROLE:
 #
-#   :func:`_bundle_grant` — sign-off (single/batch), Act, publish. Strictly the
+#   :func:`_bundle_grant` — sign-off (single/batch), Act. Strictly the
 #       checkouts the bundles THIS session is about resolve to. A session that HAS a
 #       bundle whose checkout does not resolve admits nothing; it must never widen to
 #       the instance's other, unrelated targets — that is over-admission for a session
-#       that already knows what it is about.
+#       that already knows what it is about. (Publish resolves its checkout by the same
+#       rule, but is admitted to a no-remote copy of it or to nothing, never the
+#       checkout itself: :func:`run_publish`, issue #932.)
 #   :func:`_plan_grant`   — Plan (single/batch) ONLY. The same resolution, falling back
 #       to the instance's KNOWN targets when nothing resolves — which pre-brief is the
 #       normal case, and is the whole of the question "what may the planner read before
@@ -1353,8 +1355,9 @@ def _grant_argv(dirs: list[Path], profile: families.FamilyProfile) -> list[str]:
 
 def _bundle_grant(bundles: list[Path], cfg: Config,
                   profile: families.FamilyProfile) -> list[str]:
-    """Admission for a session that is ABOUT bundles — sign-off (single/batch), Act,
-    publish: exactly what those bundles' briefs resolve to, and nothing else.
+    """Admission for a session that is ABOUT bundles — sign-off (single/batch), Act:
+    exactly what those bundles' briefs resolve to, and nothing else. (The publisher is
+    about a bundle too, but is admitted to a no-remote copy, :func:`run_publish`.)
 
     No fallback, deliberately: when this session's own bundle names a repo that is not
     checked out here, the honest grant is none. Widening to the instance's other targets
@@ -6373,21 +6376,24 @@ def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None
 # opens the PR, and everything this leaf reads is downstream of tracker text and of the
 # builder. So it is not HANDED a forge or git credential that could make a publish real:
 # no `gh` login (not in its environment, not in a config file, not in the OS keyring), no
-# git credential, and no git transport to push or fetch with. Everything else it inherits
+# git credential, and no git transport to push or fetch with. Nor is it handed the target
+# checkout, whose `origin` the driver pushes to: it is granted a disposable clone with no
+# remote, or nothing (issue #932, :func:`_publisher_copy`). Everything else it inherits
 # is left exactly as the parent has it, the model CLI's own login, a cloud's keys and HOME
 # among them. This is a narrowing of default reach, not a sandbox: a deliberate re-point
 # (`unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS`, a config path under HOME) still reaches
-# the operator's login. Nor does it protect the target checkout: local git needs no
-# transport, so the leaf can still write config or hooks into the checkout it is granted,
-# which publish's own later git calls would run (#933). docs/03-plan.md, STOP discipline.
+# the operator's login. Nor does it protect the target checkout: the leaf keeps Bash, so it
+# can still reach the real checkout by its path, and local git needs no transport, so it
+# can still write config or hooks there, which publish's own later git calls would run
+# (#933). docs/03-plan.md, STOP discipline.
 # ----------------------------------------------------------------------------
 #: Inherited keys the publisher leaf never holds: the SSH agent's; the D-Bus starter's,
 #: whose address can name the session bus :func:`_publisher_scrub_env` cuts off; the forge
 #: tokens a CI job may carry under names outside the prefixes below (GitLab's `GL_TOKEN`
 #: and job token, a GitHub Actions runner's OIDC-request and runtime tokens), which the
 #: reviewer's sandbox denies as well (:data:`_DENIED_ENV_VARS`); and an inherited
-#: `PDCA_TARGET` / `PDCA_WORKTREE`, which the operator's shell may carry and this leaf is
-#: not given.
+#: `PDCA_TARGET` / `PDCA_WORKTREE`, which the operator's shell may carry and which could
+#: name the real checkout (:func:`run_publish` sets `PDCA_TARGET` to the copy, if any).
 _PUBLISHER_DROP_NAMES = frozenset({"SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
                                    "SSH_ASKPASS_REQUIRE", "DBUS_STARTER_ADDRESS",
                                    "DBUS_STARTER_BUS_TYPE", "GL_TOKEN", "CI_JOB_TOKEN",
@@ -6421,6 +6427,16 @@ _GIT_VERSION_LINE = re.compile(
     r"(?:\.[0-9A-Za-z]+)*(?: \([^()\n]+\))?")
 #: The extensions cmd.exe tries for a bare command name when Windows has no ``PATHEXT``.
 _CMD_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+#: The publisher's copy (:func:`_publisher_copy`) is a clone inside a directory of its own,
+#: ``<checkout>.pdca-publish-<pid>-<random>``, beside the checkout; ``<pid>`` is the driver
+#: that made it. The driver writes the marker file into that directory BEFORE it clones,
+#: and removes it LAST (:func:`_remove_publisher_copy`). Both are single-sourced for the
+#: footprint sweep (``sweep._publisher_copies``): a driver killed outright (SIGKILL, a
+#: closed terminal) cannot remove its copy, even halfway through the clone, and one whose
+#: removal stops partway leaves the rest, so the sweep removes a marked directory once
+#: that pid is gone.
+PUBLISH_COPY_INFIX = ".pdca-publish-"
+PUBLISH_COPY_MARKER = "pdca-publish-copy"
 
 
 def _publisher_drop_keys() -> tuple[str, ...]:
@@ -6475,12 +6491,293 @@ def _publisher_scrub_env(scratch: Path) -> dict[str, str]:
         # git reads the list as names and would look up a helper called `none`. The one
         # name an empty list lets through is the empty one (`::<address>`), for which git
         # runs `git-remote-`; git ships no such program, and one the leaf writes there is
-        # its own code, handed nothing by git. Reading the granted checkout (log, diff,
-        # blame, show) is local git and uses no transport. Local writes need none either,
-        # so this does NOT protect the checkout from `git -C <checkout> config …` or a
+        # its own code, handed nothing by git. Reading the granted copy (log, diff, blame,
+        # show) is local git and uses no transport; the driver builds that copy with
+        # `file` allowed before the leaf starts (:func:`_publisher_copy`). Local writes
+        # need no transport either, so this does NOT protect the real checkout, which the
+        # leaf can still reach by its path, from `git -C <checkout> config …` or a
         # planted hook (#933).
         "GIT_ALLOW_PROTOCOL": "",
     }
+
+
+def _writable(path: str) -> None:
+    """Make ``path`` its owner's to remove again: no BSD file flags (``chflags``, where
+    there are any) and mode 0700, which on Windows clears the read-only attribute.
+
+    Never a symlink (it would change the link's target), and never a file with another
+    name elsewhere: a hard link shares its mode and flags, so the change would land on
+    that other file too (a checkout's object, should a leaf link one into its copy). An
+    unlink on POSIX asks only the directory, so such a file still goes there; on Windows a
+    read-only one stays, and the caller reports it."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or (not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1):
+        return
+    with contextlib.suppress(AttributeError, OSError):
+        os.chflags(path, 0)
+    os.chmod(path, stat.S_IRWXU)
+
+
+def _unlink_writable(path: str) -> None:
+    """``os.unlink`` of a file or a symlink (never followed). Refused, it makes its
+    directory and the entry writable (:func:`_writable`) and unlinks once more."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _writable(os.path.dirname(path))
+        _writable(path)
+        os.unlink(path)
+
+
+def _rmtree_writable(path: str) -> None:
+    """:func:`shutil.rmtree` of the directory ``path``, which follows no symlink. Refused
+    (Git for Windows makes its object files read-only, and a leaf can make anything in
+    its copy read-only), it makes what is left writable (:func:`_writable`), as
+    :class:`tempfile.TemporaryDirectory` does for its own, and removes it once more.
+    Any other failure, or a second refusal, is raised."""
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        _writable(path)
+        for root, dirs, files in os.walk(path):     # top-down: a directory is opened up
+            for name in dirs + files:               # before os.walk reads it
+                with contextlib.suppress(OSError):
+                    _writable(os.path.join(root, name))
+        shutil.rmtree(path)
+
+
+def _remove_publisher_copy(holder: Path) -> str | None:
+    """Remove ``holder``, the directory a publisher copy sits in (:func:`_publisher_copy`),
+    with everything in it: the clone and whatever else a leaf left there first, the marker
+    (:data:`PUBLISH_COPY_MARKER`) LAST. So a removal that stops partway (an entry that will
+    not go, as a file another process holds open on Windows; a process killed mid-removal)
+    leaves the marker beside what is left, and the sweep can still prove the directory the
+    harness's and finish the job. None once ``holder`` is gone; else what stopped it, for
+    the caller to report. Nothing is followed: in ``holder``'s place a symlink (or a file)
+    is unlinked itself, and inside it :func:`_rmtree_writable` follows none."""
+    try:
+        if holder.is_symlink() or not holder.is_dir():
+            holder.unlink(missing_ok=True)
+            return None
+        _writable(str(holder))                    # mkdtemp's 0700, should a leaf change it
+        with os.scandir(holder) as entries:
+            rest = [entry for entry in entries if entry.name != PUBLISH_COPY_MARKER]
+        for entry in rest:
+            if entry.is_dir(follow_symlinks=False):
+                _rmtree_writable(entry.path)
+            else:
+                _unlink_writable(entry.path)
+        _unlink_writable(str(holder / PUBLISH_COPY_MARKER))
+        holder.rmdir()
+    except OSError as exc:
+        return str(exc) or type(exc).__name__
+    return None
+
+
+def _discard_publisher_copy(holder: Path) -> None:
+    """:func:`_remove_publisher_copy`, saying on stderr what it could not remove."""
+    left = _remove_publisher_copy(holder)
+    if left:
+        print(f"leaves: could not remove all of {holder}, the publisher leaf's copy "
+              f"({left}); `pdca sweep` removes what is left once this process (pid "
+              f"{os.getpid()}) has exited, as its marker is the last thing removed",
+              file=sys.stderr)
+
+
+def _publisher_copy(d: Path, cfg: Config, env: dict[str, str] | None,
+                    git_exe: str | None, workdir: Path) -> Path | None:
+    """A disposable local clone of ``d``'s target checkout for the publisher leaf to cite,
+    or None (issue #932).
+
+    ``git clone --no-checkout --no-hardlinks`` of the primary checkout into a fresh
+    ``mkdtemp`` directory BESIDE it, every remote removed, and HEAD detached at the commit
+    that the ref :func:`publish.cut_base` names resolves to in the primary. The objects are
+    copied, not hardlinked as a local clone would have them: a hard link is the same file,
+    so a mode the leaf (or the removal below) set on the copy's would be set on the
+    checkout's. Nothing is fetched from a remote: that is the base as the primary last
+    fetched it. Publish fetches again before it commits, so the copy can be behind the
+    commit the PR is built on. A shallow primary clones over git's transport, which carries
+    its branches but not a remote-tracking ref that has moved past them, so a commit the
+    clone lacks is fetched from the primary by its hash, grafted where the primary is:
+    never deeper than the primary holds it. A partial-clone primary can lack objects of
+    that commit's tree (blobs it never needed), and git's checkout reports a missing blob
+    yet exits 0, so a copy missing any object of the commit is refused, never handed over.
+    ``patch.diff`` is applied UNCOMMITTED on top, with nothing staged, so plain ``git diff``
+    (``--stat`` too) shows the whole change: every path it adds is intent-to-add, and in
+    the place of a submodule it adds or bumps stands a repository that names the patch's
+    commit and holds nothing else. Identity and signing are pinned in the copy's own
+    config, as :func:`_reviewer_repo` pins its copy.
+
+    The clone is ``<holder>/<checkout name>``. ``<holder>`` is
+    ``<checkout>.pdca-publish-<pid>-<random>`` and holds :data:`PUBLISH_COPY_MARKER`,
+    written before git touches the disk and removed after everything else
+    (:func:`_remove_publisher_copy`), so whenever this process stops, what it leaves is
+    provably the harness's and the sweep can remove it. The caller removes ``<holder>``
+    (the returned path's parent) once the leaf returns. A copy this function does not
+    return (a failed step, or Ctrl-C mid-build) it removes itself.
+
+    None means the leaf is handed no target at all. A bundle with no patch, or whose target
+    is not checked out on this disk, has nothing to ground on: None, silently. Every other
+    None fails closed with one stderr note naming the ref: publish cuts no branch for the
+    bundle, there is no git to build with, the ref does not resolve, git cannot read the
+    checkout (in git's own words), the copy is incomplete, or the patch does not apply.
+    Unlike :func:`_reviewer_repo`, there is no fallback to the real checkout.
+
+    Every step runs ``git_exe``, the git the caller's version check asked, by its absolute
+    path (None: there is none), and from ``workdir``, where the check asked it and the
+    leaf starts, with ``-C`` naming the directory the step works in. Never a bare ``git``,
+    and never from the checkout or the copy: a relative PATH entry is read in a program's
+    own directory, and a version manager's shim picks its git by that directory, so either
+    could hand a step there another program, the checkout's own or one the patch adds.
+    And each runs under ``env``, the environment the leaf starts with (None: this
+    process's own), so the operator's git config, hooks and credential helpers play no
+    part, with one difference: `file`, the transport the clone and the shallow fetch read
+    the primary through, is allowed here and not in the leaf (:func:`_publisher_scrub_env`).
+    That holds only for a git that honours the scrub's empty config files, so the caller
+    refuses an older one before this runs (:func:`run_publish`,
+    :func:`_publisher_git_refusal`).
+    """
+    patch = d / "patch.diff"
+    try:
+        if not patch.is_file() or not patch.read_text(encoding="utf-8").strip():
+            return None
+    except (OSError, UnicodeDecodeError):
+        return None
+    primary = _primary_checkout(d, cfg)
+    if primary is None:
+        return None
+    from . import publish  # lazy: publish imports leaves, avoid an import cycle
+    # Every path handed to git below is a path, never a pattern (`*`, `:(glob)`).
+    build_env = {**(os.environ if env is None else env), "GIT_ALLOW_PROTOCOL": "file",
+                 "GIT_LITERAL_PATHSPECS": "1"}
+
+    def run(where: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([str(git_exe), "-C", str(where), *args],
+                              cwd=os.path.abspath(workdir), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace",
+                              env=build_env)
+
+    def said(done: subprocess.CompletedProcess) -> str:
+        # What git says went wrong: its first `fatal:` / `error:` line, else its first
+        # line. The lines after it are advice for another setup (`git config --global …`,
+        # a file the empty config here never reads), and the note stays one line.
+        lines = [line.strip() for line in done.stderr.splitlines() if line.strip()]
+        return next((line for line in lines if line.startswith(("fatal:", "error:"))),
+                    lines[0] if lines else "")
+
+    def git(where: Path, *args: str) -> str:
+        done = run(where, *args)
+        if done.returncode != 0:
+            raise OSError(f"git {args[0]}: {said(done) or 'failed'}")
+        return done.stdout
+
+    ref = "the base publish cuts from"
+    holder: Path | None = None
+    built = False
+    try:
+        cut = publish.cut_base(cfg, d)
+        if cut is None:
+            raise OSError("publish cuts no branch for this bundle: no usable target base, "
+                          "or a `Stacks on` prerequisite with no published branch yet")
+        ref = cut[1]
+        if git_exe is None:
+            raise OSError("there is no git on the leaf's PATH to build it with")
+        if not (primary / ".git").exists():
+            raise OSError("not a git checkout")
+        resolved = run(primary, "rev-parse", "--verify", "--quiet", "--end-of-options",
+                       f"{ref}^{{commit}}")
+        sha = resolved.stdout.strip()
+        if resolved.returncode != 0 or not sha:
+            # `--quiet` keeps a ref that is not there silent, so anything git says is
+            # another failure: a checkout owned by another user, one git cannot read.
+            raise OSError(f"git rev-parse: {said(resolved)}" if said(resolved) else
+                          "that ref does not resolve to a commit in the checkout")
+        holder = Path(tempfile.mkdtemp(
+            prefix=f"{primary.name}{PUBLISH_COPY_INFIX}{os.getpid()}-", dir=primary.parent))
+        # Marked as the harness's before the clone, so the sweep can tell it from a
+        # stranger's directory however early this process is killed.
+        (holder / PUBLISH_COPY_MARKER).write_text(
+            f"publisher leaf's copy of {primary} for {d.name}, made by pid {os.getpid()}\n",
+            encoding="utf-8")
+        dest = holder / primary.name
+        git(primary.parent, "clone", "-q", "--no-checkout", "--no-hardlinks", str(primary),
+            str(dest))
+        for remote in git(dest, "remote").split():
+            git(dest, "remote", "remove", remote)
+        if run(dest, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode:
+            # A shallow primary's clone holds its branches only. Fetch the one commit by
+            # its hash, from the primary, never a remote: no deeper than the primary has
+            # it, and `--update-shallow` records the graft, or its history is unreadable.
+            git(dest, "fetch", "-q", "--no-tags", "--update-shallow", str(primary), sha)
+        # Every object of the commit, or no copy. `--missing=print` lists what the copy
+        # lacks as `?<id>` and fetches nothing; the copy has no remote to fetch from.
+        missing = [line[1:] for line in git(dest, "rev-list", "--objects", "--no-walk",
+                                            "--missing=print", sha).splitlines()
+                   if line.startswith("?")]
+        if missing:
+            raise OSError(f"the checkout lacks {len(missing)} object(s) of {sha}, such as "
+                          f"{missing[0]} (a partial clone that never fetched them)")
+        git(dest, "checkout", "-q", "--detach", sha)
+        for key, value in (("user.name", "pdca-publisher"),
+                           ("user.email", "pdca-publisher@localhost"),
+                           ("commit.gpgsign", "false")):
+            git(dest, "config", key, value)
+        # Uncommitted, and whole in plain `git diff`: `--index` stages the patch, then the
+        # mixed reset unstages it, keeping every path the patch ADDS (a new file, a
+        # rename's new name) in the index as intent-to-add. A plain work-tree apply leaves
+        # those untracked, so `git diff` would show only the files the patch edits.
+        git(dest, "apply", "--index", str(patch.resolve()))
+        # A submodule the patch adds or bumps is a gitlink, a commit, which `git diff`
+        # reads off the work tree as the commit the repository at its path has checked
+        # out. The copy has none of the submodule's objects, and the reset would leave an
+        # added one an intent-to-add FILE, which `git diff` shows deleted, and a bumped one
+        # at the base's commit, which it does not show at all. So in each one's place
+        # stands a repository holding just a HEAD that names the patch's commit, and an
+        # added one is marked intent-to-add as what it is. Each gitlink the patch staged is
+        # read first (`diff-index -z`: `:<old mode> <new mode> <old> <new> <status>`, then
+        # the path).
+        raw = git(dest, "diff-index", "--cached", "-z", "HEAD").split("\0")
+        links = [(meta.split(), path) for meta, path in zip(raw[0::2], raw[1::2])
+                 if meta.split()[1:2] == ["160000"]]
+        git(dest, "reset", "-q", "--intent-to-add")
+        hashes = git(dest, "rev-parse", "--show-object-format").strip() if links else ""
+        for meta, path in links:
+            added = meta[0] == ":000000"
+            if added:              # the reset's intent-to-add file, which `add -N` keeps
+                git(dest, "update-index", "--force-remove", "--", path)
+            git(dest, "init", "-q", "--template=", f"--object-format={hashes}",
+                str(dest / path))
+            (dest / path / ".git" / "HEAD").write_text(meta[3] + "\n", encoding="utf-8")
+            if added:
+                git(dest, "add", "-N", "-f", "--", path)
+        if links:
+            # Nothing is inside a stand-in to look at, and git asked to look (a status
+            # inside it) fails outright, so diff and status are told not to, here and over
+            # what `.gitmodules` says for each stand-in (`ignore = none`, say).
+            git(dest, "config", "diff.ignoreSubmodules", "dirty")
+            named = run(dest, "config", "-f", ".gitmodules", "-z", "--get-regexp",
+                        r"^submodule\..*\.path$")
+            stood = {path for _meta, path in links}
+            for entry in named.stdout.split("\0") if named.returncode == 0 else []:
+                key, _, value = entry.partition("\n")
+                if value in stood:
+                    git(dest, "config", key.removesuffix(".path") + ".ignore", "dirty")
+        built = True
+        return dest
+    except Exception as exc:  # noqa: BLE001 — no copy is a grounding loss, never fatal
+        print(f"leaves: no copy of {primary} at {ref} for the publisher leaf ({exc}); it "
+              "runs with no target grant and no $PDCA_TARGET, never on the real checkout",
+              file=sys.stderr)
+        return None
+    finally:
+        # A copy that is not handed back goes here, whatever stopped it: a failed step, or
+        # Ctrl-C during the clone, checkout or apply. KeyboardInterrupt is not an
+        # Exception, so the handler above lets it through and it carries on up once this
+        # has run.
+        if holder is not None and not built:
+            _discard_publisher_copy(holder)
 
 
 def _publisher_gits(env: dict[str, str] | None, cwd: str) -> list[str]:
@@ -6594,31 +6891,72 @@ def run_publish(d: Path, cfg: Config) -> None:
             # could not register its state file) and there is no shim env.
             merged = {**(env or {}), **henv, **_publisher_scrub_env(Path(tmp))}
             # The scrub points git at empty config files, which an old git ignores. On
-            # one, the leaf is not started at all (#931, fail closed): `publish` then
-            # stops with the two texts missing, as when the leaf writes none, and the human
-            # can write them and publish again. The git checked is each one the leaf's
-            # shell would run for `git`, asked from `workdir` with the environment the leaf
-            # starts with: _leaf_env is what _invoke builds the spawn's environment with,
-            # here given the same overlay and drop, and nothing in between changes this
-            # process's own.
-            refusal = _publisher_git_refusal(_leaf_env(merged, drop), workdir)
+            # one, the leaf is not started at all (#931, fail closed): `publish` then stops
+            # with the two texts missing, as when the leaf writes none, and the human can
+            # write them and publish again. Nor is its copy built (#932): the driver's own
+            # clone, checkout and fetch for it would read the operator's config, hooks and
+            # credential helper too. The git checked is each one the leaf's shell would run
+            # for `git`, asked from `workdir` with the environment the leaf starts with:
+            # _leaf_env is what _invoke builds the spawn's environment with, here given the
+            # same overlay and drop, and nothing in between changes this process's own.
+            # All but PDCA_TARGET, which names the copy, so it is set once this passes.
+            leaf_env = _leaf_env(merged, drop)
+            refusal = _publisher_git_refusal(leaf_env, workdir)
             if refusal:
                 print(f"leaves: the publisher leaf is not started: {refusal}. Upgrade git, "
                       f"or write {d / 'commit-msg.txt'} and {d / 'pr-description.md'} "
                       "yourself and publish again.", file=sys.stderr)
                 return
-            # The publisher is told to read the target checkout, and the deterministic
-            # half of publish already runs git against that very tree
-            # (publish.py:439-448) — admit it (#494) instead of asking the human.
-            _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg),
-                    env=merged, cfg=cfg, drop_env=drop,
-                    extra_argv=_bundle_grant([d], cfg, profile))
+            # The copy is built with a git that check just asked, by its path and from
+            # `workdir`, where it asked, so no step in another directory reaches another git
+            # (a relative PATH entry, a shim that picks git by directory). On Windows its
+            # `.exe`: a `git.cmd` runs under cmd.exe, which parses its arguments again, and
+            # those include paths the patch names.
+            build_git = next((git for git in _publisher_gits(leaf_env,
+                                                             os.path.abspath(workdir))
+                              if os.name != "nt" or git.lower().endswith(".exe")), None)
+            copy: Path | None = None
+            try:
+                # No push-capable remote either (#932): the target is a no-remote copy of
+                # the checkout, built with the environment the leaf starts with, or
+                # nothing. Never the real checkout, whose `origin` the driver pushes to.
+                copy = _publisher_copy(d, cfg, leaf_env, build_git, workdir)
+                if copy is not None:
+                    merged["PDCA_TARGET"] = str(copy)
+                # The publisher is told to cite the target, so its copy is admitted (#494)
+                # instead of asking the human. The real checkout never is (#932): the
+                # deterministic half of publish runs git against that tree, not this leaf.
+                _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg, copy),
+                        env=merged, cfg=cfg, drop_env=drop,
+                        extra_argv=_grant_argv([copy] if copy is not None else [], profile))
+            finally:
+                # However the session ends, Ctrl-C included: the copy's whole directory,
+                # its marker last. A driver killed outright runs no `finally`, and a
+                # removal that stops partway leaves the rest; either way the marked
+                # directory is left to the sweep (PUBLISH_COPY_INFIX).
+                if copy is not None:
+                    _discard_publisher_copy(copy.parent)
         return
     _stub_publish(d, cfg)
 
 
-def _publish_prompt(d: Path, cfg: Config) -> str:
+def _publish_prompt(d: Path, cfg: Config, copy: Path | None = None) -> str:
     issue_id = d.name.removeprefix("issue_")
+    grounding = (
+        f"cite the target source from `$PDCA_TARGET` ({copy}) with `git -C \"$PDCA_TARGET\" "
+        "…` (never `cd` there and then `git`). It is a disposable local clone, and git has "
+        "no remote there: its HEAD is the fix's base AS LAST FETCHED by the target checkout, "
+        "with patch.diff applied UNCOMMITTED on top and nothing staged, so `git diff` "
+        "shows the whole change (the files it adds or renames too, and a submodule it adds "
+        "or bumps, at the patch's commit; that submodule is a stand-in that holds none of "
+        "its own history) and `git log` the base's history. It grounds what you write; it "
+        "is not the tree the driver commits onto — `pdca publish` fetches again first, so "
+        "that base may be newer."
+        if copy is not None else
+        "no copy of the target could be made for this session and `$PDCA_TARGET` is unset, "
+        "so cite only what brief.md, build-notes.md and patch.diff show, and say so in the "
+        "Verification trail rather than guess at a line."
+    )
     target = brief.field(d / "brief.md", "repo + branch target", "target")
     pr_tpl = cfg.templates_dir / "pr-description.md.tpl"
     trailer = cfg.issue_trailer.format(id=issue_id) if cfg.issue_trailer else ""
@@ -6653,10 +6991,9 @@ def _publish_prompt(d: Path, cfg: Config) -> str:
         f"{issue_id} is ACCEPTED; with the human, write TWO contribution artifacts in "
         f"{d}, following the project's contributor rules (docs/INTEGRATION.md §4). "
         f"Target: {target}. Read {d}/brief.md + {d}/build-notes.md + {d}/patch.diff for "
-        "content; cite the target source with `git -C <checkout>` (never `cd <checkout> "
-        "&& git`). `gh` is not authenticated in this session, and git has no credential "
-        "and no transport (it cannot fetch or push, not even to a local path), by design. "
-        f"Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
+        f"content; {grounding} `gh` is not authenticated in this session, and git has no "
+        "credential and no transport (it cannot fetch or push, not even to a local path), "
+        f"by design. Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
         "description must include …' (or commit-scoped) note into the artifact you write "
         "before drafting; a 'tracker-comment must include …' item is NOT yours (you write "
         "only commit-msg.txt + pr-description.md) — leave it (#177).\n"
