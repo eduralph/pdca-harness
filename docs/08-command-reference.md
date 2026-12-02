@@ -445,12 +445,13 @@ or unauthenticated `gh` aborts before any write. Covered in:
 usage: pdca sweep [-h] [--remove] [--dry-run]
 ```
 
-Cleans the harness's own lane, integration and overflow worktrees — never
-bundle artifacts, never the primary checkout. Default: strip build state and
-keep the checkouts warm; `--remove` deletes the lane worktrees too (Do and
-`try` recreate them on demand); `--dry-run` reports only. Runs automatically at
-the publish/freeze boundary per `[driver].sweep_worktrees`; the manual command
-works even when that is `"off"`. Exit 0. Covered in:
+Cleans the harness's own lane, integration and overflow worktrees, and removes
+the publisher copies a killed driver, or a removal that stopped partway, left
+behind — never bundle artifacts, never the primary checkout. Default: strip
+build state and keep the checkouts warm; `--remove` deletes the lane worktrees
+too (Do and `try` recreate them on demand); `--dry-run` reports only. Runs
+automatically at the publish/freeze boundary per `[driver].sweep_worktrees`; the
+manual command works even when that is `"off"`. Exit 0. Covered in:
 [07](07-crosscutting.md#housekeeping-sweep--cleanup).
 
 ## Environment variables
