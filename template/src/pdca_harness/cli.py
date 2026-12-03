@@ -641,7 +641,8 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
     # The bundles a fold of this run held out of its line (#693), those whose accepted patch
     # is on no PR (#926), and those whose carried branch was rewritten after its last fold,
     # or could not be checked for that (#695), filled by the drive: they read COMPLETE in the
-    # results map, so the exit code needs this beside it.
+    # results map, so the exit code needs this beside it. Also those held before they were
+    # built (#738, and under wave_mode "none" #844), which do not read COMPLETE.
     holds: dict[str, str] = {}
 
     if not ids:  # batch the planner picks from the export
@@ -694,13 +695,20 @@ _FLOW_OK = (state.COMPLETE, state.RESOLVED)
 
 #: Exit code of a flow run whose every bundle finished, or was held: held out of its line
 #: once finished (#693), held with its accepted patch on no PR (#926), or held before it was
-#: built, its own base not buildable (#738).
+#: built, its own base not buildable (#738) or, under ``[driver].wave_mode = "none"``, a
+#: prerequisite's accepted work not merged into its base (#844).
 _RC_HELD = 3
 
 #: The ``holds`` reason of a bundle held before it was built, because its own base could
 #: not be built (#738): not finished in the results map (PLANNED, for one not built yet),
 #: and still a hold, not a failure.
 _BASE_HOLD = "base"
+
+#: The ``holds`` reasons of a bundle held before it was built, so not finished in the
+#: results map, yet a hold, not a failure: :data:`_BASE_HOLD`, and, under
+#: ``[driver].wave_mode = "none"``, a prerequisite's accepted work not merged into the
+#: bundle's base (#844, ``flow.UNMERGED_HOLD``).
+_UNBUILT_HOLDS = frozenset({_BASE_HOLD, flow.UNMERGED_HOLD})
 
 #: ``holds`` reasons that FAIL the run (exit 1) rather than hold a bundle (#695): a branch a
 #: fold of the run carried, rewritten after the run's last fold read it — or one the run
@@ -713,9 +721,9 @@ def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
     """The ONE exit-code rule over a flow results map (issue #468), in precedence order:
 
     - **1** — a bundle in the map did not reach a successful terminal, other than one
-      ``holds`` names as held before it was built (``"base"``, below): a bundle that
-      depends on one, or is its ``Conflicts with`` partner, left PLANNED with no hold of
-      its own, is such a failure. Or ``holds`` names a bundle whose branch a fold of this
+      ``holds`` names as held before it was built (``"base"`` or ``"unmerged"``, below): a
+      bundle that depends on one, or is its ``Conflicts with`` partner, left PLANNED with no
+      hold of its own, is such a failure. Or ``holds`` names a bundle whose branch a fold of this
       run carried and that was rewritten after the run's last fold read it
       (``"rewritten"``, #695) — the line carries commits no PR holds any more, though every
       bundle reached a successful terminal; so too when a base's refusal named that
@@ -735,9 +743,13 @@ def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
       digests is trusted there, with a note. Or a bundle was held before it was built,
       because its own base could not be built (#738, ``"base"``): it is not COMPLETE in the
       map (PLANNED, for one not built yet), but held, with the cause and the fix named on
-      stderr — not failed. 3 lets a script or CI job tell that run from a clean one without
-      parsing stderr. ``holds`` is the collector ``_flow`` passes to :func:`flow.flow_ids` /
-      :func:`flow.flow_batch`.
+      stderr — not failed. So too, under ``[driver].wave_mode = "none"``, a bundle held before
+      it was built because a prerequisite's accepted work has not merged into its base, every
+      cause a wait for that merge (#844, ``"unmerged"``): the human merges, then re-runs; a
+      cause that is not such a wait (a prerequisite with no PR on record, one whose state or
+      base cannot be read) leaves it PLANNED with no hold, so 1. 3 lets a script or CI job
+      tell that run from a clean one without parsing stderr. ``holds`` is the collector
+      ``_flow`` passes to :func:`flow.flow_ids` / :func:`flow.flow_batch`.
     - **0** — every bundle reached a successful terminal and nothing was held.
 
     An EMPTY map — nothing was asked for, or nothing driven — is 0: a no-op is not a
@@ -749,7 +761,7 @@ def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
     because stopping for the human who just typed the command is the intended end of that
     run, not a failure. A multi-id set keeps the batch rule (rc 0 iff all COMPLETE/RESOLVED).
     """
-    held_unbuilt = {k for k, why in (holds or {}).items() if why == _BASE_HOLD}
+    held_unbuilt = {k for k, why in (holds or {}).items() if why in _UNBUILT_HOLDS}
     if not all(s in ok or k in held_unbuilt for k, s in results.items()):
         return 1
     if holds and any(why in _FAILED_REASONS for why in holds.values()):
@@ -1071,8 +1083,8 @@ def _status(cfg: Config, issue_id: str | None) -> int:
 def _waves(cfg: Config, ids: list[str]) -> int:
     """Print the computed dependency-wave plan for a batch — deterministic, no build
     (#wave-model). With no ids, schedules every in-flight briefed bundle. An unschedulable
-    graph (cycle / unresolved dep, or under ``wave_mode = "none"`` any dependency edge on a
-    bundle it would schedule, #927) is reported, not run."""
+    graph (cycle / unresolved dep, or under ``wave_mode = "none"`` an edge whose prerequisite
+    can never land on the base of a bundle it would schedule, #844) is reported, not run."""
     if ids:
         # The explicit-id branch applies the SAME terminal filter as the no-id scan
         # (#302 review rounds 3/9): `pdca flow <id>` skips a terminal bundle, so the

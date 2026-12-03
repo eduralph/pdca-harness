@@ -875,25 +875,31 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   the branch its parent published, read from the parent's `publish.json`, also
   once the parent is archived to `completed/`, unless a wave's `stack-base`
   marker applies to it: in stack or merge mode one recorded in the bundle puts
-  its PR on the real base. Under `"none"` no marker applies, and the check also
-  takes a PR on the real base when the bundle has a `stack-base` marker at all,
-  whatever it holds (a branch, nothing, bytes that cannot be read, a directory),
-  so the PR a stack-mode run opened before the switch still counts. When no
-  record of the parent names a branch, that base is not known: the bundle is
-  held, saying so, and the step is to publish the parent first (under
-  `"none"`, the edge refusal publish gives first, with its way out). A
-  bundle the fold already held for pushing no branch keeps that one hold and
-  its one line. The hold line names the cause and the step, most often
+  its PR on the real base. Under `"none"` no marker applies and no `Stacks on`
+  chains (#844): the target is the brief's own base, whatever `stack-base`
+  marker the bundle has, so the PR a stack-mode run opened on the real base
+  before the switch still counts. A PR a stack-mode publish chained onto a
+  `Stacks on` parent's branch does not: the bundle is held, and its line warns,
+  from the record alone, that while that PR is open `pdca publish <id>` moves
+  its branch (it force-pushes the bundle's branch cut from the base) and opens
+  a second PR into the base. Close that PR first, or retarget it to the base,
+  which publish then records instead of opening a second one. `pdca publish
+  <id>` prints the same warning, and goes on. When no record of the parent
+  names a branch, that base is not known: the bundle is held, saying so, and
+  the step is to publish the parent first (never under `"none"`, where the
+  parent's branch is not read). A bundle the fold already held for pushing no
+  branch keeps that one hold and its one line. The hold line names the cause
+  and the step, most often
   `pdca publish <id>`, with what publish needs first where the files show it
   would refuse the bundle as it stands: an archived `Stacks on` parent moved
   back out of `completed/` (publish chains a PR only onto an active parent's
   branch); in merge mode, which opens no PR against another bundle's branch,
   stack mode or no `Stacks on` (or, for a target base another bundle
-  published, the shared base); in none mode, for a brief that declares a
-  dependency edge, `"stack"` or `"merge"` and a rebuild there, or dropping the
-  edge, and for a target base that is a branch another bundle's record names,
-  the shared base, or `Depends on` that bundle and stack mode; for an `Onto
-  branch`, an open PR on that branch.
+  published, the shared base); in none mode, for a brief with an edge that can
+  never land on its base, giving the prerequisite the brief's target or
+  dropping the edge, then a rebuild, and for a target base that is a branch
+  another bundle's record names, the shared base, or `Depends on` that bundle
+  and stack mode; for an `Onto branch`, an open PR on that branch.
   The check never asks the host, so a record that names no PR may still be on
   an open PR: one opened by hand, or an earlier attempt's PR still open on the
   same branch, for which `gh pr create` opens no second one. The line says so,
@@ -901,9 +907,12 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   Under `"none"`, publish records that PR itself when `gh pr create` fails and
   one `gh pr list` lookup finds exactly one open PR from the branch's owner
   into the bundle's base; the hand step stays for every other outcome and in
-  the other modes. In merge mode, a bundle whose record names no PR, in a wave
-  that is not the last, still stops that wave's merge, and the run exits 1, as
-  before.
+  the other modes. The same record is what a `"none"` dependent waits on: a
+  prerequisite whose work merged through a PR its record does not name fails
+  the dependent's run, holding nothing, until that PR's URL is in its
+  `publish.json`, with no patch digest of an earlier publish left in it (#844,
+  below). In merge mode, a bundle whose record names no PR, in a wave that is
+  not the last, still stops that wave's merge, and the run exits 1, as before.
 
   The check is also what a re-run does with a finished id. The same
   `pdca flow <ids>` checks each id it skips as COMPLETE in the same way (and
@@ -1276,25 +1285,68 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   on that partner's work. A `stack-base` file an earlier stack-mode run left in
   a bundle moves no base and raises nothing, whatever it holds: the Do worktree,
   the verifier's `$PDCA_VERIFY_BASE` (the brief's base is exported instead),
-  drift and publish all use `<base_remote>/<base>` (or a hand-declared `Stacks
-  on` parent's branch), and the run neither rewrites nor removes the file.
-  Because nothing puts a prerequisite's unmerged work under its dependent, a
-  bundle the run would build may declare no `Depends on`, `Depends on (merged)`
-  or `Stacks on`, whatever the edge names: a bundle of the batch, a finished or
-  archived one, a split child the run would adopt, one that does not exist, or
-  one in a cycle. `pdca flow <ids>` exits 2 before building anything, naming the
-  bundle, the edge and the ways out (use `"stack"` or `"merge"` for that batch,
-  or drop the edge once the prerequisite has merged); this refusal comes before
-  the checks for an unresolvable edge or a cycle, so its ways out are the ones
-  shown. A named id the run does not build, one already finished or with no
-  brief, is skipped as in any mode, its edges unread. The `--from-csv` sweep
-  and split adoption hold such a bundle with the same reason alone, and
-  `pdca waves` prints it after `unschedulable:` and exits 1. Publish itself
-  refuses a brief that declares such an edge, through `pdca publish <id>` and
-  the flow alike, before any git step and before the `Onto branch` hand-off, so
-  an edge that reaches publish anyway (an iterate-plan applied mid-run, whose
-  bundle is rebuilt in the same wave, or a bundle published by hand) puts
-  nothing on the host. An accepted bundle whose PR was not opened (its texts
+  drift and publish all use `<base_remote>/<base>`, and the run neither
+  rewrites nor removes the file.
+  Nothing puts a prerequisite's unmerged work under its dependent, so a
+  dependent waits for the human to merge it (#844). `Depends on`, `Depends on
+  (merged)` and `Stacks on` all mean the same here, in the batch or out of it:
+  the dependent is built only once its prerequisite's accepted work has merged
+  into the dependent's own target base. A `Stacks on` bundle is cut from and
+  opened against its own base, never its parent's branch. Before each wave the
+  run judges every prerequisite of each bundle it is about to build, once, from
+  the briefs and records as they stand: it must be COMPLETE; its `publish.json`
+  must pass the no-PR check above (a PR on record for the patch it has now, on
+  the target its brief gives now); that PR must read MERGED; and
+  `<base_remote>/<base>`, fetched then, must have its merge commit or its head,
+  so a merge, squash or rebase merge all count. A finished close/no-fix ships
+  nothing and holds nobody. When every cause that stops the dependent is a
+  wait for a merge (the PR is open; it is closed; it merged but the fetched base
+  does not have it; or the prerequisite is itself held this way by the run, so
+  a chain is held link by link), the dependent is held before it is built: it
+  stays as it was, one stderr line per prerequisite names the PR and the step
+  (merge it, or for a closed one reopen and merge it, or land the work and drop
+  the edge), and the run exits 3. Merge, then re-run. Any other cause fails the
+  run (exit 1) and holds nothing, with its own line: a prerequisite with no PR
+  on record for that base (publish it first with `pdca publish <id>`, or, for
+  work that merged through a PR the record does not name, put that PR's URL in
+  its `publish.json` as `pr_url`, with `base`, and delete any `patch_digest` or
+  `merge_eligible_patch` it has, since a digest of another patch fails the
+  check, or drop the edge); a PR state, `patch.diff`, brief or fetched base
+  that cannot be read; or a prerequisite that is not COMPLETE for another
+  reason (its build failed, it was not accepted, it was itself stopped by a
+  failure, it has no bundle). A dependent with no usable target of its own
+  keeps the rule it has in every mode: a plain `Depends on` or `Stacks on`
+  prerequisite is ready once COMPLETE, and a `Depends on (merged)` one once its
+  PR merged into any branch. An edge that can never land on the dependent's
+  base is refused instead, from the briefs alone: the prerequisite's brief
+  targets another repo or branch or declares `Onto branch`, a `Depends on
+  (merged)` prerequisite names no usable target, a prerequisite with a patch
+  has a brief that cannot be read, or the dependent declares `Onto branch`
+  itself while the prerequisite has work to land on its base. The dependent's
+  own `Onto branch` refuses no edge to a prerequisite with nothing to land: a
+  finished close/no-fix, or a plain `Depends on` or `Stacks on` one with no
+  usable target, which is ready (nothing of it could reach the base). `pdca
+  flow <ids>` exits 2 before building anything, naming the bundle,
+  the edge, why, and the ways out (give the prerequisite the dependent's
+  target, or drop the edge once that work is on the base). An edge to a bundle
+  outside the batch is not resolved up front in this mode, so one not COMPLETE,
+  or an id with no bundle, is named "not ready" at its wave and the rest of the
+  batch runs; a cycle inside the batch is refused (exit 2) as in every mode. A
+  named id the run does not build, one already finished or with no brief, is
+  skipped as in any mode, its edges unread. The `--from-csv` sweep and split
+  adoption hold a can-never-land bundle with the same reason, and `pdca waves`
+  prints it after `unschedulable:` and exits 1. Publish itself refuses such an
+  edge, through `pdca publish <id>` and the flow alike, before any git step and
+  before the `Onto branch` hand-off, so one that reaches publish anyway (an
+  iterate-plan applied mid-run, a bundle published by hand) puts nothing on the
+  host. A dry run (`--no-publish`, or a stub publisher) asks no host and holds
+  nothing: a COMPLETE prerequisite counts as ready there, while an edge that
+  can never land is still refused. Two gaps are accepted, both left to issue
+  #1026: `pdca publish <id>` by hand asks no host, so it publishes a dependent
+  whose prerequisite has not merged; and a dependent a dry run built and
+  accepted without that merge is not judged again: a later run holds it on no
+  PR (below), with `pdca publish <id>` as the step, which does not wait for the
+  merge either. An accepted bundle whose PR was not opened (its texts
   failed, its publish failed or was refused, or opening the PR failed) is held
   on no PR (exit 3) until `pdca publish <id>` opens it; for one publish
   refuses, the hold line gives the refusal and its way out. An `Onto branch`
