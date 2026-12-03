@@ -36,6 +36,16 @@ _SHIM = """\
 exec "{gh}" "$@"
 """
 
+# Every shim directory shim_env has put on a PATH in this process (issue #950). On a claude
+# leaf's PATH, `leaves.sandbox_path` lets only these stay ahead of the leaf sandbox's bwrap
+# copy. A directory that merely has a shim-like name is not the guard, so it gets no such place.
+_SHIM_DIRS: set[str] = set()
+
+
+def shim_dirs() -> frozenset[str]:
+    """The shim directories :func:`shim_env` has made in this process (a snapshot)."""
+    return frozenset(_SHIM_DIRS)
+
 
 def shim_env(cfg: Config, env: dict | None) -> dict:
     """``env`` with a guarded ``gh`` first on ``PATH`` (see module docstring).
@@ -56,4 +66,5 @@ def shim_env(cfg: Config, env: dict | None) -> dict:
     shim.chmod(0o755)
     base_path = out.get("PATH", os.environ.get("PATH", ""))
     out["PATH"] = f"{shim_dir}{os.pathsep}{base_path}" if base_path else str(shim_dir)
+    _SHIM_DIRS.add(str(shim_dir))
     return out

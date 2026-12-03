@@ -597,6 +597,105 @@ def _leaf_env(env: dict | None,
     return {**_inherited_env(drop), **(env or {})} if env or drop else None
 
 
+# Where `scripts/install-leaf-sandbox.sh` puts its copy of `bwrap` (issue #950), and the
+# system `bwrap` it copies. On a host that restricts unprivileged user namespaces (Ubuntu ≥
+# 24.04's AppArmor `bwrap-userns-restrict`), the stock /usr/bin/bwrap cannot create the NESTED
+# namespace Claude Code's seccomp helper needs, so the leaf sandbox cannot start. The installer
+# gives this one copy an AppArmor profile granting `userns` and nothing else, and keeps it alone
+# in this directory, so putting the directory first on PATH shadows no other command.
+SANDBOX_BIN_DIR = Path("/usr/local/lib/pdca-harness/sandbox-bin")
+SYSTEM_BWRAP = Path("/usr/bin/bwrap")
+
+
+def _root_owned_unwritable(path: Path, *, is_dir: bool) -> bool:
+    """``path`` exists as the expected kind and is not a symlink, is owned by uid 0 and is
+    neither group- nor other-writable. Any error ⇒ False: an unprovable path is not trusted."""
+    if os.path.islink(path):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    kind_ok = stat.S_ISDIR(st.st_mode) if is_dir else stat.S_ISREG(st.st_mode)
+    return kind_ok and st.st_uid == 0 and not (st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _same_bytes(a: Path, b: Path) -> bool:
+    """``a`` and ``b`` are both regular files with the same bytes. Any error ⇒ False."""
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+        if not (stat.S_ISREG(sa.st_mode) and stat.S_ISREG(sb.st_mode)) \
+                or sa.st_size != sb.st_size:
+            return False
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+def sandbox_bin_dir() -> Path | None:
+    """:data:`SANDBOX_BIN_DIR` when it may go on a claude leaf's ``PATH``, else None. Fail
+    closed: what this cannot show is not trusted. It may when
+
+    * it and its ``bwrap`` are owned by uid 0, neither is group- or other-writable, and neither
+      is a symlink: a directory on PATH that anyone else can write lets them plant any command
+      a leaf runs (the installer refuses the same layouts);
+    * it holds ``bwrap`` and nothing else: anything more would shadow that name further down
+      PATH for every command the leaf runs;
+    * this process can execute that ``bwrap``: a PATH lookup skips one it cannot, so the leaf
+      would run the next ``bwrap`` on PATH while the directory claimed to supply it;
+    * that ``bwrap`` has the same bytes as :data:`SYSTEM_BWRAP`, the file it is a copy of. A
+      copy that a bubblewrap upgrade or removal left behind, because the refresh could not
+      replace or remove it, is stale and is not used."""
+    d = SANDBOX_BIN_DIR
+    bwrap = d / "bwrap"
+    if not (_root_owned_unwritable(d, is_dir=True)
+            and _root_owned_unwritable(bwrap, is_dir=False)):
+        return None
+    try:
+        alone = os.listdir(d) == ["bwrap"]
+    except OSError:
+        return None
+    if not (alone and os.access(bwrap, os.X_OK)):
+        return None
+    return d if _same_bytes(bwrap, SYSTEM_BWRAP) else None
+
+
+def sandbox_path(path: str) -> str:
+    """``path`` (a ``PATH`` value) as a claude leaf gets it: a trusted :func:`sandbox_bin_dir`
+    goes first, whether or not the rest of ``path`` has a ``bwrap`` of its own, so the leaf runs
+    that copy. Only the ``gh`` guard shim directories that :func:`guard.shim_env` put at the head
+    stay ahead of it, because they must keep answering for ``gh``. An untrusted copy leaves
+    ``path`` unchanged. ``pdca doctor`` looks up the leaf sandbox's dependencies, and the
+    ``bwrap`` it probes, on this same value, so it reports on what the leaf runs."""
+    d = sandbox_bin_dir()
+    if d is None:
+        return path
+    parts = [p for p in path.split(os.pathsep) if p != str(d)] if path else []
+    shims = guard.shim_dirs()
+    i = 0
+    while i < len(parts) and parts[i] in shims:
+        i += 1
+    parts.insert(i, str(d))
+    return os.pathsep.join(parts)
+
+
+def _with_sandbox_bin(run_env: dict[str, str] | None,
+                      profile: families.FamilyProfile) -> dict[str, str] | None:
+    """``run_env`` with :func:`sandbox_path` applied to its ``PATH``, for a family whose
+    sandbox is Claude Code's (``settings_scope_argv``) only (issue #950). A copy, never the
+    input mutated (the :func:`guard.shim_env` rule). ``run_env`` comes back as given (None
+    stays None) when the rule does not apply, the copy is not trusted, or the env has no
+    ``PATH`` to extend: a ``drop_env`` that names it is respected, not undone."""
+    if not profile.settings_scope_argv:
+        return run_env
+    base = os.environ if run_env is None else run_env
+    old = base.get("PATH")
+    if old is None:
+        return run_env
+    new = sandbox_path(old)
+    return run_env if new == old else {**base, "PATH": new}
+
+
 def _invoke(
     leaf: LeafConfig,
     workdir: Path,
@@ -669,7 +768,9 @@ def _invoke(
     cap = _memory_cap_prefix(leaf, cfg)
     argv = cap + argv
     prompt = prompt_prefix + prompt
-    run_env = _leaf_env(env, drop_env)
+    # The leaf sandbox's bwrap copy (#950): one PATH rule for the interactive and headless
+    # spawns below.
+    run_env = _with_sandbox_bin(_leaf_env(env, drop_env), profile)
     if leaf.interactive:
         # The seed may be spilled to a file when it would blow the OS single-argument
         # limit (#313). `finally` so a non-zero exit or a raising spawn still cleans up;
