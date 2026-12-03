@@ -886,9 +886,9 @@ argv = []
 # Empty (the default) ⇒ no exemptions; the leaf is fully sandboxed and a Docker-backed leg
 # will skip and defer to a human (today's behaviour).
 #
-# BOTH sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`,
-# documented next. They are independent opt-ins, but TOML forbids declaring the same table
-# twice, so uncomment the header ONCE and put both keys under it.
+# ALL the sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`
+# and `posture_reason`, documented next. They are independent, but TOML forbids declaring the
+# same table twice, so uncomment the header ONCE and put every key you use under it.
 
 # `network_access` — the CODEX-shaped grant, and the only way a codex leaf reaches Docker.
 #
@@ -915,13 +915,24 @@ argv = []
 # false (the default) ⇒ the codex leaf's network stays closed; a Docker-backed leg skips and
 # defers to a human (today's behaviour).
 #
-# ONE table, BOTH keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
+# `posture_reason` — WHY you accept a reviewer sandbox weaker than the harness's own (#917).
+# `{{ cli_name }} doctor` gives each command-mode reviewer, advisory and plan advisory a
+# "reviewer sandbox posture" row, judged as the run spawns it. A leaf the harness does not
+# confine (codex, gemini, an argv shape docs 05 does not list), or one either key above widens,
+# is a REQUIRED failure there until this records why; the row is then a WARN quoting it, which
+# `doctor --strict` still fails on. One reason for the whole instance. A leaf the harness will
+# not spawn stays required whatever it says, and so does a claude plan advisory while the flow's
+# environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs 05). A non-string or blank value
+# counts as absent.
+#
+# ONE table, ALL its keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
 # makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver
 # will not start at all (PR #292 review). Also note `network_access` must be the UNQUOTED
 # boolean `true`; a quoted "true"/"false" is rejected and the grant stays closed.
 # [leaves.sandbox]
 # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
 # network_access = true                                                                    # codex
+# posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor
 
 # Doctor rows (`{{ cli_name }} doctor`) — optional. The doctor derives its main checks from
 # this file (every command leaf's CLI + auth, gh, bundle root, notes_cmd); declare

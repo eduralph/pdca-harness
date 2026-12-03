@@ -969,9 +969,11 @@ Code's seccomp helper needs a capability inside a *nested* namespace, so every
 sandboxed Bash call fails with `apply-seccomp: write /proc/self/setgroups …
 Permission denied`. A local AppArmor override cannot loosen that `deny`.
 
-`pdca doctor` reports it before a run. Under `== leaf sandbox ==` it looks up
-`bwrap` and `socat` on the `PATH` a claude leaf gets, the installed copy below
-included. On Linux, with a `bwrap` there, the REQUIRED row `nested user
+`pdca doctor` reports it before a run. It prints `== leaf sandbox ==` for
+every claude Check leaf the harness confines, whether or not `[leaves.sandbox]`
+sets anything, and for a claude plan reviewer. There it looks up `bwrap` and
+`socat` on the `PATH` a claude leaf gets, the installed copy below included.
+On Linux, with a `bwrap` there, the REQUIRED row `nested user
 namespaces (bwrap)` runs `<bwrap> --ro-bind / / --dev /dev --proc /proc
 --unshare-user unshare --user --map-root-user true` with the `bwrap` that leaf
 would run. `MISSING` names the fix:
@@ -1240,6 +1242,34 @@ So they are deliberately **separate keys**. `unsandboxed_commands` promises
 keep, since it frees the network for every command the leaf writes. Naming a
 command therefore never implies the network grant; you opt into each
 explicitly.
+
+**`pdca doctor` shows each leaf's posture before a run.** Under
+`== reviewer sandbox posture ==` it prints one
+`reviewer sandbox posture (<role>)` row per command-mode reviewer,
+`[[leaves.advisory]]` and `[[leaves.plan_advisory]]` leaf, judged the way the
+run will spawn it. `OK` means the leaf is confined to
+[the seeded policy](#the-seeded-policy-denies-credential-reads), with its
+named-minimum deny and its credential variables unset, and nothing widens it:
+a claude Check leaf with no `unsandboxed_commands`, or a claude plan reviewer.
+Your domain grants (`allowedDomains`, `allowLocalBinding`) do not count
+against it. Anything weaker is a REQUIRED `MISSING` that names what is weaker:
+either row of the table above, or a codex, gemini or other leaf the harness
+does not confine, which has no read deny at all. If you accept that, record
+why, once for the instance:
+
+```toml
+[leaves.sandbox]
+posture_reason = "Docker conformance gate needs the socket; see ADR-0007"
+```
+
+The row is then a `WARN` quoting your reason, and `pdca doctor --strict` still
+fails on it: a recorded reason accepts a weaker sandbox, it does not make it
+OK. A non-string or blank `posture_reason` counts as absent, with a `config:`
+line on stderr. A leaf the harness will not spawn stays `MISSING` whatever
+the reason says. So does a claude plan reviewer while the flow's environment
+sets `CLAUDE_CODE_RESTRICTED` or `NODE_OPTIONS`, the two variables that refuse
+a Check leaf ([the trust boundary](#the-leaf-sandbox)): the plan runner still
+spawns it, and its seed does not hold there. Unset the variable for the flow.
 
 Both are moot against a **root-owned** daemon, mind: anything that can talk to
 that socket can start a container with `-v /:/host`, so the filesystem
