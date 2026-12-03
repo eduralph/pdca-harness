@@ -397,10 +397,16 @@ config:
   and revert need it);
 - the bundle root writable, and free space where the harness cuts worktrees;
 - the tracker `notes_cmd`'s tool resolvable;
-- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a bounded
-  `[leaves.sandbox]` exemption will be seeded — REQUIRED, because a sandbox
-  that cannot start does not fail, it silently does not confine. Both are
-  looked up on the `PATH` a claude leaf gets, which puts the
+- one `reviewer sandbox posture (<role>)` row per command-mode reviewer,
+  advisory and plan advisory, judged as the run will spawn it: `OK` when the
+  harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
+  naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
+  records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
+- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
+  a sandbox that must start — every claude Check leaf the harness confines, a
+  claude plan reviewer, a bounded `[leaves.sandbox]` exemption — REQUIRED,
+  because without them that sandbox cannot start and the leaf refuses to run.
+  Both are looked up on the `PATH` a claude leaf gets, which puts the
   `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
   with a `bwrap` there, the same section adds `nested user namespaces
   (bwrap)`, REQUIRED: whether the `bwrap` a claude leaf resolves on its `PATH`
