@@ -219,19 +219,27 @@ def publish(
               "aborting", file=sys.stderr)
         return 1
 
-    # None mode's edge refusal (#927) — files only, before any git step and before the `Onto
-    # branch` hand-off and the `Stacks on` refusal below, so it covers an `Onto branch` bundle
-    # too and its message is the one shown. Under `[driver].wave_mode = "none"` nothing puts a
-    # prerequisite's unmerged work under its dependent, so a brief that declares a dependency
-    # edge is never published there: the flow refuses one before it builds it
-    # (`waves.none_edges`), and this catches one that reaches publish anyway (an iterate-plan
-    # applied mid-run, a bundle published by hand). The flow's no-PR hold reads the same
-    # refusal (:func:`none_base_refusal`).
+    # None mode's edge refusal (#844) — files only, before any git step and before the `Onto
+    # branch` hand-off, so it covers an `Onto branch` bundle too and its message is the one
+    # shown. Under `[driver].wave_mode = "none"` a dependent waits for its prerequisite's PR to
+    # merge into its own base, so an edge no merge could ever release (`waves.never_land`) is
+    # never published there: the flow refuses one before it builds it, and this catches one
+    # that reaches publish anyway (an edge added mid-run, a bundle published by hand). An edge
+    # whose prerequisite could land is not refused, whatever its PR's state: publish asks no
+    # host (a hand publish does not wait for that merge). The flow's no-PR hold reads the
+    # same refusal (:func:`none_base_refusal`).
     if cfg.wave_mode == "none":
         refusal = _none_edge_refusal(cfg, d)
         if refusal:
             print(refusal, file=sys.stderr)
             return 1
+        # A PR a stack-mode publish chained onto a `Stacks on` parent's branch (#844): this
+        # publish moves its branch while it is open, so say so before any git step. A warning,
+        # not a refusal: the files cannot show whether that PR is still open.
+        moved = stacked_pr_warning(cfg, d, _publish_record(d))
+        if moved:
+            print(f"publish: warning — {moved} Publish asks no host, so it cannot tell whether "
+                  "that PR is open, and goes on.", file=sys.stderr)
 
     # Stack mode (issue #54): the brief names an existing PR's head branch — contribute a
     # commit onto it instead of a new PR. The shared spine above (guard, target, artifacts,
@@ -247,12 +255,14 @@ def publish(
     # appends a commit to one existing PR. The base is derived from the prereq's publish.json
     # (never hand-written — it doesn't exist at Plan time). A wave's recorded stack base wins,
     # as in :func:`_stack_base_branch`, where the marker decision applies one
-    # (:func:`applied_stack_base`, #927: never under `[driver].wave_mode = "none"`).
+    # (:func:`applied_stack_base`, #927: never under `[driver].wave_mode = "none"`). Under
+    # that mode no `Stacks on` chains either (:func:`_stack_parents`, #844): the PR is cut from
+    # and opened against the target base.
     marker = applied_stack_base(cfg, d)
     wave_base = marker.branch()
     wave_tip = marker.tip()
     stack_branch = wave_base or _stacks_on_branch(cfg, d)
-    if brief.stacks_on(d / "brief.md") and not stack_branch:
+    if _stack_parents(cfg, d) and not stack_branch:
         print(f"publish: {d.name} `Stacks on` a prereq with no published branch yet — the "
               "prereq must publish first (the flow schedules this).", file=sys.stderr)
         return 1
@@ -313,8 +323,9 @@ def publish(
             return 1
     # None mode's base guard (#927), the same shape, on the same records as route 2: a target
     # base that is a branch another bundle published builds on that bundle's work, which
-    # `[driver].wave_mode = "none"` puts under no bundle (it refuses every declared edge,
-    # `waves.none_edges`). Matched by the branch name alone (:func:`_none_base_refusal`).
+    # `[driver].wave_mode = "none"` puts under no bundle (a declared edge waits for the merge
+    # into the dependent's base, #844). Matched by the branch name alone
+    # (:func:`_none_base_refusal`).
     if cfg.wave_mode == "none":
         refusal = _none_base_refusal(cfg, d, base)
         if refusal:
@@ -946,9 +957,9 @@ def _stack_base_branch(cfg: Config, d: Path) -> str | None:
     the legacy single-chain ``Stacks on:`` (#123) parent branch from its publish.json, for a
     brief that still hand-declares a stack (also its own-repo ``gh --base``). None when
     neither applies (or the legacy prereq hasn't published yet). The marker is the one the
-    marker decision applies (:func:`applied_stack_base`, #927): none under ``[driver].wave_mode
-    = "none"``, so there the Do worktree and drift, which read this, use the target base or
-    the ``Stacks on`` parent's branch."""
+    marker decision applies (:func:`applied_stack_base`, #927), and the ``Stacks on`` parent
+    one that chains (:func:`_stack_parents`): neither under ``[driver].wave_mode = "none"``
+    (#844), so there the Do worktree and drift, which read this, use the target base."""
     return applied_stack_base(cfg, d).branch() or _stacks_on_branch(cfg, d)
 
 
@@ -992,11 +1003,22 @@ def cut_base(cfg: Config, d: Path) -> tuple[str, str] | None:
     marker = applied_stack_base(cfg, d)   # the marker publish applies (#927)
     wave_base = marker.branch()
     stack_branch = wave_base or _stacks_on_branch(cfg, d)
-    if brief.stacks_on(d / "brief.md") and not stack_branch:
+    if _stack_parents(cfg, d) and not stack_branch:
         return None
     ref, _tip = _checkout_base(cfg, base, wave_base=wave_base,
                                wave_tip=marker.tip(), stack_branch=stack_branch)
     return ("origin" if stack_branch else cfg.base_remote), ref
+
+
+def _stack_parents(cfg: Config, d: Path) -> list[str]:
+    """The legacy ``Stacks on:`` (#123) parents ``d``'s brief chains its PR onto, or ``[]``:
+    the one rule every reader of a ``Stacks on`` chain takes (publish's cut and ``--base``,
+    :func:`cut_base`, :func:`pr_target`, the Do worktree and drift through
+    :func:`_stack_base_branch`, the flow's no-PR step). Under ``[driver].wave_mode = "none"``
+    none (#844): there ``Stacks on`` means what ``Depends on`` means, a prerequisite whose PR
+    must merge into ``d``'s own base before ``d`` is built (``flow._runnable``), so ``d`` is
+    cut from and opened against that base, as any other bundle."""
+    return [] if cfg.wave_mode == "none" else brief.stacks_on(d / "brief.md")
 
 
 def _stacks_on_branch(cfg: Config, d: Path, *, archived: bool = False) -> str | None:
@@ -1005,8 +1027,9 @@ def _stacks_on_branch(cfg: Config, d: Path, *, archived: bool = False) -> str | 
     be active (``waves.check_dep_graph`` keeps an archived-only one rejected), so publish
     chains a PR onto no other. ``archived`` reads an archived parent's record too
     (``cfg.find_bundle``, #171): the branch an earlier publish chained ``d``'s PR onto, which
-    archiving the parent does not move (:func:`pr_target`, #926)."""
-    parents = brief.stacks_on(d / "brief.md")
+    archiving the parent does not move (:func:`pr_target`, #926). None under
+    ``[driver].wave_mode = "none"``, where nothing chains (:func:`_stack_parents`, #844)."""
+    parents = _stack_parents(cfg, d)
     if not parents:
         return None
     rec = _publish_record((cfg.find_bundle if archived else cfg.bundle)(parents[0]))
@@ -1035,11 +1058,12 @@ def pr_target(cfg: Config, d: Path, *,
     The marker is the one publish applies (:func:`applied_stack_base`, #927), read only for an
     own-repo ``Stacks on`` brief, the one kind it can change. Under ``"stack"`` and ``"merge"``
     that is the marker as recorded (merge mode refuses a marker's branch as the base, #411, so
-    no record has one); under ``"none"`` it is none. ``recorded`` gives the target an existing
-    marker path gives instead (:func:`stack_base_recorded`, the file never opened, so it
-    never raises on the marker). The flow's no-PR check takes it as a second target under
-    ``"none"`` only (``flow._no_pr``): a PR an earlier stack-mode run opened against the real
-    base for a bundle it stacked still counts once the mode is ``"none"``."""
+    no record has one). ``recorded`` gives the target an existing marker path gives instead
+    (:func:`stack_base_recorded`, the file never opened, so it never raises on the marker).
+    Under ``"none"`` no ``Stacks on`` chains (:func:`_stack_parents`, #844), so such a brief
+    is ``"new-pr"`` against its own base, whatever its marker and with ``recorded`` too: the
+    base publish opens its PR against there, and the one its dependents wait for its merge
+    into (``flow._runnable``)."""
     repo_spec, base, _slug = _resolve_target(d)
     if not repo_spec or not base:
         return None
@@ -1047,7 +1071,7 @@ def pr_target(cfg: Config, d: Path, *,
     onto = brief.onto_branch(bp)
     if onto is not None:
         return "stacked", repo_spec, f"{onto[0]}/{onto[1]}"
-    if brief.stacks_on(bp) and cfg.base_remote == "origin" and not (
+    if _stack_parents(cfg, d) and cfg.base_remote == "origin" and not (
             stack_base_recorded(d) if recorded else applied_stack_base(cfg, d).branch()):
         return "stacked-pr", repo_spec, _stacks_on_branch(cfg, d, archived=True)
     return "new-pr", repo_spec, base
@@ -1153,10 +1177,10 @@ def _none_base_refusal(cfg: Config, d: Path, base: str) -> str:
     """Why ``[driver].wave_mode = "none"`` refuses to publish ``d`` against its target base
     ``base``, or "" (#927): ``base`` is a branch another bundle's publish record names
     (:func:`_branch_producer`). Such a brief builds on that bundle's unmerged work without
-    declaring it, and none mode puts no bundle's work under another (a bundle the flow builds
-    may declare no edge, ``waves.none_edges``), so the way out names ``Depends on`` and stack
-    mode, not merge mode's text. Only the brief's own base is judged: a hand-declared
-    ``Stacks on`` parent's branch is read as in every mode."""
+    declaring it, and none mode puts no bundle's work under another (a declared edge waits
+    for the prerequisite's merge into the dependent's base, #844), so the way out names
+    ``Depends on`` and stack mode, not merge mode's text. Only the brief's own base is
+    judged: no ``Stacks on`` parent's branch is one there (:func:`_stack_parents`)."""
     producer = _branch_producer(cfg, d, base)
     if not producer:
         return ""
@@ -1169,21 +1193,22 @@ def _none_base_refusal(cfg: Config, d: Path, base: str) -> str:
 
 
 def _none_edge_refusal(cfg: Config, d: Path) -> str:
-    """Why ``[driver].wave_mode = "none"`` refuses to publish ``d`` at all, or "" (#927): its
-    brief declares a dependency edge (``Depends on``, ``Depends on (merged)``, ``Stacks on``;
-    ``waves.none_edges``, the parse the scheduler uses in every mode), whatever the edge names,
-    a prerequisite already merged included. Nothing in that mode puts a prerequisite's
-    unmerged work under its dependent, so the way out is a mode that does, and a rebuild
-    there: the bundle was not built on that work. From the brief only."""
-    edges = waves.none_edges(cfg, [d]).get(d.name)
-    if not edges:
+    """Why ``[driver].wave_mode = "none"`` refuses to publish ``d`` at all, or "" (#844): an
+    edge of its brief (``Depends on``, ``Depends on (merged)``, ``Stacks on``) whose
+    prerequisite can never land on ``d``'s base (``waves.never_land``, the judgement the flow
+    refuses a run on before it builds anything). From the briefs only, never the host or a
+    record: an edge whose prerequisite could land is not refused, whatever its PR's state, so
+    a hand ``pdca publish <id>`` does not wait for that merge (the flow holds ``d`` before it
+    builds it, ``flow._runnable``). ``d`` was not built on that work, so the way out ends in a
+    rebuild once it is on the base, or in dropping the edge."""
+    never = waves.never_land(cfg, [d]).get(d.name)
+    if not never:
         return ""
     iid = d.name.removeprefix("issue_")
-    return (f"publish: {d.name} declares {', '.join(edges)}: {waves.NONE_WHY}. Set "
-            f'[driver].wave_mode = "stack" or "merge" and rebuild {d.name} there on its '
-            f"prerequisite (`pdca signoff {iid} --iterate-do`, then `pdca flow` with {iid} and "
-            f"its prerequisite), or drop the edge from the brief once the prerequisite has "
-            f"merged into {d.name}'s base.")
+    return (f"publish: {d.name} declares {'; '.join(never)}. No merge can put that work on "
+            f"{d.name}'s base, so wave_mode = \"none\" does not publish it. Ways out: "
+            f"{waves.NEVER_LAND_WAYS_OUT}; then rebuild {d.name} once that work is on its base "
+            f"(`pdca signoff {iid} --iterate-do`).")
 
 
 def none_base_refusal(cfg: Config, d: Path) -> str:
@@ -1205,6 +1230,46 @@ def none_base_refusal(cfg: Config, d: Path) -> str:
     if edge or brief.onto_branch(d / "brief.md") is not None:
         return edge
     return _none_base_refusal(cfg, d, base)
+
+
+def stacked_pr_warning(cfg: Config, d: Path, rec: object) -> str:
+    """What a publish of ``d`` under ``[driver].wave_mode = "none"`` does to the PR its record
+    ``rec`` names, when a stack-mode publish chained that PR onto a hand-declared ``Stacks on``
+    parent's branch (#123): a ``"stacked-pr"`` record into another base than ``d``'s target
+    base, from the branch publish pushes now. That mode chains nothing (:func:`_stack_parents`,
+    #844), so publish cuts that branch from the target base and force-pushes it, and while the
+    PR is open its diff against that other base is no longer ``d``'s change alone; then ``gh pr
+    create`` opens a second PR, into the target base. The text says so and gives the steps to
+    take first. A stack-mode wave's record (#593, ``"stacked-pr"`` on the real base) whose brief
+    now targets another base gets the same text, since the same push and second PR follow. ""
+    in any other case: another mode, no usable target, an ``Onto branch`` brief (its commit
+    goes onto another branch), a record of another kind, repo or branch, or one on the target
+    base (a stack-mode wave's, whose PR the push updates and #928 records).
+
+    From the files alone, never the host, so whether that PR is still open is not known here:
+    the flow's no-PR hold (``flow._no_pr``, on its one snapshot of the record) and
+    :func:`publish` both give it as a warning. Never raises: a brief or record that cannot be
+    read gives no warning. ``flow._no_pr`` names either one itself, and :func:`publish` has
+    read the brief before it asks and needs no record of its own to publish."""
+    if cfg.wave_mode != "none" or not isinstance(rec, dict) or rec.get("mode") != "stacked-pr":
+        return ""
+    url, old, branch = rec.get("pr_url"), rec.get("base"), rec.get("branch")
+    if not all(isinstance(v, str) and v for v in (url, old, branch)):
+        return ""
+    try:
+        repo_spec, base, slug = _resolve_target(d)
+        if (not (repo_spec and base) or old == base or rec.get("repo", repo_spec) != repo_spec
+                or brief.onto_branch(d / "brief.md") is not None
+                or branch != _branch_name(cfg, d, slug)):
+            return ""
+    except Exception:  # noqa: BLE001 — the warning's wording never fails its caller
+        return ""
+    return (f"If {url} (the PR from {branch} into {old} that its publish record names) is still "
+            f"open, `pdca publish {d.name.removeprefix('issue_')}` moves that PR's branch: it "
+            f"force-pushes {branch}, cut from {base}, so that PR's diff against {old} is no "
+            f"longer {d.name}'s change alone, and it opens a second PR, into {base}. Close that "
+            f"PR first, or retarget it to {base} (`gh pr edit {url} --base {base}`), which "
+            f"publish then records instead of opening a second one.")
 
 
 def _branch_producer(cfg: Config, d: Path, branch: str) -> str:

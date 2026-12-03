@@ -142,10 +142,17 @@ overflow = 0
 #       integration line is created or pushed, nothing is folded, readied or merged, and a
 #       `stack-base` file an earlier stack-mode run left moves no base (it is left as it is).
 #       Waves still order the builds: of a `Conflicts with` pair the later one is built on
-#       the plain base. A bundle the run would build that declares `Depends on`, `Depends on
-#       (merged)` or `Stacks on` is refused before anything is built (use "stack" or
-#       "merge" for that batch), and publish refuses such a brief too, so an edge added
-#       mid-run pushes nothing. A target base that is a branch another bundle's publish
+#       the plain base. `Depends on`, `Depends on (merged)` and `Stacks on` all mean the
+#       same here: the dependent is built only once its prerequisite's PR has merged into
+#       the dependent's own target base and that base, as fetched, has the merge. Until
+#       then the run holds the dependent before building it (exit 3) and names the PR to
+#       merge: merge it, then re-run. A prerequisite with no PR on record for that base, or
+#       whose PR state or base cannot be read, fails the run instead (exit 1). An edge that
+#       can never land on the dependent's base (the prerequisite targets another repo or
+#       branch or declares `Onto branch`, or the dependent declares `Onto branch` while the
+#       prerequisite has work to land there) is refused before anything is built (exit 2),
+#       and publish refuses it too. A dry run (`--no-publish`, or a stub publisher) asks no
+#       host and holds nothing. A target base that is a branch another bundle's publish
 #       record names is refused at publish. `Onto branch` (with no edge) and `Merges with`
 #       behave as under "stack".
 wave_mode = "stack"
