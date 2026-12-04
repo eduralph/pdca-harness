@@ -42,9 +42,12 @@ MODES = ("clean", "remove", "off")
 
 
 def _git(repo: Path, *args: str) -> int:
-    """Run ``git -C repo args`` quietly; return the exit code (no raise)."""
-    return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True).returncode
+    """Run ``git -C repo args`` quietly, through ``worktree._git``: with no hook, no
+    fsmonitor and ``repo`` as the work tree (#1029). A lane is the tree a builder wrote, and
+    its ``clean`` / ``reset --hard`` would otherwise run what the builder planted under a
+    relative ``core.hooksPath`` or ``core.fsmonitor``, as the driver, or clean whatever
+    directory a planted ``core.worktree`` names. Returns the exit code (no raise)."""
+    return worktree._git(repo, *args)
 
 
 def target_checkouts(cfg: Config, bundles: list[Path] | None = None) -> list[Path]:
@@ -104,8 +107,8 @@ def _registered_worktree(primary: Path, wt: Path) -> bool:
     link into a tree the harness must never touch."""
     if wt.is_symlink():
         return False
-    proc = subprocess.run(["git", "-C", str(primary), "worktree", "list", "--porcelain"],
-                          capture_output=True, text=True)
+    proc = subprocess.run(["git", *worktree._NO_HOOKS, "-C", str(primary), "worktree", "list",
+                           "--porcelain"], capture_output=True, text=True)
     if proc.returncode != 0:
         return False
     registered = {line[len("worktree "):].strip()

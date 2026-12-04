@@ -41,8 +41,16 @@ def _no_backoff():
     return mock.patch.object(leaves, "time", clock)
 
 
-def _cfg(root: Path) -> Config:
-    return Config(
+#: Since #1029 the builder never edits the instance root: with no worktree it edits the
+#: brief's target checkout, here a plain directory BESIDE the instance, and a brief that names
+#: no target is refused before launch.
+BRIEF = "- **Slug:** e\n- **Repo + branch target:** org/repo @ main\n"
+
+
+def _cfg(tmp: Path) -> Config:
+    root = tmp / "instance"
+    (tmp / "target").mkdir(exist_ok=True)
+    cfg = Config(
         root=root,
         bundle_root=root / "results",
         process_dir=root / "process",
@@ -55,6 +63,8 @@ def _cfg(root: Path) -> Config:
         reviewer=LeafConfig(mode="stub", family="codex"),
         worktree=False,          # edit in place — keep the slice free of git
     )
+    cfg.repo_checkouts = {"org/repo": str(tmp / "target")}
+    return cfg
 
 
 class BuildErrorLog(unittest.TestCase):
@@ -63,7 +73,7 @@ class BuildErrorLog(unittest.TestCase):
         self.cfg = _cfg(self.tmp)
         self.d = self.cfg.bundle("ERR")
         self.d.mkdir(parents=True)
-        (self.d / "brief.md").write_text("- **Slug:** e\n", encoding="utf-8")
+        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -187,7 +197,7 @@ class StreamlessFamiliesAreDiagnosableToo(unittest.TestCase):
         self.cfg = _cfg(self.tmp)
         self.d = self.cfg.bundle("ERR")
         self.d.mkdir(parents=True)
-        (self.d / "brief.md").write_text("- **Slug:** e\n", encoding="utf-8")
+        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
