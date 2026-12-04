@@ -147,13 +147,19 @@ class DoBuildWiring(unittest.TestCase):
         builder_sh.chmod(0o755)
         cfg = _cfg(self.tmp)
         cfg.builder = LeafConfig(mode="command", family="generic", argv=[str(builder_sh)])
-        cfg.worktree = False  # no target checkout in this test; run in cfg.root
+        # No worktree: the builder runs in the brief's target checkout, a plain directory
+        # outside the instance — never in cfg.root (#1029).
+        cfg.worktree = False
+        target = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, target, ignore_errors=True)
+        cfg.repo_checkouts = {"org/repo": str(target)}
         d = cfg.bundle("GUARD")
         d.mkdir(parents=True)
-        (d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
+        (d / "brief.md").write_text("- **Slug:** s\n- **Repo + branch target:** org/repo @ main\n",
+                                    encoding="utf-8")
         from pdca_harness import leaves
         leaves.do_build(d, cfg)
-        probe = (self.tmp / "guard-probe.txt").read_text(encoding="utf-8")
+        probe = (target / "guard-probe.txt").read_text(encoding="utf-8")
         self.assertIn("ready-rc=2", probe)   # STOP discipline enforced
         self.assertIn("draft-rc=0", probe)   # legitimate draft-PR path intact
         gh_log = self.marker.read_text(encoding="utf-8") if self.marker.exists() else ""
