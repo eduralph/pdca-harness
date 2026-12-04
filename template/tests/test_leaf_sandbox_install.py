@@ -1080,13 +1080,25 @@ class LaunchPath(unittest.TestCase):
 
 class DoctorNestedUserns(unittest.TestCase):
     _CLAUDE_REVIEWER = 'mode = "command"\nfamily = "claude"\nargv = ["claude", "-p"]\n'
-    _EXEMPTION = '[leaves.sandbox]\nunsandboxed_commands = ["cargo xtask conformance"]\n'
+    # An exemption with no recorded reason is a REQUIRED reviewer sandbox posture row of its own
+    # (#917). With one it is a WARN, which is not required, so the nested user namespace row is
+    # the one row here that can make the run fail.
+    _EXEMPTION = ('[leaves.sandbox]\nunsandboxed_commands = ["cargo xtask conformance"]\n'
+                  'posture_reason = "cargo xtask conformance needs the Docker socket"\n')
     _ROW = "nested user namespaces"
     _BWRAP_ROW = "bwrap (bubblewrap"
+    # A confined claude leaf is REFUSED while either is set (`leaves._REFUSED_ENV`), and a refused
+    # leaf has no sandbox to start, so doctor prints none of the rows these cells read (#917).
+    # The host's environment must not decide that, as in test_doctor.SandboxDeps.
+    _REFUSED_ENV = ("NODE_OPTIONS", "CLAUDE_CODE_RESTRICTED")
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items()
+                                           if k not in self._REFUSED_ENV}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         (self.tmp / "pdca.toml").write_text(
             '[project]\ndefault_branch = "main"\n[leaves.builder]\nmode = "stub"\n'
             '[leaves.reviewer]\n' + self._CLAUDE_REVIEWER + self._EXEMPTION,

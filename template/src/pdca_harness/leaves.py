@@ -1362,11 +1362,13 @@ def _format_leaf_attempt(exc: Exception, attempt: int) -> str:
 # never granted (:func:`_plan_fallback_target` refuses exactly that). So there are TWO
 # grants, and which one a call site may use is a property of its ROLE:
 #
-#   :func:`_bundle_grant` — sign-off (single/batch), Act, publish. Strictly the
+#   :func:`_bundle_grant` — sign-off (single/batch), Act. Strictly the
 #       checkouts the bundles THIS session is about resolve to. A session that HAS a
 #       bundle whose checkout does not resolve admits nothing; it must never widen to
 #       the instance's other, unrelated targets — that is over-admission for a session
-#       that already knows what it is about.
+#       that already knows what it is about. (Publish resolves its checkout by the same
+#       rule, but is admitted to a no-remote copy of it or to nothing, never the
+#       checkout itself: :func:`run_publish`, issue #932.)
 #   :func:`_plan_grant`   — Plan (single/batch) ONLY. The same resolution, falling back
 #       to the instance's KNOWN targets when nothing resolves — which pre-brief is the
 #       normal case, and is the whole of the question "what may the planner read before
@@ -1454,8 +1456,9 @@ def _grant_argv(dirs: list[Path], profile: families.FamilyProfile) -> list[str]:
 
 def _bundle_grant(bundles: list[Path], cfg: Config,
                   profile: families.FamilyProfile) -> list[str]:
-    """Admission for a session that is ABOUT bundles — sign-off (single/batch), Act,
-    publish: exactly what those bundles' briefs resolve to, and nothing else.
+    """Admission for a session that is ABOUT bundles — sign-off (single/batch), Act:
+    exactly what those bundles' briefs resolve to, and nothing else. (The publisher is
+    about a bundle too, but is admitted to a no-remote copy, :func:`run_publish`.)
 
     No fallback, deliberately: when this session's own bundle names a repo that is not
     checked out here, the honest grant is none. Widening to the instance's other targets
@@ -2526,10 +2529,18 @@ def do_build(d: Path, cfg: Config) -> None:
     # cfg.builder.mode would run a command variant as a stub (or vice versa) (#134).
     n = attempt_no(d)
     builder = select_builder(d, cfg, n)  # escalate-on-iterate (#135); difficulty (#134)
+    target = None
     if builder.mode == "command":
         # The hold (#976) comes before ANY of Do: a refused Do clears no log, counts no
         # attempt and launches nothing, so it writes no record but its one stderr line.
         _hold_before_do(d)
+        # So do (#1029) a brief that names no target checkout, one that holds the instance or
+        # — with no lane to come — one the builder may not edit in place, and a git redirect
+        # left in the target's metadata: refused before `worktree.ensure` runs any git. The
+        # lane's own state is checked once the lane lock is held (`_do_build_command`): until
+        # then, whoever holds that lock may be part-way through making it.
+        target = _target_checkout(d, cfg)
+        _git_hold_before_do(d, cfg, target, lane=False)
     # Clear a stale tail from a prior attempt before EITHER backend runs — an iterate-do
     # archives it with its attempt, but a rebuild that didn't archive (a resumed run, a
     # backend switched to stub) would otherwise leave a log at the top level that describes
@@ -2554,7 +2565,7 @@ def do_build(d: Path, cfg: Config) -> None:
         # out-of-band gate read can never reconstruct the lane under the builder's feet
         # (it fails closed "lane busy" instead). Blocking: Do waits out a transient gate.
         with worktree.lane_lock(d, cfg, wait=True):
-            _do_build_command(d, cfg, builder, n, run=run)
+            _do_build_command(d, cfg, builder, n, run=run, target=target)
     except Exception as exc:  # noqa: BLE001 — capture, then re-raise for the caller
         try:
             # The log was cleared above, so one that exists now was written during THIS Do
@@ -3045,11 +3056,14 @@ def _copy_in_left_unsafe(d: Path, before: dict[str, tuple], owned: list[str],
     return ("once copy-in was done, " + "; ".join(said)) if said else None
 
 
-def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]) -> bool:
+def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str], *,
+              refuse_with: str = "") -> bool:
     """After a builder exited 0: take in its Do-owned outputs, or refuse (#976). True once
     they are in; False when it staged no ``patch.diff``: then nothing is copied in, as
     notes or a test alone would sit in a PLANNED bundle with no copy in the next Do's
-    output directory, and that Do would refuse over them.
+    output directory, and that Do would refuse over them. ``refuse_with`` (#1029) is a
+    reason found outside the bundle — a git redirect — to copy nothing in: what the builder
+    planted in the bundle is still taken out first.
 
     What the builder planted or wrote straight into the bundle is taken back out. Nothing
     is copied in, and Do raises with ONE line naming everything found, while a Check or
@@ -3083,6 +3097,9 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
             or any(n not in replaced for n in removed)):
         raise _refuse(d, _planted_line(d, "exited", audit.held, removed, stuck,
                                        audit.changed, stale))
+    if refuse_with:
+        raise _refuse(d, f"{refuse_with}. Nothing was copied in; the builder's output stays in "
+                         f"{json.dumps(str(staging))}.")
     if no_patch:
         print(f"leaves: {d.name} — the builder exited 0 but left no patch.diff in its "
               f"output directory {staging}, which is kept; nothing was copied in and the "
@@ -3187,8 +3204,868 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
     print(f"leaves: {d.name} — next: {advice}", file=sys.stderr)
 
 
+# ----------------------------------------------------------------------------
+# The tree the builder edits, and the git files that say where its repository is (#1029, of
+# #977). The builder edits the lane worktree or, with no worktree by design, the brief's
+# target checkout outside the instance — never the instance root, and never the operator's
+# checkout when a worktree was expected and could not be made. A lane's git metadata lives
+# under the PRIMARY checkout's `.git` (`worktree._wt_dir`, `worktree.ensure`), outside every
+# sandbox, and the driver runs git there next: what tells git where a repository is gets
+# checked before Do, recorded before launch, and checked and put back once the builder stops.
+# ----------------------------------------------------------------------------
+#: Families with a sandbox mechanism the harness configures or reads. Every other one —
+#: ``generic``, ``other``, an unknown name — runs with none, and each Do says so once.
+_SANDBOX_FAMILIES = frozenset({"claude", "codex", "gemini"})
+#: The files of a linked worktree's git dir (``<common>/worktrees/<name>/``) that say where
+#: the repository is (``commondir``), where the worktree is (``gitdir``, which ``git worktree
+#: prune`` reads) or what git applies there (``config.worktree``).
+_GIT_LINK_FILES = ("commondir", "gitdir", "config.worktree")
+#: What ``git worktree add`` writes into a new git dir's ``commondir``.
+_COMMONDIR = b"../..\n"
+#: How much of a git link file is read: git writes a few bytes there, so a larger one is
+#: not git's, and is never read whole (a sparse 1 TB ``gitdir`` must not exhaust memory).
+_LINK_READ_MAX = 4096
+#: How much of a ``config.worktree`` is read, for the same reason: a settings file is larger
+#: than a link file, so its cap is too.
+_CONFIG_READ_MAX = 1 << 16
+#: Why a symbolic link on what git follows to a repository stops Do.
+_GIT_LINKED = ("symbolic link(s) on a path git follows to find a repository and its "
+               "settings: git never makes one there nor writes a path through one, the driver "
+               "checks those paths without following a link, and links there are not "
+               "supported. A link you made yourself (a worktree added through a linked "
+               "directory): re-create that worktree from its real path with `git worktree "
+               "add`; a link the builder made: remove it")
+#: A git config section header, alone on its line but for a comment: ``[name]`` or
+#: ``[name "subsection"]``. Git also takes a setting after the header on the same line; such
+#: a line matches nothing here, so a file holding one is never read past
+#: (:func:`_config_lines`).
+_CONFIG_HEADER = re.compile(
+    rb'\[(?P<name>[A-Za-z0-9.-]+)(?P<sub>[ \t]+"(?:[^"\\]|\\.)*")?\][ \t]*(?:[;#].*)?')
+#: A git config setting line: a key, then ``= value`` or nothing (a boolean true).
+_CONFIG_KEY = re.compile(rb"(?P<key>[A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=(?P<value>.*))?")
+#: The settings ``git sparse-checkout`` writes into a ``config.worktree``.
+_SPARSE_KEYS = frozenset({(b"core", b"sparsecheckout"), (b"core", b"sparsecheckoutcone"),
+                          (b"index", b"sparse")})
+#: A value git reads as boolean true.
+_CONFIG_TRUE = re.compile(rb"[ \t]*(?:true|yes|on|1)[ \t]*(?:[;#].*)?", re.IGNORECASE)
+#: A config value git reads exactly as written, but for the blanks around it: no quote,
+#: backslash or comment character in it. Any other value is never taken apart here.
+_CONFIG_PLAIN = re.compile(rb'[ \t]*(?P<value>[^ \t"\\;#](?:[^"\\;#]*[^ \t"\\;#])?)[ \t]*')
+
+
+def _plain(p: Path) -> list[Path]:
+    """``p`` absolute with no ``.`` or ``..`` left in it, in both its spellings: as written
+    with them taken out, and as the kernel reads it (its real path). They differ when a link
+    comes before a ``..``, and both are kept. ``Path.is_relative_to`` is lexical, so a path
+    is never compared with its ``..`` still in it (``root/../bundles`` is not in ``root``)."""
+    return [Path(s) for s in dict.fromkeys((os.path.abspath(p), os.path.realpath(p)))]
+
+
+def _inside(p: Path, parent: Path) -> bool:
+    """True if ``p`` is ``parent`` or lies under it, in either spelling of either path."""
+    return any(a == b or a.is_relative_to(b) for a in _plain(p) for b in _plain(parent))
+
+
+def _fenced(d: Path, cfg: Config) -> list[tuple[str, Path]]:
+    """What the tree a builder edits may not hold, each with its name for a refusal line: the
+    instance root, the bundle root wherever it is configured, this bundle, and the Do output
+    base, which holds every Do's output directory (another lane's copy-in reads it)."""
+    return [("instance root", Path(cfg.root)), ("bundle root", Path(cfg.bundle_root)),
+            ("bundle", d), ("Do output directories", _output_base(cfg))]
+
+
+def _lane_expected(d: Path, cfg: Config) -> bool:
+    """Whether Do is to run in a lane worktree: isolation is on and the target is a
+    worktree-capable git checkout (``worktree._target``, which runs no git)."""
+    return bool(cfg.worktree) and worktree._target(d, cfg) is not None
+
+
+def _in_place_target(d: Path, cfg: Config, target: Path) -> Path:
+    """``target`` as the tree a builder edits in place, with no worktree by design — or
+    :class:`DoRefused`: it must be an existing directory, git checkout or not, that neither
+    lies inside nor holds what :func:`_fenced` names."""
+    if not target.is_dir():
+        raise _refuse(d, f"the brief's target checkout {json.dumps(str(target))} is no "
+                         "directory here, so the builder has no tree to edit outside the "
+                         "instance; it was not started. Clone the target there (or map it in "
+                         "[publisher.checkouts]), or fix the brief's `Repo + branch target`, "
+                         "then re-run.")
+    for label, protected in _fenced(d, cfg):
+        if _inside(target, protected) or _inside(protected, target):
+            where = "lies inside" if _inside(target, protected) else "holds"
+            raise _refuse(d, f"the brief's target checkout {json.dumps(str(target))} {where} "
+                             f"the {label} {json.dumps(str(protected))}, and with no worktree "
+                             "the builder edits that checkout in place; it was not started. "
+                             "Clone the target outside the instance (or map it in "
+                             "[publisher.checkouts]), then re-run.")
+    return target
+
+
+def _target_checkout(d: Path, cfg: Config) -> Path:
+    """The brief's target checkout (``publish._checkout_path``), read before Do writes
+    anything or ``worktree.ensure`` runs any git — or :class:`DoRefused`. A brief with no
+    ``Repo + branch target`` names no tree outside the instance to edit; a checkout that holds
+    the instance (an instance inside the repository it works on) would hand a builder the
+    instance with it, and the driver's git on that checkout (publish's stash, an
+    ``update-ref``) rewrites the instance's files. With no lane to come, the checkout is the
+    tree the builder edits, so it is held to :func:`_in_place_target` here already."""
+    from . import publish  # lazy: publish imports leaves, avoid an import cycle
+    try:
+        repo_spec, _base, _slug = publish._resolve_target(d)
+    except Exception as exc:  # noqa: BLE001 — an unreadable target is no target
+        raise _refuse(d, f"the brief's `Repo + branch target` could not be read "
+                         f"({json.dumps(str(exc))}); the builder was not started. Fix it, then "
+                         "re-run.") from exc
+    if not repo_spec:
+        raise _refuse(d, "the brief names no `Repo + branch target`, so the builder has no "
+                         "tree to edit outside the instance, and it never edits the instance "
+                         "root; it was not started. Add a `Repo + branch target` to the brief, "
+                         "then re-run.")
+    target = publish._checkout_path(cfg, repo_spec)
+    for label, protected in _fenced(d, cfg):
+        if _inside(protected, target):
+            raise _refuse(d, f"the {label} {json.dumps(str(protected))} lies inside the target "
+                             f"checkout {json.dumps(str(target))}, which the builder would "
+                             "edit and the driver runs git on; it was not started. Move the "
+                             "instance (and its .pdca-do directory beside it) out of the target "
+                             "checkout, then re-run.")
+    if not _lane_expected(d, cfg):
+        _in_place_target(d, cfg, target)
+    return target
+
+
+def _builder_edit_root(d: Path, cfg: Config, wt: Path | None, target: Path) -> Path:
+    """The tree the builder edits: the lane worktree ``wt``, or with no worktree by design the
+    brief's ``target`` checkout — or :class:`DoRefused` before launch.
+
+    By design means ``cfg.worktree`` is off, or the target is no worktree-capable git checkout
+    (``worktree._target`` is None): then the target is held to :func:`_in_place_target`, as
+    :func:`_target_checkout` held it before Do wrote anything. A worktree-capable target with
+    isolation on and no worktree means isolation FAILED (``worktree.ensure`` could not reset,
+    clean or add the lane, or raised): Do never falls back to the operator's checkout (#235),
+    whatever the family."""
+    if wt is not None:
+        for label, protected in _fenced(d, cfg):
+            if _inside(protected, wt):
+                raise _refuse(d, f"the {label} {json.dumps(str(protected))} lies inside the "
+                                 f"worktree {json.dumps(str(wt))} the builder would edit; it "
+                                 "was not started. Move the instance out of it, then re-run.")
+        return Path(wt)
+    if _lane_expected(d, cfg):
+        raise _refuse(d, f"worktree isolation is on and {json.dumps(str(target))} is a git "
+                         "checkout, but `worktree.ensure` made no worktree for this Do (the "
+                         "worktree failure is on the `worktree:` line above), and Do never "
+                         "falls back to editing the operator's checkout; the builder was not "
+                         "started. Fix the worktree failure, then re-run.")
+    return _in_place_target(d, cfg, target)
+
+
+def _unconfined_why(profile: families.FamilyProfile) -> str:
+    """Why no sandbox bounds this builder, or ``""``: a family with no sandbox mechanism the
+    harness configures or reads (not one of :data:`_SANDBOX_FAMILIES`)."""
+    if profile.name in _SANDBOX_FAMILIES:
+        return ""
+    return (f"the '{profile.name}' family has no sandbox the harness configures or can see "
+            "in its argv")
+
+
+def _link_state(p: Path, cap: int = _LINK_READ_MAX) -> bytes | str | None:
+    """What ``p`` reads as: its bytes, ``None`` when absent, or ``"?"`` when it is no regular
+    file (git follows a link; nothing git writes there is one), is larger than ``cap``, or
+    cannot be read. From ONE descriptor opened without following a link, read no further
+    than ``cap`` (:data:`_LINK_READ_MAX`; :data:`_CONFIG_READ_MAX` for a
+    ``config.worktree``). A host with no ``O_NOFOLLOW`` (Windows) gets the same guarantee
+    another way: the path is looked at first without following a link, and the descriptor
+    must then be that same regular file, so a link put there in between reads ``"?"`` too.
+    Never raises."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        seen = None if nofollow else os.lstat(p)
+        if seen is not None and not stat.S_ISREG(seen.st_mode):
+            return "?"
+        fd = os.open(p, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001 — a link (ELOOP), a NUL in a path: not git's file
+        return "?"
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > cap
+                or (seen is not None
+                    and (st.st_dev, st.st_ino) != (seen.st_dev, seen.st_ino))):
+            return "?"
+        data = os.read(fd, cap + 1)
+        return data if len(data) <= cap else "?"
+    except Exception:  # noqa: BLE001 — never raises
+        return "?"
+    finally:
+        os.close(fd)
+
+
+def _read_max(name: str) -> int:
+    """The read cap of the git file ``name`` (:func:`_link_state`)."""
+    return _CONFIG_READ_MAX if name == "config.worktree" else _LINK_READ_MAX
+
+
+def _lstat_id(p: Path) -> tuple | None:
+    """Which file ``p`` is and how it stood (device, inode, type, size, mtime), read without
+    following a link; ``None`` when it cannot be read. What a ``"?"`` from :func:`_link_state`
+    is compared by: its content is never read."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+
+
+def _plantable(p: Path) -> bool:
+    """Whether a builder could have made the link ``p``: the directory it is in is this
+    user's, or writable by it. A link in a directory that is neither (macOS's ``/var`` and
+    ``/tmp`` in a root-owned ``/``) was made by whoever owns that directory, never by a
+    builder running as this user, so it is followed, not reported. Where that cannot be told
+    — the directory cannot be read, or the host has no POSIX owner to compare with (Windows
+    has no ``os.geteuid``) — every link counts as one a builder could have made, so it is
+    reported, never followed. Never raises."""
+    geteuid = getattr(os, "geteuid", None)
+    try:
+        st = os.lstat(p.parent)
+        return geteuid is None or st.st_uid == geteuid() or os.access(p.parent, os.W_OK)
+    except Exception:  # noqa: BLE001 — unknowable: reported, never followed
+        return True
+
+
+def _is_link(p: Path, links: list[Path]) -> bool:
+    """True when ``p`` is a symbolic link a builder could have made (added to ``links``)."""
+    if os.path.islink(p) and _plantable(p):
+        links.append(p)
+        return True
+    return False
+
+
+def _walk(base: Path, text: bytes | str | None, links: list[Path]) -> Path | None:
+    """Where the path in a git link file's ``text`` leads, read as git reads it (trailing
+    CR/LF dropped, relative to ``base``) and worked out one component at a time WITHOUT
+    following a link a builder could have made (:func:`_plantable`). None when ``text`` is
+    no path, or when such a component is a link: that one is added to ``links``."""
+    if not isinstance(text, bytes):
+        return None
+    try:
+        parts = Path(os.fsdecode(text.rstrip(b"\r\n"))).parts
+    except Exception:  # noqa: BLE001 — not a path
+        return None
+    if not parts:
+        return None
+    here = base
+    for part in parts:
+        here = here.parent if part == ".." else here / part
+        if _is_link(here, links):
+            return None
+    return here
+
+
+def _worktree_entries(common: Path) -> list[os.DirEntry]:
+    """The entries of ``<common>/worktrees``, by name; none when it is absent or a link.
+    Raises ``OSError`` when it is there but cannot be listed: every check decides on this
+    listing, so what it cannot see is never read as "nothing there"."""
+    wts = common / "worktrees"
+    if os.path.islink(wts):
+        return []
+    try:
+        with os.scandir(wts) as entries:
+            return sorted(entries, key=lambda e: e.name)
+    except FileNotFoundError:
+        return []
+
+
+def _git_symlinks(common: Path, entries: list[os.DirEntry]) -> list[Path]:
+    """The links a builder could have made on what git follows from ``common`` to a
+    repository and its settings, found without following one: the common dir's ``commondir``,
+    ``worktrees/`` and each of its ``entries``, an entry's :data:`_GIT_LINK_FILES`, and the
+    paths its ``commondir`` and ``gitdir`` name and the ``.git`` file there names back. An
+    error is raised, never taken for "no link there": a scan that stopped part-way would
+    otherwise pass as a full one."""
+    links: list[Path] = []
+    for p in (common / "commondir", common / "worktrees"):
+        _is_link(p, links)
+    _walk(common, _link_state(common / "commondir"), links)
+    for p in (Path(e.path) for e in entries):
+        if _is_link(p, links) or not os.path.isdir(p):
+            continue
+        for name in _GIT_LINK_FILES:
+            _is_link(p / name, links)
+        _walk(p, _link_state(p / "commondir"), links)
+        dotgit = _walk(p, _link_state(p / "gitdir"), links)
+        body = _link_state(dotgit) if dotgit is not None else None
+        if isinstance(body, bytes) and body.startswith(b"gitdir: "):
+            _walk(dotgit.parent, body[8:], links)
+    return list(dict.fromkeys(links))
+
+
+def _static_common(primary: Path, links: list[Path]) -> Path | None:
+    """The common git dir of checkout ``primary``, worked out from the files alone — no git
+    is run, since git follows exactly what this is checking. ``.git`` a directory: that one;
+    a ``gitdir:`` file: the git dir it names, or that dir's own ``commondir`` target. None
+    when it cannot tell; a link a builder could have made on the way goes into ``links``."""
+    dotgit = Path(primary) / ".git"
+    if _is_link(dotgit, links):
+        return None
+    try:
+        mode = os.lstat(dotgit).st_mode
+    except OSError:
+        return None
+    if stat.S_ISDIR(mode):
+        return dotgit
+    body = _link_state(dotgit)
+    if not (isinstance(body, bytes) and body.startswith(b"gitdir: ")):
+        return None
+    git_dir = _walk(dotgit.parent, body[8:], links)
+    if git_dir is None:
+        return None
+    pointed = _link_state(git_dir / "commondir")
+    return git_dir if pointed is None else _walk(git_dir, pointed, links)
+
+
+def _same(a: Path | None, b: Path | None) -> bool:
+    """Whether ``a`` and ``b`` both exist and are the same file or directory. Never raises."""
+    if a is None or b is None:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
+def _backlink(entry: Path, gitdir: bytes | str | None) -> str:
+    """How the ``gitdir`` of linked worktree git dir ``entry`` stands, given what
+    :func:`_link_state` read there — where ``git worktree list`` / ``prune`` / ``remove`` look
+    for that worktree:
+
+    * ``"back"`` — it names a ``.git`` file that names ``entry`` back: git's own state;
+    * ``"gone"`` — it is missing, or names nothing that exists: the worktree is deleted
+      (``git worktree remove`` deletes the tree before its git dir; ``git worktree prune``
+      drops such a git dir), or ``git worktree add`` has written ``gitdir`` and not yet the
+      tree's ``.git``;
+    * ``"astray"`` — anything else: no small regular file, a link a builder could have made
+      on the way (:func:`_walk`), or an existing file or directory that does not name
+      ``entry`` back. Git never leaves one."""
+    if gitdir is None:
+        return "gone"
+    dotgit = _walk(entry, gitdir, [])
+    if dotgit is None:
+        return "astray"
+    if not os.path.lexists(dotgit):
+        return "gone"
+    body = _link_state(dotgit)
+    back = (_walk(dotgit.parent, body[8:], [])
+            if isinstance(body, bytes) and body.startswith(b"gitdir: ") else None)
+    return "back" if _same(back, entry) else "astray"
+
+
+def _lane_git(wt: Path, common: Path, links: list[Path]) -> tuple[bool, Path | None]:
+    """The lane worktree ``wt``'s own git dir: ``(False, <dir>)`` when its ``.git`` file names
+    a git dir in ``<common>/worktrees`` whose ``gitdir`` names that same ``.git`` back, each
+    read without following a link a builder could have made (:func:`_walk`; one found goes
+    into ``links``). ``(False, None)`` for a lane not made yet, or an empty one:
+    ``worktree.ensure`` makes it. ``(True, None)`` — astray — when the ``.git`` would send git
+    anywhere else, or when the lane holds files but no ``.git``, which ``worktree.ensure`` can
+    neither reset nor make again."""
+    dotgit = wt / ".git"
+    if not os.path.lexists(dotgit):
+        try:
+            with os.scandir(wt) as entries:
+                return next(entries, None) is not None, None
+        except FileNotFoundError:
+            return False, None
+        except OSError:
+            return True, None
+    body = _link_state(dotgit)
+    entry = (_walk(wt, body[8:], links)
+             if isinstance(body, bytes) and body.startswith(b"gitdir: ") else None)
+    back = _walk(entry, _link_state(entry / "gitdir"), links) if entry is not None else None
+    if _same(entry.parent if entry is not None else None, common / "worktrees") \
+            and _same(back, dotgit):
+        return False, entry
+    return True, None
+
+
+def _config_lines(cw: bytes | str | None) -> list[tuple[bytes, bytes | None, bytes,
+                                                         bytes | None]] | None:
+    """The lines of git config file ``cw`` that set something, each stripped and read with
+    the section it is in, as ``(section, key, line, value)``: ``key`` is None for a header
+    line; ``section`` and ``key`` are lowercased, a subsection kept with its section
+    (``remote "origin"``); ``value`` is None for a key with no ``=``. Comments and blank lines
+    are left out; nothing is read for a file that is absent. None when ``cw`` is no bytes or
+    holds a line this does not know — a header with more after it, a value continued on the
+    next line, a setting before any header, anything that is no header, setting or comment
+    — so nothing a file sets is ever read past."""
+    if cw is None:
+        return []
+    if not isinstance(cw, bytes):
+        return None
+    out: list[tuple[bytes, bytes | None, bytes, bytes | None]] = []
+    section = None
+    for raw in cw.split(b"\n"):
+        line = raw.removesuffix(b"\r").strip()
+        if not line or line[:1] in (b"#", b";"):
+            continue
+        if line.endswith(b"\\"):
+            return None
+        if line[:1] == b"[":
+            if (m := _CONFIG_HEADER.fullmatch(line)) is None:
+                return None
+            section = m["name"].lower() + (b" " + m["sub"].strip() if m["sub"] else b"")
+            out.append((section, None, line, None))
+        elif section is not None and (m := _CONFIG_KEY.fullmatch(line)) is not None:
+            out.append((section, m["key"].lower(), line, m["value"]))
+        else:
+            return None
+    return out
+
+
+def _settings(cw: bytes | str | None, *, git_copy: bool = False) -> tuple[bytes, ...] | None:
+    """What git config file ``cw`` sets beyond sparse checkout's own keys
+    (:data:`_SPARSE_KEYS`): its header and setting lines in order, with those keys and every
+    header left with no setting under it taken out, so two files that differ only there read
+    the same. ``git_copy``: as ``git worktree add`` copies the ``config.worktree`` of the
+    checkout it runs in into a new worktree's git dir — ``core.worktree``, and a ``core.bare``
+    that is true, taken out. ``()`` for an absent file; None when :func:`_config_lines`
+    cannot read it."""
+    lines = _config_lines(cw)
+    if lines is None:
+        return None
+    kept: list[tuple[bool, bytes]] = []
+    for section, key, line, value in lines:
+        if key is not None and ((section, key) in _SPARSE_KEYS or (
+                git_copy and section == b"core"
+                and (key == b"worktree"
+                     or (key == b"bare" and (value is None or _CONFIG_TRUE.fullmatch(value)))))):
+            continue
+        kept.append((key is None, line))
+    return tuple(line for i, (header, line) in enumerate(kept)
+                 if not (header and (i + 1 == len(kept) or kept[i + 1][0])))
+
+
+def _inert(now: bytes | str | None, was: bytes | str | None,
+           copies: tuple[bytes, ...]) -> bool:
+    """Whether a ``config.worktree`` that reads ``now`` where it read ``was`` at launch adds no
+    setting git itself would not have put there (:func:`_settings`, sparse checkout's own keys
+    free to change): none at all, the same ones as at launch, or — for a git dir ``git
+    worktree add`` may have filled — those of one of ``copies`` as git copies it. ``copies``
+    are the ``config.worktree`` files of the worktrees ``git worktree add`` may run in, as
+    each read at launch, never as read after the builder ran: a builder could write the same
+    setting into two files."""
+    have = _settings(now)
+    return have is not None and (have == () or have == _settings(was) or any(
+        have == _settings(c, git_copy=True) for c in copies))
+
+
+def _moves_work_tree(cw: bytes | str | None, git_dir: Path, tree: Path) -> bool:
+    """Whether a ``config.worktree`` of git dir ``git_dir`` that reads ``cw``
+    (:func:`_link_state`) can send git's work tree anywhere but ``tree``: it holds a
+    ``core.worktree`` that does not lead to ``tree`` itself — read as git reads it, relative
+    to ``git_dir``, without following a link a builder could have made (:func:`_walk`) — or one
+    whose value is not plain (:data:`_CONFIG_PLAIN`), or it cannot be read as plain settings at
+    all (:func:`_config_lines`). What cannot be read is never taken for "no work tree set"."""
+    lines = _config_lines(cw)
+    if lines is None:
+        return True
+    for section, key, _line, value in lines:
+        if (section, key) == (b"core", b"worktree"):
+            plain = _CONFIG_PLAIN.fullmatch(value) if value is not None else None
+            if plain is None or not _same(_walk(git_dir, plain["value"], []), tree):
+                return True
+    return False
+
+
+def _commondir_ok(entry: Path, commondir: bytes | str | None, common: Path, *,
+                  missing_ok: bool) -> bool:
+    """Whether git dir ``entry``'s ``commondir``, read as ``commondir``, leads git to
+    ``common``: what ``git worktree add`` writes (:data:`_COMMONDIR`), or another spelling of
+    that same directory (an absolute path) reached without a link a builder could have made
+    (:func:`_walk`). A missing one passes when ``missing_ok``: another ``git worktree add`` or
+    ``remove`` under way."""
+    if commondir is None:
+        return missing_ok
+    return commondir == _COMMONDIR or _same(_walk(entry, commondir, []), common)
+
+
+def _read_entries(common: Path, entries: list[os.DirEntry], lane: Path | None,
+                  lane_wt: Path | None) -> tuple[
+        dict[Path, bytes | str | None], dict[Path, tuple | None], list[Path]]:
+    """Every git dir under ``<common>/worktrees`` (its listed ``entries``), read once by the
+    same rule for the hold before Do and the record at launch: what each
+    :data:`_GIT_LINK_FILES` file reads as (:func:`_link_state`; ``"?"`` for an entry that is no
+    directory, where git reads no file), the :func:`_lstat_id` of each file read as ``"?"``,
+    and the files that are not git's — a ``commondir`` that does not lead to ``common``
+    (:func:`_commondir_ok`), or a ``gitdir`` that is astray (:func:`_backlink`). A missing
+    ``commondir`` passes, except in ``lane``: the git dir of the lane worktree ``lane_wt``
+    whose git the driver runs next, which with none git reads as a repository itself, its own
+    config and hooks included, and whose ``config.worktree`` must send git's work tree
+    nowhere but ``lane_wt`` (:func:`_moves_work_tree`). A ``gitdir`` naming nothing that
+    exists passes too: git's own state for a deleted worktree, which ``git worktree prune``
+    clears."""
+    seen: dict[Path, bytes | str | None] = {}
+    ids: dict[Path, tuple | None] = {}
+    found: list[Path] = []
+    for entry in entries:
+        p = Path(entry.path)
+        if not entry.is_dir(follow_symlinks=False):
+            seen[p] = "?"  # a link there is reported by `_git_symlinks`
+            continue
+        for name in _GIT_LINK_FILES:
+            seen[p / name] = now = _link_state(p / name, _read_max(name))
+            if now == "?":
+                ids[p / name] = _lstat_id(p / name)
+        mine = _same(p, lane)
+        if not _commondir_ok(p, seen[p / "commondir"], common, missing_ok=not mine):
+            found.append(p / "commondir")
+        if _backlink(p, seen[p / "gitdir"]) == "astray":
+            found.append(p / "gitdir")
+        if mine and lane_wt is not None \
+                and _moves_work_tree(seen[p / "config.worktree"], p, Path(lane_wt)):
+            found.append(p / "config.worktree")
+    return seen, ids, found
+
+
+def _unlistable(d: Path, common: Path, exc: OSError, when: str) -> DoRefused:
+    return _refuse(d, f"{json.dumps(str(common / 'worktrees'))} cannot be listed "
+                      f"({json.dumps(str(exc))}), so the files there that say where each "
+                      "worktree's repository is could not be checked; the builder was not "
+                      f"started{when}. Make it readable, then re-run.")
+
+
+def _not_git_line(found: list[Path], when: str) -> str:
+    return (f"{json.dumps([str(p) for p in dict.fromkeys(found)])} would point git at another "
+            "repository's config and hooks or at another work tree, or is no file git wrote. "
+            f"The builder was not started{when}. To fix each: a `commondir` under "
+            "`worktrees/` — write `../..` into it, what `git worktree add` writes; a "
+            "`commondir` in the repository's own git dir — delete it, git never writes one "
+            "there; a `gitdir` — run `git worktree repair <that worktree>` from the main "
+            "checkout, or `git worktree prune` if that worktree is gone; the main checkout's "
+            "`config.worktree` (in the repository's own git dir) — take out a `core.worktree` "
+            "that names another directory (`git config --file <it> --unset-all "
+            "core.worktree`), and write plainly one that cannot be read as plain settings (a "
+            "setting on a header's line, a value continued on the next line, over 64 KiB); the "
+            "lane worktree's `.git` or `config.worktree` — remove the lane with `git worktree "
+            "remove --force <lane>` (or, if git no longer knows it, delete it and run `git "
+            "worktree prune`), and the next Do makes it again; a `.git` that cannot be read — "
+            "make it readable. Then re-run.")
+
+
+class _GitLinks(NamedTuple):
+    """The git links recorded before a builder starts (:func:`_scan_git`)."""
+    common: Path                              # the common dir
+    seen: dict[Path, bytes | str | None]      # what each recorded path read as then
+    #                                         # (:func:`_link_state`; ``"?"`` for a
+    #                                         # ``worktrees/`` entry that was no directory)
+    gitfile: Path | None = None               # the lane worktree's own ``.git`` file
+    ids: dict[Path, tuple | None] | None = None  # each ``"?"`` file's :func:`_lstat_id`
+    lane: Path | None = None                  # the git dir that ``.git`` names back
+
+
+def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+              when: str) -> _GitLinks | None:
+    """Read what tells git where the target checkout's repository is, by ONE rule for the
+    hold before Do and the record at launch, and return it — or :class:`DoRefused`. ``None``
+    for a target that is no git checkout. Runs no git: git follows exactly what this checks.
+
+    It refuses on a link a builder could have made on a path git follows
+    (:func:`_git_symlinks`), a ``commondir`` in the repository's own git dir (git never writes
+    one there), a git dir under ``worktrees/`` that is not git's — every one, whosever it is
+    (:func:`_read_entries`) —, a main checkout's ``config.worktree`` that can send the target
+    checkout's work tree elsewhere (:func:`_moves_work_tree`), a ``worktrees/`` that cannot be
+    listed (never read as empty), a ``.git`` it cannot follow, and a check that cannot finish
+    (never taken for a pass). ``lane_wt``, when given, is the lane worktree whose git the
+    driver runs next, checked as well: its ``.git`` must lead to its own git dir and back
+    (:func:`_lane_git`), and that git dir needs its ``commondir`` and a ``config.worktree``
+    that sends its work tree nowhere else. ``made``: ``worktree.ensure`` made that lane, so it
+    must have its ``.git``. ``when`` ends the "was not started" of a refusal line."""
+    if not os.path.lexists(target / ".git"):
+        return None  # no git checkout (or no checkout): no git metadata, and no lane git
+    links: list[Path] = []
+    found: list[Path] = []
+    gitfile = lane = common = None
+    try:
+        common = _static_common(target, links)
+        if common is not None:
+            try:
+                entries = _worktree_entries(common)
+            except OSError as exc:
+                raise _unlistable(d, common, exc, when) from exc
+            links += _git_symlinks(common, entries)
+            if os.path.lexists(common / "commondir"):
+                found.append(common / "commondir")
+            if lane_wt is not None:
+                # The lane `worktree.ensure` resets next: its `.git` names the git dir whose
+                # config that reset reads.
+                gitfile = Path(lane_wt) / ".git"
+                astray, lane = _lane_git(Path(lane_wt), common, links)
+                if astray or (made and lane is None):
+                    found.append(gitfile)
+            seen, ids, bad = _read_entries(common, entries, lane, lane_wt)
+            found += bad
+            # The main checkout's own settings: git reads them in the target checkout, and
+            # `git worktree add` run there copies them into the git dir it adds.
+            main = common / "config.worktree"
+            seen[main] = _link_state(main, _CONFIG_READ_MAX)
+            if seen[main] == "?":
+                ids[main] = _lstat_id(main)
+            if _moves_work_tree(seen[main], common, target):
+                found.append(main)
+            if gitfile is not None:
+                seen[gitfile] = _link_state(gitfile)
+    except DoRefused:
+        raise
+    except Exception as exc:  # noqa: BLE001 — a check that cannot finish refuses
+        raise _refuse(d, f"the git files of {json.dumps(str(target))} that say where each "
+                         "worktree's repository is could not all be checked "
+                         f"({json.dumps(repr(exc))}); the builder was not started{when}. Fix "
+                         "what the error names, then re-run.") from exc
+    if links:
+        raise _refuse(d, f"{json.dumps([str(p) for p in dict.fromkeys(links)])}: "
+                         f"{_GIT_LINKED}; then re-run. The builder was not started{when}.")
+    if common is None or found:  # no common dir worked out, with no link to blame: the .git
+        raise _refuse(d, _not_git_line(found or [target / ".git"], when))
+    return _GitLinks(common, seen, gitfile, ids, lane)
+
+
+def _git_hold_before_do(d: Path, cfg: Config, target: Path, *, lane: bool) -> None:
+    """Refuse to start Do — before ``worktree.ensure`` runs the first git command — while the
+    target's git metadata holds what would point the driver's own git elsewhere, or what git
+    never leaves there (:func:`_scan_git`). What the check after a builder could not put back
+    holds every later Do here until it is moved out.
+
+    :func:`do_build` makes it before Do writes anything, with ``lane`` False: the lane's own
+    state is left out then, since whoever holds the lane lock may be part-way through making
+    or removing it. :func:`_do_build_command` makes it again with ``lane`` True once that lock
+    is held, right before ``worktree.ensure``: the lane is checked then, and what the first
+    check read may have gone stale while Do waited for the lock."""
+    _scan_git(d, target, worktree._wt_dir(target) if lane and cfg.worktree else None,
+              made=False, when=" and the driver ran no git")
+
+
+def _git_links(d: Path, wt: Path | None, target: Path) -> _GitLinks | None:
+    """Record, just before the builder starts and after the last git the driver runs before
+    launch, what tells git where the edited tree's repository is — by the hold's own rule
+    (:func:`_scan_git`), with the lane ``worktree.ensure`` made — for the check once the
+    builder stops (:func:`_git_redirects`). ``None`` for a target that is no git checkout."""
+    return _scan_git(d, target, wt, made=True, when="")
+
+
+def _put_back(p: Path, want: bytes | None) -> bool:
+    """Make ``p`` read ``want`` again, or be gone when it is ``None``, whatever is there now
+    (a file, a link, a directory); True when done. Never raises. A file goes in by one
+    rename over what is there, so git never finds the path missing in between."""
+    tmp = p.with_name(f"{_COPY_IN_PREFIX}{os.urandom(6).hex()}")
+    try:
+        if want is not None:
+            with open(tmp, "xb") as out:
+                out.write(want)
+        if (want is None and os.path.lexists(p)) or (os.path.isdir(p)
+                                                     and not os.path.islink(p)):
+            aside = p.with_name(f"{_REMOVING_PREFIX}{os.urandom(8).hex()}")
+            os.rename(p, aside)
+            with contextlib.suppress(Exception):
+                if aside.is_dir() and not aside.is_symlink():
+                    shutil.rmtree(aside)
+                else:
+                    aside.unlink()
+        if want is not None:
+            os.replace(tmp, p)
+        return True
+    except Exception:  # noqa: BLE001 — never raises
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        return False
+
+
+def _gitdir_change(entry: Path, now: bytes | str | None, was: bytes | str | None, *,
+                   mine: bool, removing: bool) -> str:
+    """What the check after the builder does about git dir ``entry``'s ``gitdir`` reading
+    ``now`` where it read ``was`` at launch (``None``: no such file, or no such git dir then):
+    ``"keep"``, ``"put back"`` (``was``; removed when that was none) or ``"name"`` (copy-in is
+    refused and the file left as it is). ``mine``: the git dir of this Do's own lane, which
+    nothing but this Do may change while it holds the lane lock. ``removing``: git is removing
+    that worktree (:func:`_backlink` reads ``"gone"``).
+
+    What git itself does is kept: ``git worktree move`` or ``repair`` sends a ``gitdir`` to a
+    tree that names it back; ``git worktree remove`` / ``prune`` delete it once the tree is
+    gone; ``git worktree add`` writes a new one before the tree's ``.git``. Anything else —
+    one that is no small regular file, a recorded one sent elsewhere or nowhere, a recorded one
+    deleted from a worktree still there — is put back. A new one naming an existing tree
+    that does not name it back is only named: there is nothing recorded to put back, and
+    removing it could cut short a ``git worktree add`` caught writing its ``.git``."""
+    if now == was:
+        return "keep"
+    if mine or now == "?":
+        return "put back"
+    if now is None:
+        return "put back" if isinstance(was, bytes) and not removing else "keep"
+    how = _backlink(entry, now)
+    if how == "back":
+        return "keep"
+    if isinstance(was, bytes):
+        return "put back"
+    return "keep" if how == "gone" else "name"
+
+
+def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[Path]]:
+    """Put back, once the builder has stopped and before the driver runs git again, what
+    tells git where a repository and its settings are; returns the paths the builder changed
+    there (put back or not — copy-in is refused either way) and the links found there.
+    Never raises: a check that cannot finish names the common dir as changed.
+
+    The common dir's own ``commondir`` goes first (git never writes one there), then the lane
+    worktree's own ``.git`` file, which must read as it did at launch, then the common dir's
+    ``config.worktree`` (the main checkout's settings, which ``git worktree add`` copies into
+    each new git dir). Then each git dir in ``worktrees/``, none followed through a link a
+    builder could have made, every read capped (:func:`_link_state`). Only what git itself
+    never does there counts, so another lane's or a person's git running meanwhile is neither
+    undone nor refused, and nothing is written into a git dir git is adding or removing:
+
+    * ``commondir`` must read exactly :data:`_COMMONDIR` or as recorded at launch; in another
+      worktree's recorded git dir, another spelling of this same repository passes too, as in
+      the hold (:func:`_commondir_ok`), and a new git dir's must read exactly
+      :data:`_COMMONDIR`. Missing is git's ``worktree add`` (a new git dir, or one still
+      missing it at launch) or ``remove`` / ``prune`` (its tree is gone first) under way —
+      never in this Do's own lane;
+    * ``gitdir`` as :func:`_gitdir_change` says: a ``git worktree move`` or ``repair`` is
+      kept;
+    * a ``config.worktree`` read as ``"?"`` at launch (too large, or unreadable) must still be
+      that same file (or be gone with its worktree); any other may change only as
+      :func:`_inert` allows, judged against what was read at launch, so another lane's ``git
+      sparse-checkout`` in its own worktree, or — in another worktree's git dir, never the
+      lane's or the main checkout's file, which git copies into nothing — a ``git worktree
+      add`` copying the settings of the worktree it ran in, is neither put back nor refused.
+      Anything else is put back in this Do's own lane only; elsewhere — another worktree, the
+      main checkout — it is named and left, since ``git config --worktree`` there may be its
+      owner's, and a work tree sent elsewhere holds the next Do (:func:`_scan_git`);
+    * this Do's own lane git dir must still be there.
+
+    A link in ``worktrees/`` goes; a ``worktrees/`` that cannot be listed fails the check, so
+    copy-in is refused."""
+    if links is None:
+        return [], []
+    common, before, gitfile, ids, lane = links
+    ids = ids or {}
+    changed: list[Path] = []
+    linked: list[Path] = []
+    # What `git worktree add` copies into a git dir it adds: the `config.worktree` of the
+    # worktree it runs in, any of them — each as read at launch.
+    copies = tuple(v for k, v in before.items()
+                   if k.name == "config.worktree" and isinstance(v, bytes))
+
+    def fix(f: Path, want: bytes | None) -> None:
+        changed.append(f)
+        done = ("put back" if want is not None else "removed") if _put_back(f, want) \
+            else "it could NOT be put back; move it out by hand before the next Do"
+        print(f"leaves: {d.name} — {json.dumps(str(f))}, which git reads to find a repository "
+              f"and its settings, was changed while the builder ran; {done}.", file=sys.stderr)
+
+    def leave(f: Path, what: str) -> None:  # refused, but not this Do's to write
+        changed.append(f)
+        print(f"leaves: {d.name} — {json.dumps(str(f))} {what}; it was left as it is (not this "
+              "Do's lane: its owner may have done it) — check it before git runs there again.",
+              file=sys.stderr)
+
+    def settings_kept(f: Path, *, removing: bool, copied: bool) -> bool:
+        """Whether config.worktree ``f`` changed only as git or its owner's sparse checkout
+        would have it, against its launch reading — and, when ``copied`` (a git dir ``git
+        worktree add`` may have filled), against git's copy of each launch reading."""
+        was, now = before.get(f), _link_state(f, _CONFIG_READ_MAX)
+        if was == "?":  # no content was read at launch: the same file, or gone with it
+            return (now == "?" and _lstat_id(f) == ids.get(f)) or (now is None and removing)
+        return now == was or _inert(now, was, copies if copied else ())
+
+    def commondir_kept(p: Path, now: bytes | str | None, *, mine: bool,
+                       removing: bool) -> bool:
+        """Whether git dir ``p``'s ``commondir`` reads as git leaves it: ``../..``, as it read
+        at launch, missing while git adds or removes another worktree, or — in another
+        worktree's recorded git dir — another spelling of this same repository, as the hold
+        takes it (:func:`_commondir_ok`). A new git dir's must be exactly ``../..``."""
+        f = p / "commondir"
+        recorded, was = f in before, before.get(f)
+        if now == _COMMONDIR or (recorded and isinstance(now, bytes) and now == was):
+            return True
+        if now is None:
+            return not mine and (was is None or removing)
+        return recorded and not mine and _commondir_ok(p, now, common, missing_ok=False)
+
+    try:
+        own, wts = common / "commondir", common / "worktrees"
+        if os.path.lexists(own):  # none at launch (`_scan_git` refused one)
+            fix(own, None)
+        if gitfile is not None and _link_state(gitfile) != before.get(gitfile):
+            fix(gitfile, before[gitfile] if isinstance(before.get(gitfile), bytes) else None)
+        if not settings_kept(common / "config.worktree", removing=False, copied=False):
+            leave(common / "config.worktree", "— the main checkout's own settings — changed "
+                  "while the builder ran to a setting that is not sparse checkout's")
+        entries = _worktree_entries(common)  # unlistable: raises, so copy-in is refused below
+        linked = _git_symlinks(common, entries)
+        if os.path.islink(wts):  # not followed, but removed: git in a lane then fails, closed
+            fix(wts, None)
+        for entry in entries:
+            p = Path(entry.path)
+            if not entry.is_dir(follow_symlinks=False):
+                if before.get(p) != "?" or os.path.islink(p):
+                    fix(p, None)
+                continue
+            mine = _same(p, lane)
+            f_cd, f_gd, f_cw = (p / n for n in _GIT_LINK_FILES)
+            cd, gd = _link_state(f_cd), _link_state(f_gd)
+            cd_was, gd_was = before.get(f_cd), before.get(f_gd)
+            # Git deletes a worktree's tree before its git dir, and prunes a git dir only once
+            # its tree is gone: a file missing from such a git dir is git's, not the builder's.
+            removing = not mine and _backlink(p, gd_was if gd is None else gd) == "gone"
+            if not commondir_kept(p, cd, mine=mine, removing=removing):
+                fix(f_cd, cd_was if isinstance(cd_was, bytes) else _COMMONDIR)
+            verdict = _gitdir_change(p, gd, gd_was, mine=mine, removing=removing)
+            if verdict == "put back":
+                fix(f_gd, gd_was if isinstance(gd_was, bytes) else None)
+            elif verdict == "name":
+                leave(f_gd, "was made while the builder ran and names a tree that does not "
+                            "name it back (see `git worktree list`)")
+            if settings_kept(f_cw, removing=removing, copied=not mine):
+                continue
+            if mine:
+                cw_was = before.get(f_cw)
+                fix(f_cw, cw_was if isinstance(cw_was, bytes) else None)
+            else:  # `git config --worktree` there is as much its owner's as the builder's
+                leave(f_cw, "changed while the builder ran to a setting that is not sparse "
+                            "checkout's nor git's copy of a worktree's own (or, unreadable or "
+                            "oversized at launch, is no longer that file)")
+        if lane is not None and not os.path.lexists(lane):
+            # Nothing to put back — its HEAD and index went with it — and git finds no
+            # repository in the lane now: the next Do holds until the lane is removed.
+            changed.append(lane)
+            print(f"leaves: {d.name} — {json.dumps(str(lane))}, the git dir of this Do's lane "
+                  "worktree, was deleted while the builder ran; git finds no repository in the "
+                  "lane any more.", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 — never raises: an unfinished check is a refusal
+        print(f"leaves: {d.name} — could not finish checking the git files under "
+              f"{json.dumps(str(common))} after the builder stopped ({json.dumps(repr(exc))}).",
+              file=sys.stderr)
+        changed.append(common)
+    if linked:
+        print(f"leaves: {d.name} — {json.dumps([str(p) for p in linked])}: {_GIT_LINKED}.",
+              file=sys.stderr)
+    return changed, linked
+
+
+def _after_builder(d: Path, unconfined: str,
+                   links: _GitLinks | None) -> tuple[list[Path], list[Path]]:
+    """Once the builder has stopped, however it ended: the one "ran unconfined" line of this
+    Do when no sandbox bounded it, then :func:`_git_redirects`. Never raises."""
+    if unconfined:
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — the Do builder ran unconfined ({unconfined}): no "
+                  "sandbox kept it out of the bundle or the instance root, and only the checks "
+                  "after it stopped stood between them.", file=sys.stderr, flush=True)
+    return _git_redirects(d, links)
+
+
 def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
-                      run: dict | None = None) -> None:
+                      target: Path, run: dict | None = None) -> None:
     """Run Do on a command backend: set up isolation, then invoke the leaf resiliently.
 
     Every failure here — setup or invocation — still reaches `build.error.log` and is still
@@ -3198,49 +4075,58 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
 
     The builder writes into an output directory of its own (``$PDCA_DO_OUTPUT``, #976);
     after it exits 0 the driver copies the Do-owned names in (:func:`_bring_in`). ``run``
-    receives ``owned`` and ``staging`` for the caller's failure report.
+    receives ``owned`` and ``staging`` for the caller's failure report. ``target`` is the
+    brief's target checkout as :func:`do_build` read and held it before taking the lane lock
+    (#1029).
     """
     run = {} if run is None else run
-    _record_loop_attempt(d, n, builder, cfg)
+    # The git hold again (#1029), now that the lane lock is held and right before
+    # `worktree.ensure` runs git, with the lane's own state this time: what `do_build` read
+    # before waiting for the lock can be stale.
+    _git_hold_before_do(d, cfg, target, lane=True)
     # What copy-in may bring in, read from the brief BEFORE the builder starts (#976).
     owned = run["owned"] = _do_owned_names(d)
     # Isolate Do in a per-cycle worktree off the base (issue #94) so the host's
-    # primary checkout is never mutated. Best-effort for the cases isolation can't apply
-    # (None ⇒ edit in place); a real checkout whose base ref won't resolve RAISES (#235).
+    # primary checkout is never mutated. None ⇒ no worktree; a real checkout whose base ref
+    # won't resolve RAISES (#235).
     wt = worktree.ensure(d, cfg)
     profile = cfg.profile(builder)
+    # The tree the builder edits (#1029): the worktree; with no worktree by design, the
+    # target checkout outside the instance; refused here otherwise — an isolation failure
+    # included, which never falls back to the operator's checkout — before an output
+    # directory exists.
+    edit_root = _builder_edit_root(d, cfg, wt, target)
     # The builder's output directory (#976), fresh for this Do and shared by its retries.
     # Every family with a grounding flag is granted it ON TOP of what it had: it lies outside
     # a codex sandbox's cwd and outside what claude's `acceptEdits` covers (the bundle grant
     # stays until #977).
     out = run["staging"] = _new_output_dir(d, cfg, wt)
     grant = [profile.grounding_flag, str(out)] if profile.grounding_flag else []
-    if wt and profile.cwd_discovery:
+    env = {"PDCA_WORKTREE": str(wt)} if wt else {}
+    if profile.cwd_discovery:
         # A cwd-discovery family (claude) finds its subagents AND the builder_guard
         # PreToolUse hook by walking up from its cwd, so cwd MUST stay the harness root
         # (.claude/agents + .claude/settings live there). Confining its cwd to the
         # worktree would hide both — `--agent builder` would not resolve and the
-        # STOP-discipline guard would not load. It is grounded in the worktree via
+        # STOP-discipline guard would not load. It is grounded in the tree it edits via
         # the profile's grounding flag + the prompt instead (as in #94), not by cwd.
         # (The profile is the SELECTED builder's, so an escalated/variant claude
-        # backend gets this too.)
-        extra = [profile.grounding_flag, str(wt), *grant] if profile.grounding_flag else None
-        workdir, env = cfg.root, {"PDCA_WORKTREE": str(wt)}
-    elif wt:
-        # Other command builders (codex, a local agentic CLI) have no cwd-walking agent
-        # machinery, so CONFINE them by running *in* the worktree (cwd): otherwise the
-        # leaf is launched from the harness root with nothing stopping it from writing
-        # the host checkout or a sibling repo, breaking one-bundle-one-diff (issue #136).
-        # But the builder must ALSO read brief.md in the BUNDLE dir, which is outside that
-        # cwd — and a sandboxing family (codex `--sandbox workspace-write`) can only write
-        # cwd + roots granted with its grounding flag. So the bundle dir stays an extra
-        # writable root (#230) beside the output directory; a family with no grounding
-        # flag (generic) is unsandboxed and reaches both anyway. cwd stays the worktree, so
-        # #136 still confines source edits.
-        workdir, env = wt, {"PDCA_WORKTREE": str(wt)}
-        extra = [profile.grounding_flag, str(d), *grant] if profile.grounding_flag else None
+        # backend gets this too.) #977's child-2 (#1030) moves it out of the root.
+        extra = ([profile.grounding_flag, str(edit_root), *grant] if profile.grounding_flag
+                 else None)
+        workdir = cfg.root
     else:
-        workdir, env, extra = cfg.root, {}, grant or None  # best-effort: edit in place
+        # Other command builders (codex, a local agentic CLI) have no cwd-walking agent
+        # machinery, so CONFINE them by running *in* the tree they edit (cwd): the
+        # worktree, or with no worktree the target checkout — never the harness root, where
+        # nothing stops them writing a bundle (#136, #1029). But the builder must ALSO read
+        # brief.md in the BUNDLE dir, which is outside that cwd — and a sandboxing family
+        # (codex `--sandbox workspace-write`) can only write cwd + roots granted with its
+        # grounding flag. So the bundle dir stays an extra writable root (#230) beside the
+        # output directory; a family with no grounding flag (generic) is unsandboxed and
+        # reaches both anyway.
+        workdir = edit_root
+        extra = [profile.grounding_flag, str(d), *grant] if profile.grounding_flag else None
     env[DO_OUTPUT_ENV] = str(out)
     if not profile.native_guard:
         # A family without its own PreToolUse STOP hook gets the driver's `gh`
@@ -3263,14 +4149,23 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     # the attempts actually spawned (the wrapper asks for attempt N's prompt right before
     # spawning it), which is what the failure report names — not the budget.
     try:
+        # What tells git where the edited tree's repository is (#1029), recorded after the last
+        # git the driver runs before launch; checked once the builder stops. It may refuse, so
+        # it comes before the driver's own Do-time writes into the bundle.
+        links = _git_links(d, wt, target)
         rubric = rubric_mod.for_builder(d, cfg, worktree_root=wt)
-        first = _build_prompt(d, cfg, worktree_root=wt, output_dir=out, rubric=rubric)
+        first = _build_prompt(d, cfg, worktree_root=wt, output_dir=out, rubric=rubric,
+                              edit_root=edit_root)
+        # The attempt is counted once nothing is left that refuses Do before launch (#1029):
+        # a refused Do — an isolation failure included — counts none.
+        _record_loop_attempt(d, n, builder, cfg)
         # The pre-launch listing (#976), taken LAST — after the driver's own Do-time writes
         # (the attempt ledger, the rubric snapshot) — and the builder is judged against it.
         before = _bundle_listing(d, owned)
     except BaseException:
         _drop_output_dir(cfg, out)  # nothing was launched: nothing in it is the builder's
         raise
+    unconfined = _unconfined_why(profile)
     spent = 0
 
     def prompt_for(attempt: int) -> str:
@@ -3279,19 +4174,26 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         if attempt == 1:
             return first
         return _build_prompt(d, cfg, worktree_root=wt, dead_attempts=attempt - 1,
-                             output_dir=out, rubric=rubric)
+                             output_dir=out, rubric=rubric, edit_root=edit_root)
 
+    redirects: tuple[list[Path], list[Path]] = ([], [])
     try:
-        # Watch the output directory, where the builder writes, so the heartbeat shows
-        # patch.diff / build-notes.md appearing there.
-        err = _invoke_leaf_resilient(
-            builder, workdir, prompt_for,
-            error_log=d / BUILD_ERROR_LOG,
-            label=f"Do {d.name}",
-            status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
-            stream_json=True,  # Tier 3: show the builder's live tool-use
-            env=env, extra_argv=extra, cfg=cfg,
-        )
+        try:
+            # Watch the output directory, where the builder writes, so the heartbeat shows
+            # patch.diff / build-notes.md appearing there.
+            err = _invoke_leaf_resilient(
+                builder, workdir, prompt_for,
+                error_log=d / BUILD_ERROR_LOG,
+                label=f"Do {d.name}",
+                status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
+                stream_json=True,  # Tier 3: show the builder's live tool-use
+                env=env, extra_argv=extra, cfg=cfg,
+            )
+        finally:
+            # The builder has stopped, however it ended: before the driver runs git again
+            # (copy-in's checks, the gates), what tells git where a repository is gets
+            # checked and put back, and an unconfined run says so, once per Do (#1029).
+            redirects = _after_builder(d, unconfined, links)
     except OSError as unwritable:
         # The bundle could not hold the builder's settled record. The wrapper raises that
         # write's OSError FROM the builder's own failure; Do's contract is that the
@@ -3312,8 +4214,15 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         _drop_output_dir(cfg, out, only_if_empty=True)
         raise
     if err is None:
+        # Copy-in is refused when the builder changed what tells git where a repository is
+        # — put back or not: nothing the driver ran since went through it (#1029).
+        changed, linked = redirects
+        why = (f"while the builder ran, {json.dumps([str(p) for p in [*changed, *linked]])} "
+               "— what tells git where a repository and its settings are — changed, held a "
+               "symbolic link or could not be checked (named above)" if changed or linked
+               else "")
         try:
-            taken = _bring_in(d, out, before, owned)
+            taken = _bring_in(d, out, before, owned, refuse_with=why)
         except BaseException as exc:
             # A refusal cleaned up and printed its line itself; anything else (an I/O
             # failure copy-in undid, an interrupt) gets the same clean-up as above.
@@ -3340,8 +4249,12 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
 
 def _build_prompt(d: Path, cfg: Config | None = None, *,
                   worktree_root: Path | None = None, dead_attempts: int = 0,
-                  output_dir: Path | None = None, rubric: str | None = None) -> str:
+                  output_dir: Path | None = None, rubric: str | None = None,
+                  edit_root: Path | None = None) -> str:
     # `output_dir` (#976) — where the builder writes its three outputs, never the bundle.
+    # `edit_root` (#1029) — the tree the builder edits. Named only when there is no worktree
+    # (it is then the target checkout, never the instance root); with a worktree, or None,
+    # the prompt is byte-identical.
     # `rubric` (#976) — the rubric text, read once per Do by the caller so a retry never
     # re-reads (and so re-creates) the snapshot; None reads it here.
     # `dead_attempts` (#537) — how many earlier attempts of THIS Do's builder died before
@@ -3354,8 +4267,8 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
     # straight onto "You are the Do builder…" with no separator, merging the two
     # instructions. The task prompt also reads better first — the rubric is a standing
     # constraint on the work, not the framing for it.
-    # `worktree_root` is what `worktree.ensure` ACTUALLY returned — None when setup failed
-    # and `_do_build_command` fell back to running in place. Passing it explicitly is the
+    # `worktree_root` is what `worktree.ensure` ACTUALLY returned — None when there is no
+    # worktree by design (a setup failure refuses Do since #1029). Passing it explicitly is the
     # only way the rubric lookup can tell "this lane is mine and live" from "this lane is
     # mine and stale": a failed ensure() leaves the directory and its owner stamp behind,
     # so an ownership check alone would still prefer a tree the builder is not editing.
@@ -3364,10 +4277,14 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
                   if cfg is not None else "")
     out = (f"{output_dir} (also in ${DO_OUTPUT_ENV})" if output_dir is not None
            else f"${DO_OUTPUT_ENV}")
+    in_place = (f"There is no worktree for this Do: make the target-source edits in the "
+                f"target checkout {edit_root}, never in the harness instance; cite path:line "
+                "against it. " if worktree_root is None and edit_root is not None else "")
     return (
         f"You are the Do builder. Read {d}/brief.md. If $PDCA_WORKTREE is set, make ALL "
         "target-source edits there — it is an isolated git worktree off the target's base "
-        "(the host's primary checkout is NOT touched); cite path:line against it. Build to "
+        "(the host's primary checkout is NOT touched); cite path:line against it. "
+        f"{in_place}Build to "
         "satisfy the brief's **Success "
         "criterion** (the real end result), not a narrower proxy — an item is done only "
         "when that end result holds, proven red→green; a green mechanical check on "
@@ -6474,21 +7391,24 @@ def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None
 # opens the PR, and everything this leaf reads is downstream of tracker text and of the
 # builder. So it is not HANDED a forge or git credential that could make a publish real:
 # no `gh` login (not in its environment, not in a config file, not in the OS keyring), no
-# git credential, and no git transport to push or fetch with. Everything else it inherits
+# git credential, and no git transport to push or fetch with. Nor is it handed the target
+# checkout, whose `origin` the driver pushes to: it is granted a disposable clone with no
+# remote, or nothing (issue #932, :func:`_publisher_copy`). Everything else it inherits
 # is left exactly as the parent has it, the model CLI's own login, a cloud's keys and HOME
 # among them. This is a narrowing of default reach, not a sandbox: a deliberate re-point
 # (`unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS`, a config path under HOME) still reaches
-# the operator's login. Nor does it protect the target checkout: local git needs no
-# transport, so the leaf can still write config or hooks into the checkout it is granted,
-# which publish's own later git calls would run (#933). docs/03-plan.md, STOP discipline.
+# the operator's login. Nor does it protect the target checkout: the leaf keeps Bash, so it
+# can still reach the real checkout by its path, and local git needs no transport, so it
+# can still write config or hooks there, which publish's own later git calls would run
+# (#933). docs/03-plan.md, STOP discipline.
 # ----------------------------------------------------------------------------
 #: Inherited keys the publisher leaf never holds: the SSH agent's; the D-Bus starter's,
 #: whose address can name the session bus :func:`_publisher_scrub_env` cuts off; the forge
 #: tokens a CI job may carry under names outside the prefixes below (GitLab's `GL_TOKEN`
 #: and job token, a GitHub Actions runner's OIDC-request and runtime tokens), which the
 #: reviewer's sandbox denies as well (:data:`_DENIED_ENV_VARS`); and an inherited
-#: `PDCA_TARGET` / `PDCA_WORKTREE`, which the operator's shell may carry and this leaf is
-#: not given.
+#: `PDCA_TARGET` / `PDCA_WORKTREE`, which the operator's shell may carry and which could
+#: name the real checkout (:func:`run_publish` sets `PDCA_TARGET` to the copy, if any).
 _PUBLISHER_DROP_NAMES = frozenset({"SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
                                    "SSH_ASKPASS_REQUIRE", "DBUS_STARTER_ADDRESS",
                                    "DBUS_STARTER_BUS_TYPE", "GL_TOKEN", "CI_JOB_TOKEN",
@@ -6522,6 +7442,16 @@ _GIT_VERSION_LINE = re.compile(
     r"(?:\.[0-9A-Za-z]+)*(?: \([^()\n]+\))?")
 #: The extensions cmd.exe tries for a bare command name when Windows has no ``PATHEXT``.
 _CMD_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+#: The publisher's copy (:func:`_publisher_copy`) is a clone inside a directory of its own,
+#: ``<checkout>.pdca-publish-<pid>-<random>``, beside the checkout; ``<pid>`` is the driver
+#: that made it. The driver writes the marker file into that directory BEFORE it clones,
+#: and removes it LAST (:func:`_remove_publisher_copy`). Both are single-sourced for the
+#: footprint sweep (``sweep._publisher_copies``): a driver killed outright (SIGKILL, a
+#: closed terminal) cannot remove its copy, even halfway through the clone, and one whose
+#: removal stops partway leaves the rest, so the sweep removes a marked directory once
+#: that pid is gone.
+PUBLISH_COPY_INFIX = ".pdca-publish-"
+PUBLISH_COPY_MARKER = "pdca-publish-copy"
 
 
 def _publisher_drop_keys() -> tuple[str, ...]:
@@ -6576,12 +7506,293 @@ def _publisher_scrub_env(scratch: Path) -> dict[str, str]:
         # git reads the list as names and would look up a helper called `none`. The one
         # name an empty list lets through is the empty one (`::<address>`), for which git
         # runs `git-remote-`; git ships no such program, and one the leaf writes there is
-        # its own code, handed nothing by git. Reading the granted checkout (log, diff,
-        # blame, show) is local git and uses no transport. Local writes need none either,
-        # so this does NOT protect the checkout from `git -C <checkout> config …` or a
+        # its own code, handed nothing by git. Reading the granted copy (log, diff, blame,
+        # show) is local git and uses no transport; the driver builds that copy with
+        # `file` allowed before the leaf starts (:func:`_publisher_copy`). Local writes
+        # need no transport either, so this does NOT protect the real checkout, which the
+        # leaf can still reach by its path, from `git -C <checkout> config …` or a
         # planted hook (#933).
         "GIT_ALLOW_PROTOCOL": "",
     }
+
+
+def _writable(path: str) -> None:
+    """Make ``path`` its owner's to remove again: no BSD file flags (``chflags``, where
+    there are any) and mode 0700, which on Windows clears the read-only attribute.
+
+    Never a symlink (it would change the link's target), and never a file with another
+    name elsewhere: a hard link shares its mode and flags, so the change would land on
+    that other file too (a checkout's object, should a leaf link one into its copy). An
+    unlink on POSIX asks only the directory, so such a file still goes there; on Windows a
+    read-only one stays, and the caller reports it."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or (not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1):
+        return
+    with contextlib.suppress(AttributeError, OSError):
+        os.chflags(path, 0)
+    os.chmod(path, stat.S_IRWXU)
+
+
+def _unlink_writable(path: str) -> None:
+    """``os.unlink`` of a file or a symlink (never followed). Refused, it makes its
+    directory and the entry writable (:func:`_writable`) and unlinks once more."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _writable(os.path.dirname(path))
+        _writable(path)
+        os.unlink(path)
+
+
+def _rmtree_writable(path: str) -> None:
+    """:func:`shutil.rmtree` of the directory ``path``, which follows no symlink. Refused
+    (Git for Windows makes its object files read-only, and a leaf can make anything in
+    its copy read-only), it makes what is left writable (:func:`_writable`), as
+    :class:`tempfile.TemporaryDirectory` does for its own, and removes it once more.
+    Any other failure, or a second refusal, is raised."""
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        _writable(path)
+        for root, dirs, files in os.walk(path):     # top-down: a directory is opened up
+            for name in dirs + files:               # before os.walk reads it
+                with contextlib.suppress(OSError):
+                    _writable(os.path.join(root, name))
+        shutil.rmtree(path)
+
+
+def _remove_publisher_copy(holder: Path) -> str | None:
+    """Remove ``holder``, the directory a publisher copy sits in (:func:`_publisher_copy`),
+    with everything in it: the clone and whatever else a leaf left there first, the marker
+    (:data:`PUBLISH_COPY_MARKER`) LAST. So a removal that stops partway (an entry that will
+    not go, as a file another process holds open on Windows; a process killed mid-removal)
+    leaves the marker beside what is left, and the sweep can still prove the directory the
+    harness's and finish the job. None once ``holder`` is gone; else what stopped it, for
+    the caller to report. Nothing is followed: in ``holder``'s place a symlink (or a file)
+    is unlinked itself, and inside it :func:`_rmtree_writable` follows none."""
+    try:
+        if holder.is_symlink() or not holder.is_dir():
+            holder.unlink(missing_ok=True)
+            return None
+        _writable(str(holder))                    # mkdtemp's 0700, should a leaf change it
+        with os.scandir(holder) as entries:
+            rest = [entry for entry in entries if entry.name != PUBLISH_COPY_MARKER]
+        for entry in rest:
+            if entry.is_dir(follow_symlinks=False):
+                _rmtree_writable(entry.path)
+            else:
+                _unlink_writable(entry.path)
+        _unlink_writable(str(holder / PUBLISH_COPY_MARKER))
+        holder.rmdir()
+    except OSError as exc:
+        return str(exc) or type(exc).__name__
+    return None
+
+
+def _discard_publisher_copy(holder: Path) -> None:
+    """:func:`_remove_publisher_copy`, saying on stderr what it could not remove."""
+    left = _remove_publisher_copy(holder)
+    if left:
+        print(f"leaves: could not remove all of {holder}, the publisher leaf's copy "
+              f"({left}); `pdca sweep` removes what is left once this process (pid "
+              f"{os.getpid()}) has exited, as its marker is the last thing removed",
+              file=sys.stderr)
+
+
+def _publisher_copy(d: Path, cfg: Config, env: dict[str, str] | None,
+                    git_exe: str | None, workdir: Path) -> Path | None:
+    """A disposable local clone of ``d``'s target checkout for the publisher leaf to cite,
+    or None (issue #932).
+
+    ``git clone --no-checkout --no-hardlinks`` of the primary checkout into a fresh
+    ``mkdtemp`` directory BESIDE it, every remote removed, and HEAD detached at the commit
+    that the ref :func:`publish.cut_base` names resolves to in the primary. The objects are
+    copied, not hardlinked as a local clone would have them: a hard link is the same file,
+    so a mode the leaf (or the removal below) set on the copy's would be set on the
+    checkout's. Nothing is fetched from a remote: that is the base as the primary last
+    fetched it. Publish fetches again before it commits, so the copy can be behind the
+    commit the PR is built on. A shallow primary clones over git's transport, which carries
+    its branches but not a remote-tracking ref that has moved past them, so a commit the
+    clone lacks is fetched from the primary by its hash, grafted where the primary is:
+    never deeper than the primary holds it. A partial-clone primary can lack objects of
+    that commit's tree (blobs it never needed), and git's checkout reports a missing blob
+    yet exits 0, so a copy missing any object of the commit is refused, never handed over.
+    ``patch.diff`` is applied UNCOMMITTED on top, with nothing staged, so plain ``git diff``
+    (``--stat`` too) shows the whole change: every path it adds is intent-to-add, and in
+    the place of a submodule it adds or bumps stands a repository that names the patch's
+    commit and holds nothing else. Identity and signing are pinned in the copy's own
+    config, as :func:`_reviewer_repo` pins its copy.
+
+    The clone is ``<holder>/<checkout name>``. ``<holder>`` is
+    ``<checkout>.pdca-publish-<pid>-<random>`` and holds :data:`PUBLISH_COPY_MARKER`,
+    written before git touches the disk and removed after everything else
+    (:func:`_remove_publisher_copy`), so whenever this process stops, what it leaves is
+    provably the harness's and the sweep can remove it. The caller removes ``<holder>``
+    (the returned path's parent) once the leaf returns. A copy this function does not
+    return (a failed step, or Ctrl-C mid-build) it removes itself.
+
+    None means the leaf is handed no target at all. A bundle with no patch, or whose target
+    is not checked out on this disk, has nothing to ground on: None, silently. Every other
+    None fails closed with one stderr note naming the ref: publish cuts no branch for the
+    bundle, there is no git to build with, the ref does not resolve, git cannot read the
+    checkout (in git's own words), the copy is incomplete, or the patch does not apply.
+    Unlike :func:`_reviewer_repo`, there is no fallback to the real checkout.
+
+    Every step runs ``git_exe``, the git the caller's version check asked, by its absolute
+    path (None: there is none), and from ``workdir``, where the check asked it and the
+    leaf starts, with ``-C`` naming the directory the step works in. Never a bare ``git``,
+    and never from the checkout or the copy: a relative PATH entry is read in a program's
+    own directory, and a version manager's shim picks its git by that directory, so either
+    could hand a step there another program, the checkout's own or one the patch adds.
+    And each runs under ``env``, the environment the leaf starts with (None: this
+    process's own), so the operator's git config, hooks and credential helpers play no
+    part, with one difference: `file`, the transport the clone and the shallow fetch read
+    the primary through, is allowed here and not in the leaf (:func:`_publisher_scrub_env`).
+    That holds only for a git that honours the scrub's empty config files, so the caller
+    refuses an older one before this runs (:func:`run_publish`,
+    :func:`_publisher_git_refusal`).
+    """
+    patch = d / "patch.diff"
+    try:
+        if not patch.is_file() or not patch.read_text(encoding="utf-8").strip():
+            return None
+    except (OSError, UnicodeDecodeError):
+        return None
+    primary = _primary_checkout(d, cfg)
+    if primary is None:
+        return None
+    from . import publish  # lazy: publish imports leaves, avoid an import cycle
+    # Every path handed to git below is a path, never a pattern (`*`, `:(glob)`).
+    build_env = {**(os.environ if env is None else env), "GIT_ALLOW_PROTOCOL": "file",
+                 "GIT_LITERAL_PATHSPECS": "1"}
+
+    def run(where: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([str(git_exe), "-C", str(where), *args],
+                              cwd=os.path.abspath(workdir), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace",
+                              env=build_env)
+
+    def said(done: subprocess.CompletedProcess) -> str:
+        # What git says went wrong: its first `fatal:` / `error:` line, else its first
+        # line. The lines after it are advice for another setup (`git config --global …`,
+        # a file the empty config here never reads), and the note stays one line.
+        lines = [line.strip() for line in done.stderr.splitlines() if line.strip()]
+        return next((line for line in lines if line.startswith(("fatal:", "error:"))),
+                    lines[0] if lines else "")
+
+    def git(where: Path, *args: str) -> str:
+        done = run(where, *args)
+        if done.returncode != 0:
+            raise OSError(f"git {args[0]}: {said(done) or 'failed'}")
+        return done.stdout
+
+    ref = "the base publish cuts from"
+    holder: Path | None = None
+    built = False
+    try:
+        cut = publish.cut_base(cfg, d)
+        if cut is None:
+            raise OSError("publish cuts no branch for this bundle: no usable target base, "
+                          "or a `Stacks on` prerequisite with no published branch yet")
+        ref = cut[1]
+        if git_exe is None:
+            raise OSError("there is no git on the leaf's PATH to build it with")
+        if not (primary / ".git").exists():
+            raise OSError("not a git checkout")
+        resolved = run(primary, "rev-parse", "--verify", "--quiet", "--end-of-options",
+                       f"{ref}^{{commit}}")
+        sha = resolved.stdout.strip()
+        if resolved.returncode != 0 or not sha:
+            # `--quiet` keeps a ref that is not there silent, so anything git says is
+            # another failure: a checkout owned by another user, one git cannot read.
+            raise OSError(f"git rev-parse: {said(resolved)}" if said(resolved) else
+                          "that ref does not resolve to a commit in the checkout")
+        holder = Path(tempfile.mkdtemp(
+            prefix=f"{primary.name}{PUBLISH_COPY_INFIX}{os.getpid()}-", dir=primary.parent))
+        # Marked as the harness's before the clone, so the sweep can tell it from a
+        # stranger's directory however early this process is killed.
+        (holder / PUBLISH_COPY_MARKER).write_text(
+            f"publisher leaf's copy of {primary} for {d.name}, made by pid {os.getpid()}\n",
+            encoding="utf-8")
+        dest = holder / primary.name
+        git(primary.parent, "clone", "-q", "--no-checkout", "--no-hardlinks", str(primary),
+            str(dest))
+        for remote in git(dest, "remote").split():
+            git(dest, "remote", "remove", remote)
+        if run(dest, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}").returncode:
+            # A shallow primary's clone holds its branches only. Fetch the one commit by
+            # its hash, from the primary, never a remote: no deeper than the primary has
+            # it, and `--update-shallow` records the graft, or its history is unreadable.
+            git(dest, "fetch", "-q", "--no-tags", "--update-shallow", str(primary), sha)
+        # Every object of the commit, or no copy. `--missing=print` lists what the copy
+        # lacks as `?<id>` and fetches nothing; the copy has no remote to fetch from.
+        missing = [line[1:] for line in git(dest, "rev-list", "--objects", "--no-walk",
+                                            "--missing=print", sha).splitlines()
+                   if line.startswith("?")]
+        if missing:
+            raise OSError(f"the checkout lacks {len(missing)} object(s) of {sha}, such as "
+                          f"{missing[0]} (a partial clone that never fetched them)")
+        git(dest, "checkout", "-q", "--detach", sha)
+        for key, value in (("user.name", "pdca-publisher"),
+                           ("user.email", "pdca-publisher@localhost"),
+                           ("commit.gpgsign", "false")):
+            git(dest, "config", key, value)
+        # Uncommitted, and whole in plain `git diff`: `--index` stages the patch, then the
+        # mixed reset unstages it, keeping every path the patch ADDS (a new file, a
+        # rename's new name) in the index as intent-to-add. A plain work-tree apply leaves
+        # those untracked, so `git diff` would show only the files the patch edits.
+        git(dest, "apply", "--index", str(patch.resolve()))
+        # A submodule the patch adds or bumps is a gitlink, a commit, which `git diff`
+        # reads off the work tree as the commit the repository at its path has checked
+        # out. The copy has none of the submodule's objects, and the reset would leave an
+        # added one an intent-to-add FILE, which `git diff` shows deleted, and a bumped one
+        # at the base's commit, which it does not show at all. So in each one's place
+        # stands a repository holding just a HEAD that names the patch's commit, and an
+        # added one is marked intent-to-add as what it is. Each gitlink the patch staged is
+        # read first (`diff-index -z`: `:<old mode> <new mode> <old> <new> <status>`, then
+        # the path).
+        raw = git(dest, "diff-index", "--cached", "-z", "HEAD").split("\0")
+        links = [(meta.split(), path) for meta, path in zip(raw[0::2], raw[1::2])
+                 if meta.split()[1:2] == ["160000"]]
+        git(dest, "reset", "-q", "--intent-to-add")
+        hashes = git(dest, "rev-parse", "--show-object-format").strip() if links else ""
+        for meta, path in links:
+            added = meta[0] == ":000000"
+            if added:              # the reset's intent-to-add file, which `add -N` keeps
+                git(dest, "update-index", "--force-remove", "--", path)
+            git(dest, "init", "-q", "--template=", f"--object-format={hashes}",
+                str(dest / path))
+            (dest / path / ".git" / "HEAD").write_text(meta[3] + "\n", encoding="utf-8")
+            if added:
+                git(dest, "add", "-N", "-f", "--", path)
+        if links:
+            # Nothing is inside a stand-in to look at, and git asked to look (a status
+            # inside it) fails outright, so diff and status are told not to, here and over
+            # what `.gitmodules` says for each stand-in (`ignore = none`, say).
+            git(dest, "config", "diff.ignoreSubmodules", "dirty")
+            named = run(dest, "config", "-f", ".gitmodules", "-z", "--get-regexp",
+                        r"^submodule\..*\.path$")
+            stood = {path for _meta, path in links}
+            for entry in named.stdout.split("\0") if named.returncode == 0 else []:
+                key, _, value = entry.partition("\n")
+                if value in stood:
+                    git(dest, "config", key.removesuffix(".path") + ".ignore", "dirty")
+        built = True
+        return dest
+    except Exception as exc:  # noqa: BLE001 — no copy is a grounding loss, never fatal
+        print(f"leaves: no copy of {primary} at {ref} for the publisher leaf ({exc}); it "
+              "runs with no target grant and no $PDCA_TARGET, never on the real checkout",
+              file=sys.stderr)
+        return None
+    finally:
+        # A copy that is not handed back goes here, whatever stopped it: a failed step, or
+        # Ctrl-C during the clone, checkout or apply. KeyboardInterrupt is not an
+        # Exception, so the handler above lets it through and it carries on up once this
+        # has run.
+        if holder is not None and not built:
+            _discard_publisher_copy(holder)
 
 
 def _publisher_gits(env: dict[str, str] | None, cwd: str) -> list[str]:
@@ -6695,31 +7906,72 @@ def run_publish(d: Path, cfg: Config) -> None:
             # could not register its state file) and there is no shim env.
             merged = {**(env or {}), **henv, **_publisher_scrub_env(Path(tmp))}
             # The scrub points git at empty config files, which an old git ignores. On
-            # one, the leaf is not started at all (#931, fail closed): `publish` then
-            # stops with the two texts missing, as when the leaf writes none, and the human
-            # can write them and publish again. The git checked is each one the leaf's
-            # shell would run for `git`, asked from `workdir` with the environment the leaf
-            # starts with: _leaf_env is what _invoke builds the spawn's environment with,
-            # here given the same overlay and drop, and nothing in between changes this
-            # process's own.
-            refusal = _publisher_git_refusal(_leaf_env(merged, drop), workdir)
+            # one, the leaf is not started at all (#931, fail closed): `publish` then stops
+            # with the two texts missing, as when the leaf writes none, and the human can
+            # write them and publish again. Nor is its copy built (#932): the driver's own
+            # clone, checkout and fetch for it would read the operator's config, hooks and
+            # credential helper too. The git checked is each one the leaf's shell would run
+            # for `git`, asked from `workdir` with the environment the leaf starts with:
+            # _leaf_env is what _invoke builds the spawn's environment with, here given the
+            # same overlay and drop, and nothing in between changes this process's own.
+            # All but PDCA_TARGET, which names the copy, so it is set once this passes.
+            leaf_env = _leaf_env(merged, drop)
+            refusal = _publisher_git_refusal(leaf_env, workdir)
             if refusal:
                 print(f"leaves: the publisher leaf is not started: {refusal}. Upgrade git, "
                       f"or write {d / 'commit-msg.txt'} and {d / 'pr-description.md'} "
                       "yourself and publish again.", file=sys.stderr)
                 return
-            # The publisher is told to read the target checkout, and the deterministic
-            # half of publish already runs git against that very tree
-            # (publish.py:439-448) — admit it (#494) instead of asking the human.
-            _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg),
-                    env=merged, cfg=cfg, drop_env=drop,
-                    extra_argv=_bundle_grant([d], cfg, profile))
+            # The copy is built with a git that check just asked, by its path and from
+            # `workdir`, where it asked, so no step in another directory reaches another git
+            # (a relative PATH entry, a shim that picks git by directory). On Windows its
+            # `.exe`: a `git.cmd` runs under cmd.exe, which parses its arguments again, and
+            # those include paths the patch names.
+            build_git = next((git for git in _publisher_gits(leaf_env,
+                                                             os.path.abspath(workdir))
+                              if os.name != "nt" or git.lower().endswith(".exe")), None)
+            copy: Path | None = None
+            try:
+                # No push-capable remote either (#932): the target is a no-remote copy of
+                # the checkout, built with the environment the leaf starts with, or
+                # nothing. Never the real checkout, whose `origin` the driver pushes to.
+                copy = _publisher_copy(d, cfg, leaf_env, build_git, workdir)
+                if copy is not None:
+                    merged["PDCA_TARGET"] = str(copy)
+                # The publisher is told to cite the target, so its copy is admitted (#494)
+                # instead of asking the human. The real checkout never is (#932): the
+                # deterministic half of publish runs git against that tree, not this leaf.
+                _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg, copy),
+                        env=merged, cfg=cfg, drop_env=drop,
+                        extra_argv=_grant_argv([copy] if copy is not None else [], profile))
+            finally:
+                # However the session ends, Ctrl-C included: the copy's whole directory,
+                # its marker last. A driver killed outright runs no `finally`, and a
+                # removal that stops partway leaves the rest; either way the marked
+                # directory is left to the sweep (PUBLISH_COPY_INFIX).
+                if copy is not None:
+                    _discard_publisher_copy(copy.parent)
         return
     _stub_publish(d, cfg)
 
 
-def _publish_prompt(d: Path, cfg: Config) -> str:
+def _publish_prompt(d: Path, cfg: Config, copy: Path | None = None) -> str:
     issue_id = d.name.removeprefix("issue_")
+    grounding = (
+        f"cite the target source from `$PDCA_TARGET` ({copy}) with `git -C \"$PDCA_TARGET\" "
+        "…` (never `cd` there and then `git`). It is a disposable local clone, and git has "
+        "no remote there: its HEAD is the fix's base AS LAST FETCHED by the target checkout, "
+        "with patch.diff applied UNCOMMITTED on top and nothing staged, so `git diff` "
+        "shows the whole change (the files it adds or renames too, and a submodule it adds "
+        "or bumps, at the patch's commit; that submodule is a stand-in that holds none of "
+        "its own history) and `git log` the base's history. It grounds what you write; it "
+        "is not the tree the driver commits onto — `pdca publish` fetches again first, so "
+        "that base may be newer."
+        if copy is not None else
+        "no copy of the target could be made for this session and `$PDCA_TARGET` is unset, "
+        "so cite only what brief.md, build-notes.md and patch.diff show, and say so in the "
+        "Verification trail rather than guess at a line."
+    )
     target = brief.field(d / "brief.md", "repo + branch target", "target")
     pr_tpl = cfg.templates_dir / "pr-description.md.tpl"
     trailer = cfg.issue_trailer.format(id=issue_id) if cfg.issue_trailer else ""
@@ -6754,10 +8006,9 @@ def _publish_prompt(d: Path, cfg: Config) -> str:
         f"{issue_id} is ACCEPTED; with the human, write TWO contribution artifacts in "
         f"{d}, following the project's contributor rules (docs/INTEGRATION.md §4). "
         f"Target: {target}. Read {d}/brief.md + {d}/build-notes.md + {d}/patch.diff for "
-        "content; cite the target source with `git -C <checkout>` (never `cd <checkout> "
-        "&& git`). `gh` is not authenticated in this session, and git has no credential "
-        "and no transport (it cannot fetch or push, not even to a local path), by design. "
-        f"Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
+        f"content; {grounding} `gh` is not authenticated in this session, and git has no "
+        "credential and no transport (it cannot fetch or push, not even to a local path), "
+        f"by design. Also read {d}/SUMMARY.md §10 ('Act candidates'): fold any 'PR "
         "description must include …' (or commit-scoped) note into the artifact you write "
         "before drafting; a 'tracker-comment must include …' item is NOT yours (you write "
         "only commit-msg.txt + pr-description.md) — leave it (#177).\n"

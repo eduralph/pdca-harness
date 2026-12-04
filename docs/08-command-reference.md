@@ -397,10 +397,16 @@ config:
   and revert need it);
 - the bundle root writable, and free space where the harness cuts worktrees;
 - the tracker `notes_cmd`'s tool resolvable;
-- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a bounded
-  `[leaves.sandbox]` exemption will be seeded — REQUIRED, because a sandbox
-  that cannot start does not fail, it silently does not confine. Both are
-  looked up on the `PATH` a claude leaf gets, which puts the
+- one `reviewer sandbox posture (<role>)` row per command-mode reviewer,
+  advisory and plan advisory, judged as the run will spawn it: `OK` when the
+  harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
+  naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
+  records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
+- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
+  a sandbox that must start — every claude Check leaf the harness confines, a
+  claude plan reviewer, a bounded `[leaves.sandbox]` exemption — REQUIRED,
+  because without them that sandbox cannot start and the leaf refuses to run.
+  Both are looked up on the `PATH` a claude leaf gets, which puts the
   `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
   with a `bwrap` there, the same section adds `nested user namespaces
   (bwrap)`, REQUIRED: whether the `bwrap` a claude leaf resolves on its `PATH`
@@ -452,12 +458,13 @@ or unauthenticated `gh` aborts before any write. Covered in:
 usage: pdca sweep [-h] [--remove] [--dry-run]
 ```
 
-Cleans the harness's own lane, integration and overflow worktrees — never
-bundle artifacts, never the primary checkout. Default: strip build state and
-keep the checkouts warm; `--remove` deletes the lane worktrees too (Do and
-`try` recreate them on demand); `--dry-run` reports only. Runs automatically at
-the publish/freeze boundary per `[driver].sweep_worktrees`; the manual command
-works even when that is `"off"`. Exit 0. Covered in:
+Cleans the harness's own lane, integration and overflow worktrees, and removes
+the publisher copies a killed driver, or a removal that stopped partway, left
+behind — never bundle artifacts, never the primary checkout. Default: strip
+build state and keep the checkouts warm; `--remove` deletes the lane worktrees
+too (Do and `try` recreate them on demand); `--dry-run` reports only. Runs
+automatically at the publish/freeze boundary per `[driver].sweep_worktrees`; the
+manual command works even when that is `"off"`. Exit 0. Covered in:
 [07](07-crosscutting.md#housekeeping-sweep--cleanup).
 
 ## Environment variables

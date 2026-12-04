@@ -90,8 +90,12 @@ def _leaf(script: str) -> LeafConfig:
                       argv=[sys.executable, "-c", script], interactive=False)
 
 
-def _cfg(root: Path, builder: LeafConfig) -> Config:
-    return Config(
+def _cfg(tmp: Path, builder: LeafConfig) -> Config:
+    # The instance and the target checkout (a plain directory) side by side: with no worktree
+    # the builder edits the brief's target checkout, never the instance root (#1029).
+    root = tmp / "instance"
+    (tmp / "target").mkdir(exist_ok=True)
+    cfg = Config(
         root=root,
         bundle_root=root / "results",
         process_dir=root / "process",
@@ -104,6 +108,8 @@ def _cfg(root: Path, builder: LeafConfig) -> Config:
         reviewer=LeafConfig(mode="stub", family="codex"),
         worktree=False,          # edit in place — keep the slice free of git
     )
+    cfg.repo_checkouts = {"org/repo": str(tmp / "target")}
+    return cfg
 
 
 class _Clock:
@@ -122,6 +128,7 @@ class _Clock:
 class _BuilderCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
+        self.target = self.tmp / "target"
         self.cnt = self.tmp / "count.txt"
         self.prompts = self.tmp / "prompt"
         self.seen = self.tmp / "seen"
@@ -137,7 +144,8 @@ class _BuilderCase(unittest.TestCase):
         self.d = self.cfg.bundle("RETRY")
         self.d.mkdir(parents=True)
         (self.d / "brief.md").write_text(
-            "- **Slug:** builder-retry\n- **Test file:** tests/test_x.py\n", encoding="utf-8")
+            "- **Slug:** builder-retry\n- **Repo + branch target:** org/repo @ main\n"
+            "- **Test file:** tests/test_x.py\n", encoding="utf-8")
         self.log = self.d / leaves.BUILD_ERROR_LOG
 
     def _do(self, script: str, *, fails: bool = True) -> str:
@@ -215,7 +223,9 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
         self._do(_TRANSIENT)
         first = self._prompt(1)
         out = self._output_dir(1)
-        self.assertEqual(first, leaves._build_prompt(self.d, self.cfg, output_dir=out),
+        # With no worktree, the prompt names the target checkout it edits (#1029).
+        self.assertEqual(first, leaves._build_prompt(self.d, self.cfg, output_dir=out,
+                                                     edit_root=self.target),
                          "attempt 1 must be sent exactly the prompt every Do is sent")
         self.assertNotIn("RETRY NOTICE", first)
         for n in (2, 3):
@@ -335,7 +345,8 @@ class ASuccessfulBuildIsSpawnedAsToday(_BuilderCase):
         out = (kwargs.get("env") or {}).get("PDCA_DO_OUTPUT", "")  # #976
         self.assertTrue(out, "the builder was given no output directory")
         self.assertEqual(args[2],
-                         leaves._build_prompt(self.d, self.cfg, output_dir=Path(out)))
+                         leaves._build_prompt(self.d, self.cfg, output_dir=Path(out),
+                                              edit_root=self.target))
         self.assertEqual(kwargs["memory_log"], self.d / leaves.BUILD_MEMORY_LOG)
         self.assertEqual(kwargs["label"], f"Do {self.d.name}")
         self.assertTrue(kwargs["stream_json"])

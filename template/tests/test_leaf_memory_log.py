@@ -258,9 +258,14 @@ class SpawnWiring(unittest.TestCase):
     def test_do_build_wires_the_builders_memory_log(self) -> None:
         cfg = _cfg(self.tmp, worktree=False)
         cfg.builder = LeafConfig(mode="command", family="generic", argv=list(_LEAF_ARGV))
+        # A command Do edits the brief's target checkout, never the instance root (#1029).
+        target = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, target, ignore_errors=True)
+        cfg.repo_checkouts = {"org/repo": str(target)}
         d = cfg.bundle("M1")
         d.mkdir(parents=True)
-        (d / "brief.md").write_text("- **Slug:** m\n", encoding="utf-8")
+        (d / "brief.md").write_text("- **Slug:** m\n- **Repo + branch target:** org/repo @ main\n",
+                                    encoding="utf-8")
         seen: dict = {}
 
         def fake_invoke(leaf, workdir, prompt, **kw):
