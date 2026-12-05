@@ -127,6 +127,26 @@ rewritten to state rules 3 and 4.
 - The #655 holds (`flow.py:1104 _runnable`, `_line_lacks_merge` `:1655`,
   `_base_lacks_merge` `:1622`) stay. They decide whether a *prerequisite* is present, which
   pinning does not change.
+- **`Onto branch` publishes** (`_publish_stacked`, `publish.py`, #54) keep their
+  `git apply --check` against the freshly fetched PR branch, and keep failing loudly
+  when that branch moved. The base there is someone's PR branch, not `main`. Merging its
+  new tip in would mix unreviewed PR commits into what was tested. This is a decided
+  exception to rule 2.
+- **`pdca drift`** (`drift.py:73`) stays a manual command. `flow` does not call it:
+  publish's catch-up and its "behind main" note already cover what it would report.
+
+### 7. Turning catch-up off: `[driver].catch_up_base`
+
+Some targets do not allow merge commits on PR branches (for example, branch protection
+that requires linear history). For them, a new `[driver].catch_up_base` setting
+(default `true`) turns off the catch-up merges of rules 2 and 3, leaving the pin only:
+
+- Publish opens the PR on `base_sha` with the "behind main" note whenever `main` has
+  moved.
+- The fold skips the catch-up merge and folds onto the line as it is. A conflict that
+  only `main` brings in is then reported as today.
+
+Pinning (rule 1) and rule 4 do not depend on the setting.
 
 ### Today vs proposed
 
@@ -154,7 +174,12 @@ rewritten to state rules 3 and 4.
   pushed commits, breaks the append-only line (#591) and invalidates the commits stacked
   dependents carry. Rejected.
 - **Wire `drift` into the flow** (`drift.py:73 check_bundle`, `needs-rebase`). That only
-  detects the problem. Kept as an open question below, as a report rather than a gate.
+  detects the problem, and once publish catches up there is little left for it to
+  report. Rejected (see §6).
+- **Detect merge-commit restrictions automatically** (read the repository's merge
+  settings or branch protection, as #626 does for squash) instead of a setting. That
+  needs no configuration, but needs more code and host-specific reads. Rejected in favour
+  of the explicit `catch_up_base` setting (§7).
 
 ## Graduation criteria
 
@@ -166,6 +191,8 @@ rewritten to state rules 3 and 4.
   - publish opens a PR, up to date when the merge is clean, behind with a note when not;
   - the fold does not stop, and no bundle is blamed for `main`'s commit.
 - `SUMMARY.md` shows the `base_sha` each build round used.
+- With `[driver].catch_up_base = false`, the same scenario publishes on `base_sha` with
+  the note and folds without a catch-up merge.
 - #1048 rewrites the documented limits in `docs/07-crosscutting.md` and the `flow.py`
   comment to state the rule.
 
@@ -184,16 +211,19 @@ commit is made by the driver and signed off (`--signoff`), as fold merges alread
 - The bundle record gets one new field. Nothing is removed.
 - Stack-mode lines get extra merge commits from `main`. PR diffs on GitHub are unaffected,
   since the merge-base moves along with them.
-- No `pdca.toml` change is needed. A knob to turn catch-up off is left as an open question.
+- One new, optional `pdca.toml` key, `[driver].catch_up_base` (default `true`).
+  Existing configurations get the catch-up without any change.
 
 ## Open questions
 
-- Should `flow` run `drift` before publish and report `needs-rebase` in the run summary,
-  even though publish now catches up?
-- #947: the `apply --check` path in `publish.py` deliberately "fails loudly if it
-  advanced". Does it follow the new rule or keep failing?
-- Is a `[driver]` knob to turn the catch-up merges off (pin only) wanted for targets that
-  forbid merge commits on PR branches?
-- Should the accepted rule become an ADR, since it changes what "the base" means across
-  the cycle?
+Decided 2026-12-05 (Eduard Ralph):
+
+- **Drift in `flow`:** no. `pdca drift` stays manual (§6).
+- **`apply --check` on `Onto branch` publishes:** keeps failing loudly. A decided
+  exception to rule 2 (§6).
+- **Turning catch-up off:** a `[driver].catch_up_base` setting, default `true` (§7).
+
+Still open:
+
+- Whether the accepted rule also becomes an ADR is decided at acceptance.
 - #756 and #757 (0.67.0): do they still apply once #946 and #948 land? Re-check at Plan.
