@@ -2594,15 +2594,23 @@ def do_build(d: Path, cfg: Config) -> None:
 # builder writes into an output directory of its own; after it exits 0 the driver copies
 # the Do-owned names in (`_bring_in`); a Check- or sign-off-owned file in the bundle stops
 # Do. The builder is not confined (#977), so the driver compares the bundle with a listing
-# taken just before launch and takes out what it planted — in this bundle, not its siblings.
+# taken just before launch, takes out what it planted and puts back, from bytes it holds in
+# memory, what it changed (#920) — in this bundle; other bundles are #1038's.
 # ----------------------------------------------------------------------------
 #: The environment variable a command builder reads its output directory from.
 DO_OUTPUT_ENV = "PDCA_DO_OUTPUT"
 #: ``<instance>.pdca-do/<bundle>-XXXXXXXX``, beside the instance root.
 DO_OUTPUT_SUFFIX = ".pdca-do"
-#: Prefixes of copy-in's temporary/backup files and of an entry being taken out: unowned.
+#: Prefixes of copy-in's temporary/backup files, of an entry being taken out, and of the
+#: entry a put-back builds before renaming it into place (#920): unowned.
 _COPY_IN_PREFIX = ".pdca-copy-in-"
 _REMOVING_PREFIX = ".pdca-removing-"
+_PUT_BACK_PREFIX = ".pdca-put-back-"
+#: What Do holds in memory to put an entry back (#920): a file over the first is held by
+#: its fingerprint only and counts for nothing; past the second, in all, neither is the
+#: entry that would cross it nor any entry after it (:func:`_take_hold`).
+_HOLD_FILE_MAX = 1 << 20
+_HOLD_TOTAL_MAX = 64 << 20
 #: What the driver writes into the bundle WHILE the builder runs: the retry wrapper's logs.
 _WRAPPER_WRITES = frozenset(name.casefold() for name in (BUILD_ERROR_LOG, BUILD_MEMORY_LOG))
 #: The names whose presence makes a bundle read past PLANNED (`state.state`).
@@ -2617,6 +2625,19 @@ class DoRefused(RuntimeError):
     def __init__(self, line: str) -> None:
         super().__init__("Do refused — the reason is the 'Do refused' line printed above")
         self.output = line
+
+
+class _RetryHalt(BaseException):
+    """Raised by Do's prompt callback to stop the retry wrapper before it spawns attempt
+    ``attempt``: the bundle could not be shown to read as it did at launch
+    (:meth:`_Hold.before_retry`, #920). A ``BaseException``, so the wrapper's ``except
+    Exception`` neither records it as the builder's failure nor settles the record (its
+    retry and settlement rules stay as they are for every caller); :func:`_do_build_command`
+    turns it into the one refusal."""
+
+    def __init__(self, attempt: int) -> None:
+        super().__init__(attempt)
+        self.attempt = attempt
 
 
 def _refuse(d: Path, reason: str) -> DoRefused:
@@ -2654,11 +2675,21 @@ def _do_owned_names(d: Path) -> list[str]:
     """What copy-in may bring into bundle ``d``, ``patch.diff`` LAST: the ``do`` rows of
     :data:`state.EVIDENCE_OWNERS` and the brief's test path(s), bundle-relative (one that is
     absolute or climbs out with ``..`` is dropped). Read once per Do, before the builder
-    starts: the brief is a bundle file the builder could rewrite."""
+    starts: the brief is a bundle file the builder could rewrite. A test path another beat
+    owns stays in the list, so copy-in refuses a copy of it (:func:`_dest_refusal`); it
+    never leaves that beat's entry out of what Do audits and holds (:func:`_left_to_do`)."""
     names = [n for n, owner in state.EVIDENCE_OWNERS.items() if owner == state.OWNER_DO]
     names += [t.as_posix() for t in brief.test_files(d / "brief.md")
               if not (t.is_absolute() or ".." in t.parts)]
     return [n for n in dict.fromkeys(names) if n != "patch.diff"] + ["patch.diff"]
+
+
+def _left_to_do(name: str, owned: list[str]) -> bool:
+    """True if bundle entry ``name`` is a path of ``owned`` that may be Do's (:func:`_mine`):
+    only such a path is left out of what Do audits and holds (#920). A test path the brief
+    names that another beat owns — ``./brief.md`` or ``.//notes.json``, which ``owned``
+    holds as ``brief.md`` / ``notes.json`` — is still that beat's: audited, held, put back."""
+    return name in owned and _mine(name)
 
 
 def _output_base(cfg: Config) -> Path:
@@ -2706,9 +2737,12 @@ def _drop_output_dir(cfg: Config, out: Path, *, only_if_empty: bool = False) -> 
 
 
 def _content(p: Path, follow: bool) -> tuple:
-    """A regular file's size and content hash, read from ONE open file (through a link if
-    ``follow``), so it cannot be swapped between the check and the read; else its type."""
+    """A regular file's size, content hash and permission bits, read from ONE open file
+    (through a link if ``follow``), so it cannot be swapped between the check and the read;
+    else its type and permission bits. The bits count (#920): a ``chmod`` alone — a
+    ``0o600`` ``notes.json`` made readable to all — changes what a reader gets."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)  # a FIFO must not block the driver
+    flags |= getattr(os, "O_BINARY", 0)  # Windows: the bytes as they are, not text (#920)
     try:
         fd = os.open(p, flags if follow else flags | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
@@ -2716,11 +2750,11 @@ def _content(p: Path, follow: bool) -> tuple:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return ("other", stat.S_IFMT(st.st_mode))
+            return ("other", stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode))
         h = hashlib.sha256()
         while chunk := os.read(fd, 1 << 20):
             h.update(chunk)
-        return ("file", st.st_size, h.hexdigest())
+        return ("file", st.st_size, h.hexdigest(), stat.S_IMODE(st.st_mode))
     except OSError:
         return ("?",)
     finally:
@@ -2729,9 +2763,10 @@ def _content(p: Path, follow: bool) -> tuple:
 
 def _fingerprint(p: Path) -> tuple:
     """What one bundle entry IS, to tell whether the builder changed it: for it and each
-    entry under it, a file's size and content hash, a link's target AND the content a reader
-    gets through it, a directory's mark, or ``gone`` / ``?``. Walked with a stack, not
-    recursion, so no depth of directories makes it raise; it never enters a linked one."""
+    entry under it, a file's size, content hash and permission bits, a link's target AND
+    the content a reader gets through it, a directory's mark and permission bits, or
+    ``gone`` / ``?``. Walked with a stack, not recursion, so no depth of directories makes
+    it raise; it never enters a linked one."""
     found: list[tuple] = []
     todo = [p]
     while todo:
@@ -2741,7 +2776,7 @@ def _fingerprint(p: Path) -> tuple:
             st = os.lstat(q)
             if stat.S_ISDIR(st.st_mode):
                 todo += [q / n for n in sorted(os.listdir(q), reverse=True)]
-                found.append((rel, "dir"))
+                found.append((rel, "dir", stat.S_IMODE(st.st_mode)))
             elif stat.S_ISLNK(st.st_mode):
                 found.append((rel, "link", os.readlink(q), _content(q, True)))
             else:
@@ -2772,7 +2807,7 @@ class _Audit(NamedTuple):
     """What :func:`_audit_bundle` found in a bundle the builder had access to."""
     held: list[str]     # Check/sign-off files that hold the next Do back; left in place
     planted: list[str]  # audited entries that appeared; taken out
-    changed: list[str]  # audited entries there at launch that changed or went; named only
+    changed: list[str]  # audited entries there at launch that changed or went; put back
     direct: list[str]   # Do-owned paths written straight into the bundle; taken out
 
 
@@ -2781,9 +2816,10 @@ def _audit_bundle(d: Path, before: dict[str, tuple], owned: list[str],
     """Compare bundle ``d`` with its pre-launch listing ``before`` (#976). *planted*: an
     audited entry not there at launch (no beat that runs during Do writes one), or a
     changed rubric snapshot, which the next Do makes again once it is gone (`rubric.load`);
-    *changed*: any other entry there at launch that differs or is gone, not put back
-    (#920); *direct*: a path of ``owned`` that copy-in did not bring (``copied``) and that
-    appeared or changed. Raises ``OSError`` when the bundle cannot be listed."""
+    *changed*: any other entry there at launch that differs or is gone, which the caller
+    puts back from Do's hold (:meth:`_Hold.settle`, #920); *direct*: a path of ``owned``
+    that copy-in did not bring (``copied``) and that appeared or changed. Raises ``OSError``
+    when the bundle cannot be listed."""
     names = sorted(os.listdir(d))
     held = state.later_beat_evidence(d, names)
     audited = [n for n in names if n not in held and _audited(n)]
@@ -2791,10 +2827,36 @@ def _audit_bundle(d: Path, before: dict[str, tuple], owned: list[str],
     changed = [n for n in audited if n in before and _fingerprint(d / n) != before[n]]
     planted += [n for n in changed if n.casefold() == rubric_mod.SNAPSHOT.casefold()]
     changed = [n for n in changed if n not in planted]
-    changed += [n for n in before if n not in owned and n not in names]
+    changed += [n for n in before if not _left_to_do(n, owned) and n not in names]
     direct = [n for n in owned if _mine(n) and n not in copied and os.path.lexists(d / n)
               and _fingerprint(d / n) != before.get(n)]
     return _Audit(held, planted, changed, direct)
+
+
+def _audit_known(d: Path, before: dict[str, tuple], owned: list[str]) -> _Audit:
+    """:func:`_audit_bundle` for a bundle that cannot be listed (#920): each entry of the
+    pre-launch listing ``before`` is read again by its name — so what changed there is still
+    found, and put back — as are the Do-owned paths and the close marker. A plant or a
+    Check/sign-off file under any other name cannot be found without a listing: the caller
+    names the bundle as unlisted. Never raises an ``Exception``."""
+    changed = [n for n in before
+               if not _left_to_do(n, owned) and _fingerprint(d / n) != before[n]]
+    planted = [n for n in changed if _is_snapshot(n) and os.path.lexists(d / n)]
+    if state.CLOSE_MARKER not in before and os.path.lexists(d / state.CLOSE_MARKER):
+        planted.append(state.CLOSE_MARKER)
+    direct = [n for n in owned if _mine(n) and os.path.lexists(d / n)
+              and _fingerprint(d / n) != before.get(n)]
+    return _Audit([], planted, [n for n in changed if n not in planted], direct)
+
+
+def _audit_or_known(d: Path, before: dict[str, tuple],
+                    owned: list[str]) -> tuple[_Audit, Exception | None]:
+    """:func:`_audit_bundle`, or — when the bundle cannot be listed — :func:`_audit_known`
+    and why it could not be listed (#920). Never raises an ``Exception``."""
+    try:
+        return _audit_bundle(d, before, owned), None
+    except Exception as exc:  # noqa: BLE001 — whatever stops the listing, read by name
+        return _audit_known(d, before, owned), exc
 
 
 def _scrub_planted(d: Path, planted: list[str]) -> tuple[list[str], list[str]]:
@@ -2816,15 +2878,7 @@ def _scrub_planted(d: Path, planted: list[str]) -> tuple[list[str], list[str]]:
             stuck.append(name)
             continue
         removed.append(name)
-        try:
-            if aside.is_dir() and not aside.is_symlink():
-                shutil.rmtree(aside)
-            else:
-                aside.unlink()
-        except Exception as exc:  # noqa: BLE001 — e.g. a deep tree's RecursionError (3.11)
-            print(f"leaves: {d.name} — could not delete {json.dumps(aside.name)} "
-                  f"({json.dumps(str(exc))}); under that name it is not state, delete it "
-                  "by hand.", file=sys.stderr)
+        _delete_aside(aside)
     return removed, stuck
 
 
@@ -2842,12 +2896,378 @@ def _odd_past_plan(d: Path, names: list[str]) -> list[str]:
     return [n for n in names if n.casefold() in _PAST_PLAN and not stat.S_ISREG(_lmode(d / n))]
 
 
-def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck: list[str],
-                  changed: list[str], stale: list[str] = ()) -> str:
-    """The ONE line naming what the builder left in the bundle that it must not have (#976).
-    Every name goes through ``json.dumps``, so a newline or terminal escape in one cannot
-    split the line; the state is read, not assumed, and the next step given is the true one."""
+# ----------------------------------------------------------------------------
+# Putting back what the builder changed (#920). The audit names an entry that was there at
+# launch and changed or went; Do's hold puts it back from bytes read into driver memory with
+# the pre-launch listing — nothing the builder can write — and counts it put back only once
+# it reads as that listing says it did. At the end of Do and before each retry.
+# ----------------------------------------------------------------------------
+#: One node of a held entry: its path below the entry (``""`` for the entry itself), its
+#: mode, and its bytes — ``None`` for a directory. A parent comes before its children.
+_HeldNode = tuple[str, int, "bytes | None"]
+
+
+def _is_snapshot(name: str) -> bool:
+    """True for the rubric snapshot, which is never put back: the next Do makes it again."""
+    return name.casefold() == rubric_mod.SNAPSHOT.casefold()
+
+
+def _delete_aside(aside: Path) -> None:
+    """Delete an entry moved aside under an unowned name; a leftover is named, never raised."""
+    try:
+        if stat.S_ISDIR(_lmode(aside)):
+            shutil.rmtree(aside)
+        else:
+            aside.unlink()
+    except Exception as exc:  # noqa: BLE001 — e.g. a deep tree's RecursionError (3.11)
+        print(f"leaves: {aside.parent.name} — could not delete {json.dumps(aside.name)} "
+              f"({json.dumps(str(exc))}); under that name it is not state, delete it by hand.",
+              file=sys.stderr)
+
+
+def _swap_in(tmp: Path, p: Path, stranded: list[Path]) -> None:
+    """Rename ``tmp``, beside ``p``, to ``p``: in one step over a file or a link. A directory
+    at ``p``, or anything there when ``tmp`` is a directory, is first moved aside to an
+    unowned name and deleted once ``tmp`` is in. However the rename is stopped — a failure,
+    or an interrupt between the two renames — what was at ``p`` is moved back rather than
+    leave it missing. When it cannot be moved back, its aside name goes into ``stranded``,
+    so the line can say where the builder's version is (#920). Raises what stopped it."""
+    aside = None
+    try:
+        if os.path.lexists(p) and (stat.S_ISDIR(_lmode(p)) or stat.S_ISDIR(_lmode(tmp))):
+            aside = p.with_name(f"{_REMOVING_PREFIX}{os.urandom(8).hex()}")
+            os.rename(p, aside)
+        os.replace(tmp, p)
+    except BaseException:
+        if aside is not None and os.path.lexists(aside):
+            if os.path.lexists(tmp):  # it never went in: the builder's version goes back
+                if not os.path.lexists(p):
+                    with contextlib.suppress(OSError):
+                        os.rename(aside, p)
+                if os.path.lexists(aside):
+                    stranded.append(aside)
+            else:  # it went in just before an interrupt: the aside is only what it replaced
+                _delete_aside(aside)
+        raise
+    if aside is not None:
+        _delete_aside(aside)
+
+
+def _give_mode(fh, p: Path, mode: int) -> None:
+    """Give ``p``, a new file open as ``fh``, the permission bits ``mode``: through the open
+    file where there is ``os.fchmod``, else by its path (Windows has no ``os.fchmod``
+    before Python 3.13, #920)."""
+    if hasattr(os, "fchmod"):
+        os.fchmod(fh.fileno(), mode)
+    else:
+        os.chmod(p, mode)
+
+
+def _put_back_file(p: Path, want: bytes, mode: int, stranded: list[Path]) -> bool:
+    """Make ``p`` the regular file holding ``want`` again (#920), with ``mode``. Written
+    under a short name, random per call and never derived from ``p``'s, beside it
+    (``open(…, "xb")``, which neither follows nor reuses an entry there), then renamed over
+    it with ``os.replace`` (:func:`_swap_in`, which fills ``stranded``). True once it is in
+    place; never raises an ``Exception``: a put-back that fails is named, not raised."""
+    tmp = p.with_name(f"{_PUT_BACK_PREFIX}{os.urandom(6).hex()}")
+    made = False
+    try:
+        with open(tmp, "xb") as fh:
+            made = True
+            fh.write(want)
+            _give_mode(fh, tmp, mode)
+        _swap_in(tmp, p, stranded)
+        return True
+    except BaseException as exc:
+        if made:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        if not isinstance(exc, Exception):
+            raise
+        return False
+
+
+def _put_back_tree(p: Path, nodes: list[_HeldNode], stranded: list[Path]) -> bool:
+    """Make ``p`` the directory ``nodes`` describe again, whole (#920): each directory and
+    file in it as held and nothing else, built under a short name, random per call, beside
+    it, then renamed into place (:func:`_swap_in`, which fills ``stranded``) — so nothing is
+    written through what the builder left there (a link, a file, a changed tree). True once
+    it is in place; never raises an ``Exception``."""
+    tmp = p.with_name(f"{_PUT_BACK_PREFIX}{os.urandom(6).hex()}")
+    made = False
+    try:
+        dirs: list[tuple[Path, int]] = []
+        for rel, mode, data in nodes:  # a parent before its children
+            q = tmp / rel
+            if data is None:
+                q.mkdir(mode=0o700)
+                made = True
+                dirs.append((q, mode))
+            else:
+                with open(q, "xb") as fh:
+                    fh.write(data)
+                    _give_mode(fh, q, mode)
+        for q, mode in reversed(dirs):  # innermost first, once nothing more goes into it
+            os.chmod(q, mode)
+        _swap_in(tmp, p, stranded)
+        return True
+    except BaseException as exc:
+        if made and os.path.lexists(tmp):
+            _delete_aside(tmp)
+        if not isinstance(exc, Exception):
+            raise
+        return False
+
+
+def _entry_nodes(p: Path) -> tuple[list[tuple[str, int, int | None]], bool]:
+    """The real directories and regular files of bundle entry ``p`` as ``(path below it,
+    mode, size)`` — size ``None`` for a directory — a parent before its children; and
+    whether that is all of it: False when something in it is no regular file or real
+    directory (a link, a FIFO) or a directory in it cannot be listed. Walked with a stack,
+    not recursion, as :func:`_fingerprint` is."""
+    nodes: list[tuple[str, int, int | None]] = []
+    whole = True
+    todo = [""]
+    while todo:
+        rel = todo.pop()
+        try:
+            st = os.lstat(p / rel)
+            if stat.S_ISDIR(st.st_mode):
+                nodes.append((rel, stat.S_IMODE(st.st_mode), None))
+                todo += [f"{rel}/{n}" if rel else n
+                         for n in sorted(os.listdir(p / rel), reverse=True)]
+            elif stat.S_ISREG(st.st_mode):
+                nodes.append((rel, stat.S_IMODE(st.st_mode), st.st_size))
+            else:
+                whole = False
+        except OSError:
+            whole = False
+    return nodes, whole
+
+
+def _read_held(p: Path) -> bytes:
+    """The bytes of regular file ``p``, read from ONE open file that follows no link, does
+    not block on a FIFO and, on Windows, is read as bytes, not text. Raises ``OSError`` when
+    it cannot be read, or is no longer a regular file of at most :data:`_HOLD_FILE_MAX`
+    bytes."""
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{p.name} is no longer a regular file")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(fd, 1 << 20):
+            size += len(chunk)
+            if size > _HOLD_FILE_MAX:
+                raise OSError(f"{p.name} grew past {_HOLD_FILE_MAX} bytes as it was read")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+class _Hold:
+    """What one Do holds to put back what its builder changes in the bundle (#920): the
+    launch bytes of each audited entry that can be held (:func:`_take_hold`), in driver
+    memory only. ``restored`` / ``lost``: the entries this Do has put back / found changed
+    and could not put back so far; ``removed``: what an attempt planted that was taken out
+    before a retry. All three are carried to the end of Do — so a Do one attempt of which
+    changed or planted anything is refused even when a later attempt was clean.
+    ``stranded``: for an entry of ``lost``, the unowned name in the bundle where its put-back
+    moved the builder's version and could not move it back from — kept, however many times
+    the entry is settled again, until it is back. ``stopped``: an interrupt that landed
+    inside a put-back; once the line naming what is left is out, the caller raises it
+    (:meth:`raise_stopped`)."""
+
+    def __init__(self, held: dict[str, list[_HeldNode]]) -> None:
+        self.held = held
+        self.restored: list[str] = []
+        self.lost: list[str] = []
+        self.removed: list[str] = []
+        self.stranded: dict[str, str] = {}
+        self.stopped: BaseException | None = None
+
+    def settle(self, d: Path, before: dict[str, tuple], changed: list[str]) -> None:
+        """Put back each entry of ``changed`` that is held; it counts as put back only once
+        it reads as the pre-launch listing ``before`` says it did, and is ``lost`` otherwise,
+        as is an entry held by fingerprint only. The rubric snapshot is not put back: the
+        next Do makes it again. An interrupt inside a put-back stops the put-backs: that
+        entry is ``lost`` unless it reads as at launch, every one after it is ``lost``, and
+        the interrupt is kept in ``stopped``. An entry settled again — at the end of a Do
+        whose put-back before a retry stranded the builder's version — keeps that aside's
+        name while it is not back; once it is, the aside is deleted, as a put-back that went
+        in deletes its own. Never raises an ``Exception``."""
+        for name in changed:
+            nodes = None if _is_snapshot(name) else self.held.get(name)
+            stranded: list[Path] = []
+            back = False
+            if nodes is not None and self.stopped is None:
+                try:
+                    back = (_put_back_entry(d / name, nodes, stranded)
+                            and _fingerprint(d / name) == before.get(name))
+                except BaseException as exc:  # noqa: BLE001 — an interrupt: named, re-raised
+                    self.stopped = exc
+                    back = _fingerprint(d / name) == before.get(name)
+            for seen in (self.restored, self.lost):
+                if name in seen:
+                    seen.remove(name)
+            (self.restored if back else self.lost).append(name)
+            if back:  # what an earlier put-back stranded is only the builder's version now
+                aside = self.stranded.pop(name, None)
+                if aside is not None:
+                    _delete_aside(d / aside)
+            elif stranded:
+                self.stranded[name] = stranded[0].name
+            # Else nothing was stranded this time (with the entry missing, nothing is moved
+            # aside): an earlier put-back's aside, if any, still holds the builder's version
+            # and stays named.
+
+    def raise_stopped(self) -> None:
+        """Raise the interrupt that landed inside a put-back, if one did (#920)."""
+        if self.stopped is not None:
+            raise self.stopped
+
+    def before_retry(self, d: Path, before: dict[str, tuple], owned: list[str]) -> bool:
+        """Before a retry is spawned: put back what the attempts so far changed and take out
+        what they planted, so every entry another beat owns reads as it did at launch —
+        there or not there. False — the retry must not be spawned, and the end of Do (run
+        next) names what is left — when anything could not be put back or taken out, a
+        Check or sign-off file is there (it stays, as the hold of every later Do), the
+        bundle cannot be listed, or an interrupt landed inside a put-back (``stopped``: a
+        Ctrl-C stops the Do even when the entry it landed in went back in). The rubric
+        snapshot waits for the end of Do: each retry is sent the rubric text read before
+        attempt 1, so it never reads the snapshot. What an attempt wrote straight into the
+        bundle under a Do-owned name is Do's own, and also left for the end of Do
+        (:func:`_bring_in`)."""
+        try:
+            audit = _audit_bundle(d, before, owned)
+        except Exception:  # noqa: BLE001 — what cannot be listed cannot be shown as at launch
+            return False
+        removed, stuck = _scrub_planted(d, [n for n in audit.planted if not _is_snapshot(n)])
+        self.removed += [n for n in removed if n not in self.removed]
+        self.settle(d, before, [n for n in audit.changed if not _is_snapshot(n)])
+        return self.stopped is None and not (self.lost or stuck or audit.held)
+
+
+def _put_back_entry(p: Path, nodes: list[_HeldNode], stranded: list[Path]) -> bool:
+    """Put held entry ``p`` back: a file with :func:`_put_back_file`, a directory whole."""
+    _rel, mode, data = nodes[0]
+    if data is not None:
+        return _put_back_file(p, data, mode, stranded)
+    return _put_back_tree(p, nodes, stranded)
+
+
+def _unreadable(before: dict[str, tuple], owned: list[str]) -> list[str]:
+    """What the listing ``before`` (:func:`_bundle_listing`) could not read outside what of
+    ``owned`` is left to Do (:func:`_left_to_do`): each path it marks "?" (`_fingerprint`), a
+    file it could not open or read or a directory it could not list — named with "/" on
+    every host, as `_fingerprint` keeps the path below an entry as ``os.sep`` gives it
+    (#920)."""
+    return [n + node[0].replace(os.sep, "/") for n in before if not _left_to_do(n, owned)
+            for node in before[n] if node[1:] == ("?",)]
+
+
+def _refuse_unreadable(d: Path, unreadable: list[str]) -> None:
+    """Refuse Do, before the builder starts, when ``unreadable`` names anything audited in
+    bundle ``d`` that the driver cannot read (#920)."""
+    if unreadable:
+        raise _refuse(d, f"cannot read {json.dumps(sorted(set(unreadable)))} in the bundle, so "
+                         "a change the builder made to it could be neither seen nor put back; "
+                         "the builder was not started. Make it readable, then re-run.")
+
+
+def _take_hold(d: Path, before: dict[str, tuple], owned: list[str]) -> _Hold:
+    """Hold, in driver memory, the bytes of each audited entry of bundle ``d`` there at
+    launch, so Do can put back what its builder changes (#920). Taken right after the
+    pre-launch listing ``before``, against which a put-back is judged.
+
+    An entry is held whole or not at all, and what is held is capped, counted in one fixed
+    order and never in listing order, so a bundle holds the same entries on every host:
+    ``brief.md``, the other regular files sorted by name, then each real directory sorted by
+    name, its files in sorted path order. A file over :data:`_HOLD_FILE_MAX` bytes is held
+    by its fingerprint only (named when it changed, never put back) and counts for nothing;
+    the first one that would take the running total past :data:`_HOLD_TOTAL_MAX`, and every
+    entry after it, is held by its fingerprint only too. A directory with one such file in
+    it, or with anything in it that is no regular file or real directory (a link, a FIFO),
+    is held by its fingerprint only as a whole — never in part: a partial tree would leave
+    out what the builder's version had there. So is a top-level link or FIFO, and so is the
+    rubric snapshot, which the next Do makes again.
+
+    Raises :class:`DoRefused`, before the builder starts, when an audited regular file
+    cannot be read or an audited directory listed: the builder could change it unseen."""
+    names = [n for n in before if not _left_to_do(n, owned) and not _is_snapshot(n)]
+    unreadable = _unreadable(before, owned)
+    files = sorted((n for n in names if stat.S_ISREG(_lmode(d / n))),
+                   key=lambda n: (n != "brief.md", n))
+    dirs = sorted(n for n in names if stat.S_ISDIR(_lmode(d / n)))
+    held: dict[str, list[_HeldNode]] = {}
+    total, full = 0, False
+    for name in [*files, *dirs]:
+        nodes, whole = _entry_nodes(d / name)
+        whole = whole and not full  # an entry after the one that crossed the cap
+        for _rel, _mode, size in sorted((node for node in nodes if node[2] is not None),
+                                        key=lambda node: node[0]):
+            if size > _HOLD_FILE_MAX:  # by its fingerprint only; it never counts
+                whole = False
+                continue
+            full = full or total + size > _HOLD_TOTAL_MAX
+            if full:
+                whole = False
+            else:
+                total += size
+        if not whole:
+            continue
+        try:
+            held[name] = [(rel, mode, None if size is None else _read_held(d / name / rel))
+                          for rel, mode, size in nodes]
+        except OSError:
+            unreadable.append(name)
+    _refuse_unreadable(d, unreadable)
+    return _Hold(held)
+
+
+def _put_back_said(hold: _Hold) -> list[str]:
+    """The clauses naming each entry there at launch that the builder changed or removed:
+    put back as it was (``hold.restored``), or not (``hold.lost``, #920) — bar a rubric
+    snapshot that went, which the next Do makes again — and, for one whose put-back moved
+    the builder's version aside and could not move it back, where that version is now.
+    Names go through ``json.dumps``."""
     said = []
+    if hold.restored:
+        said.append(f"{json.dumps(hold.restored)}, there when the builder started, changed or "
+                    "went while it ran and was put back as it was then")
+    snapshot = [n for n in hold.lost if _is_snapshot(n)]
+    lost = [n for n in hold.lost if not _is_snapshot(n)]
+    if lost:
+        said.append(f"{json.dumps(lost)}, there when the builder started, changed or went "
+                    "while it ran and could NOT be put back: put those right by hand now — the "
+                    "next Do, which a `pdca flow` run can start by itself in its next round, "
+                    "builds on them as they are and does not flag them again")
+    for name, aside in hold.stranded.items():
+        said.append(f"to put {json.dumps(name)} back, the builder's version of it was moved to "
+                    f"{json.dumps(aside)} in the bundle and could not be moved back: it is "
+                    f"there now, so move it back to {json.dumps(name)} by hand")
+    if snapshot:
+        said.append(f"{json.dumps(snapshot)} went while it ran; the next Do makes it again")
+    return said
+
+
+def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck: list[str],
+                  hold: _Hold, stale: list[str] = (),
+                  unlisted: Exception | None = None) -> str:
+    """The ONE line naming what the builder left in the bundle that it must not have (#976),
+    and each entry there at launch that it changed: put back (``hold.restored``) or not
+    (``hold.lost``, #920). ``unlisted``: why the bundle could not be listed, when it could
+    not — what was there at launch was then read by its name (:func:`_audit_known`), but
+    nothing shows what else is there. Every name goes through ``json.dumps``, so a newline or
+    terminal escape in one cannot split the line; the state is read, not assumed, and the
+    next step given is the true one."""
+    said = []
+    if unlisted is not None:
+        said.append(f"the bundle could not be listed ({json.dumps(repr(unlisted))}), so it "
+                    "cannot be shown to hold no Check/sign-off file or other file the "
+                    "builder added")
     if held:
         said.append(f"the bundle holds files only Check or sign-off may write: "
                     f"{json.dumps(held)}")
@@ -2857,11 +3277,7 @@ def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck:
     if stuck:
         said.append(f"{json.dumps(stuck)}, written straight into the bundle, could NOT be "
                     "taken out")
-    if changed:
-        said.append(f"{json.dumps(changed)}, there when the builder started, changed or went "
-                    "while it ran and is not put back (#920): put those right by hand now — the "
-                    "next Do, which a `pdca flow` run can start by itself in its next round, "
-                    "builds on them as they are and does not flag them again")
+    said += _put_back_said(hold)
     if stale:
         said.append(f"{json.dumps(stale)}, in the bundle from before this Do, has no copy in "
                     "the builder's output directory, so it is not this Do's")
@@ -2877,8 +3293,13 @@ def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck:
                f"{json.dumps(str(d))}.")
     elif stuck or stale:
         nxt = f"move {json.dumps([*stuck, *stale])} out of {json.dumps(str(d))} before a re-run."
-    elif changed:
+    elif unlisted is not None:
+        nxt = (f"before a re-run, make {json.dumps(str(d))} listable again and look in it by "
+               "hand for anything the builder added.")
+    elif any(not _is_snapshot(n) for n in hold.lost):
         nxt = "a re-run is not refused for them."
+    elif hold.restored or hold.lost:
+        nxt = "a plain re-run builds on the bundle as it was before this Do."
     else:
         nxt = f"a builder writes its outputs only to ${DO_OUTPUT_ENV}."
     return (f"after the builder {how}, {'; '.join(said)}. Nothing was copied in and the "
@@ -3056,8 +3477,8 @@ def _copy_in_left_unsafe(d: Path, before: dict[str, tuple], owned: list[str],
     return ("once copy-in was done, " + "; ".join(said)) if said else None
 
 
-def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str], *,
-              refuse_with: str = "") -> bool:
+def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str],
+              hold: _Hold, *, refuse_with: str = "") -> bool:
     """After a builder exited 0: take in its Do-owned outputs, or refuse (#976). True once
     they are in; False when it staged no ``patch.diff``: then nothing is copied in, as
     notes or a test alone would sit in a PLANNED bundle with no copy in the next Do's
@@ -3065,38 +3486,38 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
     reason found outside the bundle — a git redirect — to copy nothing in: what the builder
     planted in the bundle is still taken out first.
 
-    What the builder planted or wrote straight into the bundle is taken back out. Nothing
-    is copied in, and Do raises with ONE line naming everything found, while a Check or
-    sign-off file is there (it stays, and holds every later Do back), when anything else
-    appeared or changed, when a plant could not be taken out or was no regular file at
-    ``patch.diff`` / the close marker, or when a Do-owned file in the bundle (written
-    straight into it, or there from before) has no copy in the output directory to replace
-    it. Otherwise copy-in, then the read-back, which takes the copy-in out again."""
-    try:
-        audit = _audit_bundle(d, before, owned)
-    except Exception as exc:  # noqa: BLE001 — whatever stops the audit, it fails closed
-        names = [n for n in ("patch.diff", state.CLOSE_MARKER) if os.path.lexists(d / n)]
-        stuck = _scrub_planted(d, names)[1]
-        also = (f"; {json.dumps(stuck)}, written straight into it, could NOT be taken out"
-                if stuck else "")
-        raise _refuse(d, f"cannot read the bundle after the builder exited "
-                         f"({json.dumps(repr(exc))}), so it cannot be shown to hold no "
-                         f"Check/sign-off files{also}; nothing was copied in.") from exc
+    What the builder planted or wrote straight into the bundle is taken back out, and what
+    it changed that was there at launch is put back from ``hold`` (#920). Nothing is copied
+    in, and Do raises with ONE line naming everything found, while a Check or sign-off file
+    is there (it stays, and holds every later Do back), when anything else appeared or
+    changed — in this attempt or an earlier one of the same Do (``hold`` carries those) —
+    when a plant could not be taken out or was no regular file at ``patch.diff`` / the
+    close marker, or when a Do-owned file in the bundle (written straight into it, or there
+    from before) has no copy in the output directory to replace it. Otherwise copy-in, then
+    the read-back, which takes the copy-in out again. A bundle that cannot be listed fails
+    closed: what was there at launch is still read by its name and put back, and Do
+    refuses, naming it (#920)."""
+    audit, unlisted = _audit_or_known(d, before, owned)
     odd = _odd_past_plan(d, [*audit.planted, *audit.direct])
     removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
+    hold.settle(d, before, audit.changed)
     # What a copy from the output directory replaces: a Do-owned name, or the close marker
-    # (replaced by the staged patch.diff). With no such copy staged it fails closed; with no
-    # patch.diff staged nothing is copied, so nothing replaces it.
+    # (replaced by the staged patch.diff) — written by the attempt that exited 0. With no
+    # such copy staged it fails closed; with no patch.diff staged nothing is copied, so
+    # nothing replaces it.
     no_patch = not os.path.lexists(staging / "patch.diff")
     replaced = [n for n in removed if n in audit.direct or n.casefold() in _PAST_PLAN]
     unstaged = [n for n in replaced if no_patch
                 or not os.path.lexists(staging / (n if n in audit.direct else "patch.diff"))]
     stale = [n for n in owned if _mine(n) and n not in audit.direct
              and os.path.lexists(d / n) and not os.path.lexists(staging / n)]
-    if (audit.held or audit.changed or stuck or odd or unstaged or stale
-            or any(n not in replaced for n in removed)):
-        raise _refuse(d, _planted_line(d, "exited", audit.held, removed, stuck,
-                                       audit.changed, stale))
+    # What an earlier attempt planted was taken out before a retry (#920): no copy replaces
+    # it — a close marker included — so it refuses this Do whatever the last attempt staged.
+    removed += [n for n in hold.removed if n not in removed]
+    if (unlisted is not None or audit.held or hold.removed or hold.restored or hold.lost
+            or stuck or odd or unstaged or stale or any(n not in replaced for n in removed)):
+        raise _refuse(d, _planted_line(d, "exited", audit.held, removed, stuck, hold, stale,
+                                       unlisted)) from unlisted
     if refuse_with:
         raise _refuse(d, f"{refuse_with}. Nothing was copied in; the builder's output stays in "
                          f"{json.dumps(str(staging))}.")
@@ -3114,13 +3535,16 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         raise
     if unsafe:
         left = _undo_copy_in(undo, copied, made)
-        with contextlib.suppress(OSError):  # …and whatever appeared beside it goes too
-            again = _audit_bundle(d, before, owned)
-            left += _scrub_planted(d, [*again.planted, *again.direct])[1]
+        # …and whatever appeared beside it goes too, and what changed is put back (#920) —
+        # read by name when the bundle cannot be listed.
+        again = _audit_or_known(d, before, owned)[0]
+        left += _scrub_planted(d, [*again.planted, *again.direct])[1]
+        hold.settle(d, before, again.changed)
         undone = ("what copy-in had added, and anything that had appeared, was taken out "
                   "again" if not left else
                   f"{json.dumps(sorted(set(left)))} could NOT be taken out again; move those "
                   "out by hand")
+        undone += "".join(f"; {s}" for s in _put_back_said(hold))
         raise _refuse(d, f"{unsafe}; {undone}. The builder's output stays in "
                          f"{json.dumps(str(staging))}. Move any Check or sign-off file out "
                          f"of {json.dumps(str(d))}, then re-run.")
@@ -3136,23 +3560,32 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
 
 
 def _clean_after_builder(d: Path, before: dict[str, tuple], owned: list[str],
-                         how: str) -> None:
+                         how: str, hold: _Hold) -> None:
     """After a builder that failed, raised or was stopped (#976): nothing is copied in,
-    what it planted is taken out, and all it left that it must not have is named on ONE
-    line. Never raises an ``Exception``: the caller re-raises the builder's own failure."""
+    what it planted is taken out, what it changed is put back (#920), and all it left that
+    it must not have is named on ONE line. Never raises an ``Exception``: the caller
+    re-raises the builder's own failure."""
     try:
-        try:
-            audit = _audit_bundle(d, before, owned)
-        except Exception:  # noqa: BLE001 — still take out what makes it read past PLANNED
-            names = [n for n in ("patch.diff", state.CLOSE_MARKER) if os.path.lexists(d / n)]
-            audit = _Audit([], names, [], [])
-        removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
-        if audit.held or removed or stuck or audit.changed:
-            print(f"leaves: {d.name} — "
-                  f"{_planted_line(d, how, audit.held, removed, stuck, audit.changed)}",
-                  file=sys.stderr, flush=True)
+        line = _after_builder_line(d, before, owned, how, hold)
+        if line:
+            print(f"leaves: {d.name} — {line}", file=sys.stderr, flush=True)
     except Exception:  # noqa: BLE001 — the report must not replace what it reports on
         pass
+
+
+def _after_builder_line(d: Path, before: dict[str, tuple], owned: list[str], how: str,
+                        hold: _Hold) -> str | None:
+    """:func:`_clean_after_builder`'s clean-up; returns its one line, or ``None`` when the
+    builder left nothing to name — in any attempt of this Do (``hold`` carries those). A
+    bundle that cannot be listed is read by name (:func:`_audit_known`), so what was there
+    at launch is still put back, and the line says the bundle could not be listed."""
+    audit, unlisted = _audit_or_known(d, before, owned)
+    removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
+    removed += [n for n in hold.removed if n not in removed]  # taken out before a retry
+    hold.settle(d, before, audit.changed)
+    if unlisted is not None or audit.held or removed or stuck or hold.restored or hold.lost:
+        return _planted_line(d, how, audit.held, removed, stuck, hold, unlisted=unlisted)
+    return None
 
 
 def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
@@ -4145,7 +4578,9 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     # (`_build_prompt(dead_attempts=…)`) — `worktree.ensure` and the output directory were
     # set up once, above, so both still hold whatever the dead attempt left. Each retry
     # gets the rubric text read here (#976): reading it again would re-create a snapshot a
-    # dead attempt deleted, and hide that from the audit. `spent` counts
+    # dead attempt deleted, and hide that from the audit. The bundle, though, a retry reads
+    # as it was at launch: what the attempts before it changed there is put back first and
+    # what they planted is taken out, or the retry is not spawned (#920). `spent` counts
     # the attempts actually spawned (the wrapper asks for attempt N's prompt right before
     # spawning it), which is what the failure report names — not the budget.
     try:
@@ -4156,12 +4591,19 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         rubric = rubric_mod.for_builder(d, cfg, worktree_root=wt)
         first = _build_prompt(d, cfg, worktree_root=wt, output_dir=out, rubric=rubric,
                               edit_root=edit_root)
+        # An audited file the driver cannot read refuses Do (#920), so it is looked for
+        # before the attempt is counted.
+        _refuse_unreadable(d, _unreadable(_bundle_listing(d, owned), owned))
         # The attempt is counted once nothing is left that refuses Do before launch (#1029):
         # a refused Do — an isolation failure included — counts none.
         _record_loop_attempt(d, n, builder, cfg)
         # The pre-launch listing (#976), taken LAST — after the driver's own Do-time writes
         # (the attempt ledger, the rubric snapshot) — and the builder is judged against it.
         before = _bundle_listing(d, owned)
+        # …with the launch bytes of what it audits, held in driver memory to put back what
+        # the builder changes (#920). What it cannot read now refuses Do here, though the
+        # attempt is then counted: it became unreadable after the check above.
+        hold = _take_hold(d, before, owned)
     except BaseException:
         _drop_output_dir(cfg, out)  # nothing was launched: nothing in it is the builder's
         raise
@@ -4170,6 +4612,8 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
 
     def prompt_for(attempt: int) -> str:
         nonlocal spent
+        if attempt > 1 and not hold.before_retry(d, before, owned):
+            raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
         spent = attempt
         if attempt == 1:
             return first
@@ -4194,24 +4638,50 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
             # (copy-in's checks, the gates), what tells git where a repository is gets
             # checked and put back, and an unconfined run says so, once per Do (#1029).
             redirects = _after_builder(d, unconfined, links)
+    except _RetryHalt as halt:
+        # What an earlier attempt changed or planted could not all be put back or taken out,
+        # a Check or sign-off file is there, the bundle could not be listed, or a Ctrl-C
+        # landed inside a put-back, so attempt N was not spawned (#920). The refusal is the
+        # driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
+        # Exception`, so no record was settled to say the builder failed, and this clean-up
+        # and its one line are the only ones. An interrupt that landed inside a put-back
+        # (`hold.stopped`) goes on once that line is out.
+        how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
+               f"{halt.attempt} started" if hold.stopped is not None else
+               f"failed on attempt {halt.attempt - 1} and was not retried, as the bundle "
+               "could not be shown to read as it did at launch")
+        try:
+            line = _after_builder_line(d, before, owned, how, hold)
+        except Exception:  # noqa: BLE001 — the refusal must still be raised
+            line = None
+        _drop_output_dir(cfg, out, only_if_empty=True)
+        refused = _refuse(d, line or (
+            f"after the builder failed on attempt {halt.attempt - 1}, the bundle could not be "
+            f"shown to read as it did at launch, so attempt {halt.attempt} was not started "
+            "and nothing was copied in."))
+        hold.raise_stopped()
+        raise refused from None
     except OSError as unwritable:
         # The bundle could not hold the builder's settled record. The wrapper raises that
         # write's OSError FROM the builder's own failure; Do's contract is that the
         # builder's failure — not the bookkeeping about it — reaches the flow (#286).
         err = unwritable.__cause__
         if err is None:  # an OSError of the builder's own: it may have planted first (#976)
-            _clean_after_builder(d, before, owned, "failed")
+            _clean_after_builder(d, before, owned, "failed", hold)
             _drop_output_dir(cfg, out, only_if_empty=True)
+            hold.raise_stopped()
             raise
         print(f"leaves: {d.name} — could not write {BUILD_ERROR_LOG} ({unwritable})",
               file=sys.stderr)
     except BaseException as exc:
         # The builder (or the wrapper) raised, or a KeyboardInterrupt / SystemExit landed
         # while it ran (#976). It may have planted first, so it gets the failed builder's
-        # clean-up before the error goes on.
+        # clean-up before the error goes on — or, once its line is out, an interrupt that
+        # landed inside a put-back (#920).
         _clean_after_builder(d, before, owned,
-                             "failed" if isinstance(exc, Exception) else "was stopped")
+                             "failed" if isinstance(exc, Exception) else "was stopped", hold)
         _drop_output_dir(cfg, out, only_if_empty=True)
+        hold.raise_stopped()
         raise
     if err is None:
         # Copy-in is refused when the builder changed what tells git where a repository is
@@ -4222,22 +4692,27 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
                "symbolic link or could not be checked (named above)" if changed or linked
                else "")
         try:
-            taken = _bring_in(d, out, before, owned, refuse_with=why)
+            taken = _bring_in(d, out, before, owned, hold, refuse_with=why)
         except BaseException as exc:
             # A refusal cleaned up and printed its line itself; anything else (an I/O
             # failure copy-in undid, an interrupt) gets the same clean-up as above.
             if not isinstance(exc, DoRefused):
                 _clean_after_builder(d, before, owned,
-                                     "exited" if isinstance(exc, Exception) else "was stopped")
+                                     "exited" if isinstance(exc, Exception) else "was stopped",
+                                     hold)
             _drop_output_dir(cfg, out, only_if_empty=True)  # kept for the report if not empty
+            hold.raise_stopped()
             raise
         # Taken in: the output directory has served its purpose. Else kept, unless empty.
         _drop_output_dir(cfg, out, only_if_empty=not taken)
         return
-    # A failed builder copies nothing in (#976). What it planted goes, named on one line
-    # with any later-beat file it left; that never masks its own failure, re-raised below.
-    _clean_after_builder(d, before, owned, "failed")
+    # A failed builder copies nothing in (#976). What it planted goes and what it changed
+    # is put back (#920), named on one line with any later-beat file it left; that never
+    # masks its own failure, re-raised below (an interrupt that landed inside a put-back
+    # goes on instead, once that line is out).
+    _clean_after_builder(d, before, owned, "failed", hold)
     _drop_output_dir(cfg, out, only_if_empty=True)
+    hold.raise_stopped()
     if getattr(err, "transient", False):
         print(f"leaves: {d.name} — transient: the builder leaf exited "
               f"{getattr(err, 'returncode', '?')} on transient infra (before emitting any "
