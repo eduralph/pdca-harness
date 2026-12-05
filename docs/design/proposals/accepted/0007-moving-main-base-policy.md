@@ -1,7 +1,8 @@
 ---
 created: 05.12.2026 12:00
 type: proposal
-status: draft
+status: accepted
+accepted: 05.12.2026
 author: Eduard Ralph
 tracking-issue: https://github.com/eduralph/pdca-harness/issues/1049
 tags:
@@ -234,6 +235,7 @@ Follow-ups this proposal does not settle:
   line bundles no longer fit `main`. #948 should record them (not only the paths) in
   its warning, and #756 and #757 build on that result: they depend on #948.
 
-Still open:
+Decided at acceptance (05.12.2026):
 
-- Whether the accepted rule also becomes an ADR is decided at acceptance.
+- **ADR:** yes. The rule that "the base" is a pinned commit per bundle, met with the
+  current `main` only at publish and fold, is recorded as ADR-0023 (Proposed).
