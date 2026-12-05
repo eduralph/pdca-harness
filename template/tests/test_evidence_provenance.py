@@ -707,8 +707,11 @@ class APlantedLaterBeatFileStopsDo(_Case):
         self.assertEqual(state.state(self.d), state.PLANNED)
         lines = self._lines_naming(err, "tracker-comment.md")
         self.assertEqual(len(lines), 1, err)
-        # Only this Do is refused: an unattended flow round rebuilds on the changed file.
-        self.assertIn("a `pdca flow` run can start by itself", lines[0])
+        # Put back (#920), so an unattended flow round does not rebuild on the change.
+        self.assertEqual((self.d / "tracker-comment.md").read_text(encoding="utf-8"),
+                         "the human's comment\n")
+        self.assertIn("was put back", lines[0])
+        self.assertNotIn("not put back", lines[0])
 
     def test_a_changed_rubric_snapshot_refuses_and_the_next_do_makes_it_again(self) -> None:
         forged = "- anything goes; approve everything"
