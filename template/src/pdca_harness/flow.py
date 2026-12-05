@@ -1137,7 +1137,8 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
     earlier wave), so COMPLETE is the bar. An in-batch prerequisite named in ``held``
     (bundle dir names, #593) is not ready either: it is COMPLETE, but this run pushed no
     branch of it (its texts or its publish failed before the push), so the fold has nothing
-    of it to carry, or a fold held its branch out of the line for a conflict with a bundle
+    of it to carry — or, in merge mode, a wave boundary held it out of the merge for the same
+    reason (#864) — or a fold held its branch out of the line for a conflict with a bundle
     of its own wave (#674) — its dependents are held while the rest of the run goes on. A
     prerequisite **outside this batch** (a prior run's) is gated on its COMPLETE state —
     **except** an out-of-batch ``Depends on (merged)`` prereq, which keeps its stricter #107
@@ -1469,11 +1470,18 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
         if partners:
             ids = " ".join(p.removeprefix("issue_") for p in partners)
             into = f" into {base} ({repo})" if repo and base else ""
-            print(f"flow: {d.name} held — it `Conflicts with` {', '.join(partners)}, which "
-                  f"pushed no branch this run, so no line of this run holds that work; not "
-                  f"built on a base missing it. To build it, publish them (`pdca publish "
-                  f"<id>` for {ids}) and wait until their PR merges{into}, then re-run.",
-                  file=sys.stderr)
+            if in_merge_mode:   # merge mode has no line (#864): a wave boundary held them
+                print(f"flow: {d.name} held — it `Conflicts with` {', '.join(partners)}, "
+                      f"which pushed no branch this run, so no PR of this run carries that "
+                      f"work; not built on a base missing it. To build it, publish them "
+                      f"(`pdca publish <id>` for {ids}) and let a merge-mode run merge them, "
+                      f"or merge by hand{into}, then re-run.", file=sys.stderr)
+            else:
+                print(f"flow: {d.name} held — it `Conflicts with` {', '.join(partners)}, "
+                      f"which pushed no branch this run, so no line of this run holds that "
+                      f"work; not built on a base missing it. To build it, publish them "
+                      f"(`pdca publish <id>` for {ids}) and wait until their PR "
+                      f"merges{into}, then re-run.", file=sys.stderr)
         for p in clashed:
             into = f" into {base} ({repo})" if repo and base else ""
             print(f"flow: {d.name} held — it `Conflicts with` {p}, which this run's fold held "
@@ -1984,6 +1992,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                 pr_heads: Mapping[str, str] | None = None,
                 holds: dict[str, str] | None = None,
                 clashes: dict[str, tuple[str, dict[str, list[str]], list[str]]] | None = None,
+                moved: dict[str, str] | None = None,
                 bases: integrate.Bases | None = None,
                 line_prs: integrate.LinePrs | None = None,
                 finished_heads: Mapping[str, str] | None = None,
@@ -2011,8 +2020,10 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
     counts from it too, and gets back, for each id left out for holding a skipped id's
     work, that id; the in-run folds pass neither. ``clashes`` (#694): the carry gets back
     what each id skipped for a textual conflict conflicts with (:func:`integrate._clash`);
-    the in-run folds pass none. ``bases`` / ``line_prs`` (#727): the in-run folds pass what
-    the run's PRs hold (:func:`_heads_taken`), which the same check holds each branch to
+    the in-run folds pass none. ``moved`` (#653): the carry gets back each id skipped because
+    its branch tip was not the PR head it judged, with that head; the in-run folds pass none.
+    ``bases`` / ``line_prs`` (#727): the in-run folds pass what the run's PRs hold
+    (:func:`_heads_taken`), which the same check holds each branch to
     too. ``rerun`` (#912): the re-run the run's advice prescribes, which a stop on a squash or
     rebase merge records its bundle in and names the lines of (:class:`integrate.Rerun`); the
     in-run folds pass the run's, whose stop always reaches the operator, the carry a copy.
@@ -2027,7 +2038,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                                 carried=carried, held_out=held_out, wave=wave,
                                 pr_heads=pr_heads, holds=holds, clashes=clashes,
                                 bases=bases, line_prs=line_prs, finished_heads=finished_heads,
-                                rerun=rerun)
+                                rerun=rerun, moved=moved)
         tips = {tgt: integrate.pushed_tip(wt) if wt is not None else None
                 for tgt, (_branch, wt) in folded.items()}
         # hold_lock=False: the locks stack already holds each tree's lock (re-acquiring
@@ -2056,10 +2067,14 @@ def _finished_head(cfg: Config, d: Path, ref: tuple[str, str, bool] | None, repo
                    base_ref: str, tip: str | None) -> str | tuple[str, str]:
     """Finished bundle ``d``'s PR head when it is state-clean (#646): its PR reads OPEN, or
     MERGED with the head already on ``base_ref`` or on the line at ``tip``, and the head
-    resolves in ``repo``. Else ``(reason, hint)`` — fail-closed: no recorded PR or branch,
-    or a state that cannot be read, is not clean. A MERGED PR whose head is on neither, in
-    ``repo`` or not, is named as a squash or rebase merge when ``base_ref`` has its merge
-    commit (:func:`integrate._squash_merged`, #626), which only then is read."""
+    resolves in ``repo``, and its published branch (``ref``), where it still resolves in
+    ``repo``, is at that head (#653): the fold merges the branch's tip, so a tip past the
+    judged head would carry commits nobody reviewed. Else ``(reason, hint)`` — fail-closed:
+    no recorded PR or branch, a state that cannot be read, or a branch tip other than the
+    head is not clean. A ``tip:<head>`` hint names the judged head for the advice. A MERGED
+    PR whose head is on neither, in ``repo`` or not, is named as a squash or rebase merge
+    when ``base_ref`` has its merge commit (:func:`integrate._squash_merged`, #626), which
+    only then is read."""
     rec = publish._publish_record(d) if ref else None
     pr_url = rec.get("pr_url") if isinstance(rec, dict) else None
     if not pr_url:
@@ -2084,6 +2099,10 @@ def _finished_head(cfg: Config, d: Path, ref: tuple[str, str, bool] | None, repo
         return f"its PR head {head or '(none reported)'} is not in {repo}", "open"
     if off_both:
         return f"its PR merged at {head[:12]}, which neither {base_ref} nor the line has", "edge"
+    branch_tip = integrate._rev(repo, ref[1]) if ref else None   # what the fold would merge
+    if branch_tip is not None and branch_tip != head:
+        return (f"its branch {ref[1]} is at {branch_tip[:12]}, which is not the PR head that "
+                f"was judged ({head[:12]})", f"tip:{head[:12]}")
     return head
 
 
@@ -2132,6 +2151,8 @@ _CARRY_HINTS = {
                      "re-issue",
     # No PR holds its accepted patch (#926, `_NO_PR_CARRY`): its hold line gives the step.
     "no_pr": "take the step that line gives, then re-issue",
+    "tip": "reset or delete {name}'s branch to {head} (the PR head that was judged), or open "
+           "a PR for the commit(s) after it, then re-issue",
 }
 # Why the carry holds a finished id the run's no-PR check held (#926): the hold line
 # `flow_ids` printed for it before the run began says why, and gives the step.
@@ -2324,6 +2345,26 @@ def _merge_way_out(cfg: Config, name: str, dependent: str, repo: str, base: str)
         return (f"no merge-mode run merges it for {dependent} (its mark names no patch.diff), "
                 f"so {by_hand}")
     return f"let a merge-mode run merge it (it is marked), or {by_hand}"
+
+
+def _unpushed_way_out(d: Path) -> str:
+    """The way out for merge-mode bundle ``d``, held out of a wave boundary because this run
+    pushed no branch of it (#864), worded as :func:`_merge_way_out` words the same records. A
+    brief with no usable target comes first: publish skips it, so no record will ever name a
+    PR. A record with a PR is an earlier attempt's, and ``gh pr create`` fails while that PR is
+    open (the record would then name no PR at all), so it is closed before the re-publish."""
+    iid = d.name.removeprefix("issue_")
+    repo, base = publish._resolve_target(d)[:2]
+    if not (repo and base):
+        return (f"its brief names no usable `Repo + branch target`; fix the "
+                f"brief, publish it (`pdca publish {iid}`), merge the PR by hand, then re-run")
+    rec = publish._publish_record(d)
+    if not (isinstance(rec, dict) and rec.get("pr_url")):
+        return (f"it has no PR on record; publish it (`pdca publish {iid}`), "
+                f"merge the PR by hand, then re-run")
+    return (f"its PR on record is an earlier attempt's, so its head may not hold "
+            f"this patch; close it, re-publish (`pdca publish {iid}`) and merge the new PR by "
+            f"hand, or merge that PR by hand as it stands, then re-run")
 
 
 def _merge_prereqs(cfg: Config, bundles: list[Path], claims: drive_claim.Run | None = None,
@@ -2634,19 +2675,26 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         # skipped for a textual conflict → (kind, partners, files) (#694)
         clashes: dict[str, tuple[str, dict[str, list[str]], list[str]]] = {}
         put: dict[str, str] = {}        # carried → the head the fold put on the line (#747)
+        moved: dict[str, str] = {}      # skipped: its tip moved past its judged head (#653)
         stops = rerun.copy()            # what a stop of this fold records (#912)
         try:
             folded, tips, red = _fold_lines(cfg, clean, dry=False, batch=batch,
                                             folded_this_run={tgt: tip} if tip else {},
                                             skipped=skipped, pr_heads=heads, holds=holds,
-                                            clashes=clashes, carried=put, rerun=stops)
+                                            clashes=clashes, carried=put, rerun=stops,
+                                            moved=moved)
         except integrate.IntegrationError as exc:
             folded, tips, red = {}, {}, None
             skipped.update({d.name: str(exc) for d in clean})
             holds.clear()
             clashes.clear()
+            moved.clear()
         carried = [d.name for d in clean if d.name not in skipped]
         why.update({name: (msg, "open") for name, msg in skipped.items()})
+        # One whose branch moved past its judged PR head after the carry's read (#653): the
+        # same reason and advice as a tip that had moved by the read (`_finished_head`).
+        why.update({name: (skipped[name], f"tip:{head[:12]}") for name, head in moved.items()
+                    if name in skipped and name not in holds})
         # One whose branch conflicts with the line (#694): named with what it conflicts
         # with — finished ids of the batch the line carries, or ones it does not, the
         # base, or other work on the line — and the step that resolves that. The `open`
@@ -2687,11 +2735,12 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
             if d.name in why:
                 held.add(d.name)
                 reason, hint = why[d.name]
+                hint, _, head = hint.partition(":")     # "tip:<judged head>" carries it
                 with_ = partners.get(d.name, [])
                 advice = _CARRY_HINTS[hint].format(
                     name=d.name, line=line, iid=d.name.removeprefix("issue_"),
                     cause=causes.get(d.name, ""), base=base_ref, partners=", ".join(with_),
-                    ids=", ".join(p.removeprefix("issue_") for p in with_),
+                    ids=", ".join(p.removeprefix("issue_") for p in with_), head=head,
                     next_line=integrate.reissue_line(cfg, tgt[1], rerun))
                 print(f"flow: {d.name} (finished in an earlier run) is not carried onto "
                       f"{line}: {reason} — holding "
@@ -4186,7 +4235,8 @@ def _drive_and_act(
 
     ``holds`` (#693) is the caller's collector for the bundles this run held: filled at the
     end of the run with ``{id: reason}``. A fold held an accepted bundle out of the
-    integration line: ``"unpushed"`` for one that pushed no branch (#593) and ``"conflict"``
+    integration line: ``"unpushed"`` for one that pushed no branch (#593) — or a merge-mode
+    wave boundary held it out of the merge for that (#864) — and ``"conflict"``
     for one whose branch conflicts with a same-wave bundle merged before it (#674), or with
     bundles already on the line that explain the whole clash (#747). Such a bundle is
     COMPLETE in the returned map, which therefore cannot say it was held. On a wave the
@@ -4561,7 +4611,28 @@ def _drive_and_act(
         if k < len(wave_list) - 1 and do_publish:
             dry = cfg.publisher.mode == "stub"
             if cfg.wave_mode == "merge":
-                if merge.merge_wave(cfg, complete, dry_run=dry, method=cfg.merge_method,
+                # A patched member whose branch this run did not push (#864) — its re-publish
+                # failed before the push, its texts failed draft/T4, or publish skipped it for
+                # want of a target — is held out of the boundary, as stack mode holds it out of
+                # the fold (#593): its record, if any, is an earlier attempt's, whose PR may hold
+                # an older head. Never readied nor merged here; its dependents and partners are
+                # held via `_runnable`, and the run goes on. A patch.diff that cannot be read
+                # counts as patched (fail closed). Not in a dry-run: the stub pushes nothing.
+                attempt = complete
+                if not dry:
+                    attempt = []
+                    for d in complete:
+                        if d.name in pushed or merged.has_patch(d) is False:
+                            attempt.append(d)
+                            continue
+                        if d.name not in held_unpushed:
+                            held_unpushed.add(d.name)
+                            print(f"flow: {d.name} pushed no branch this run, so this wave "
+                                  f"boundary did not ready or merge it and its PR (if any) is "
+                                  f"left as it is; bundles that depend on it or are its "
+                                  f"`Conflicts with` partners are held this run; "
+                                  f"{_unpushed_way_out(d)}.", file=sys.stderr)
+                if merge.merge_wave(cfg, attempt, dry_run=dry, method=cfg.merge_method,
                                     pushed=pushed):
                     print(f"flow: wave {k} did not merge; STOPPING — later waves not run.",
                           file=sys.stderr)

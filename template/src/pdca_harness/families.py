@@ -7,7 +7,8 @@ must run from the harness root to discover its agents/hooks) used to live as
 ``family == "claude"`` branches scattered through :mod:`leaves`. This module
 replaces those branches with a declarative :class:`FamilyProfile` registry:
 
-- Built-ins ship for ``claude``, ``codex``, ``gemini`` and ``generic``.
+- Built-ins ship for ``claude``, ``codex``, ``gemini`` and ``generic``, plus ``other`` (the
+  template's "not yet wired" choice: the generic profile under that name).
 - ``generic`` (prompt on stdin, no special flags, env-only grounding) is also the
   fallback for ANY unknown or empty family name, so ad-hoc families ("local",
   "mid", …) keep the behavior they always had.
@@ -65,7 +66,8 @@ class FamilyProfile:
     # `sandbox.excludedCommands` can only ever be a floor, never the ceiling the
     # harness promises — unless the lower scope is not loaded at all (#288 review).
     # Empty ⇒ the family has no such flag; the exemption is then unbounded and
-    # `_seed_sandbox_settings` refuses to grant it.
+    # `_seed_sandbox_settings` refuses to grant it. A Check leaf the harness confines reads
+    # none of this: it gets the literal `--setting-sources project` (#936).
     settings_scope_argv: tuple[str, ...] = ()
     # Flags opening the leaf's SOCKET/NETWORK layer, for a family whose sandbox denies it
     # wholesale rather than by name (codex `--sandbox workspace-write`). Its refusal of the
@@ -124,6 +126,10 @@ BUILTIN: dict[str, FamilyProfile] = {
         model_flag="-m",
     ),
     "generic": FamilyProfile(),
+    # The template's "Other / not yet wired" choice (copier.yml): the generic profile, KNOWN
+    # so it resolves without the "unknown family" note. The template renders no
+    # `[families.other]`, so an instance's own one still applies after `copier update` (#936).
+    "other": FamilyProfile(name="other"),
 }
 
 _warned: set[str] = set()
