@@ -25,6 +25,16 @@ on the base separately. It adds no edge. Under ``wave_mode = "merge"`` the drive
 each PR on its own, so a group this run can see (:func:`merge_groups`) is refused by the
 strict check and held by the tolerant one; any other mode ignores it.
 
+Under ``wave_mode = "none"`` (#927) nothing carries one bundle's work onto another's base:
+each is built on its own target base and opens its own draft PR. A dependency edge
+(``Depends on``, ``Depends on (merged)``, ``Stacks on``, which all mean the same there, #844)
+holds its dependent until the prerequisite's PR has merged into the dependent's own target
+base (``flow._runnable``); the human merges, then re-runs. Only an edge no merge could ever
+release is refused by the strict check and held by the tolerant one, before any other check
+reads an edge (:func:`never_land`), and neither resolves an edge to a bundle outside the
+batch there: that is ``flow._runnable``'s to judge. ``Conflicts with`` still orders a pair
+into two waves, the later one built on the plain base.
+
 The result is a list of waves; within each there is provably no dependency and no
 conflict edge, so the wave is safe to build in parallel and fold in one step. With no
 fields declared the whole batch is a single wave, sorted by name — byte-for-byte the
@@ -37,7 +47,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import brief, state
+from . import brief, merged, state
 from .config import Config
 
 
@@ -87,7 +97,21 @@ def check_dep_graph(cfg: Config, bundles: list[Path], *,
     Under ``wave_mode = "merge"`` a run with any ``Merges with`` group member
     (:func:`merge_groups`) is refused the same way (#412): the driver merges each PR on its
     own, so a member could land on the base without the rest. Any other mode: no check.
+
+    Under ``wave_mode = "none"`` (#844) a run is refused the same way when any of
+    ``bundles`` has an edge whose prerequisite can never land on its base
+    (:func:`never_land`), whatever the prerequisite is: a bundle of the batch, one outside
+    it, an ``offered`` child. That check comes first, before any edge is resolved, so its
+    message and ways out are the ones shown. An edge to a bundle outside the batch is not
+    resolved there: that mode holds the dependent until the prerequisite is COMPLETE and
+    merged into its base, and names it "not ready" when it is not COMPLETE or does not exist
+    (``flow._runnable``), whichever field names it. A cycle is refused as in every mode.
     """
+    never = never_land(cfg, bundles)
+    if never:
+        raise DependencyGraphError(
+            "; ".join(f"{n} declares {'; '.join(why)}" for n, why in never.items()),
+            remedy=NEVER_LAND_WAYS_OUT)
     names = {b.name for b in bundles}
     graph: dict[str, list[str]] = {}
     for b in bundles:
@@ -101,6 +125,8 @@ def check_dep_graph(cfg: Config, bundles: list[Path], *,
             if dn in names:
                 edges.append(dn)
                 continue
+            if cfg.wave_mode == "none":
+                continue  # judged at its wave by `flow._runnable` (#844), never here
             if dn in offered and dep not in stacks:
                 continue  # scheduled by the seed splice, which orders it (#590)
             # Out-of-batch: an archived (completed/) prereq satisfies Depends on / Depends
@@ -160,6 +186,100 @@ def check_dep_graph(cfg: Config, bundles: list[Path], *,
 #: by the strict refusal and the tolerant hold so they say the same thing.
 _GROUP_WAYS_OUT = ('set [driver] wave_mode = "stack" and merge the group\'s PRs together '
                    "yourself; or fold the group into one bundle")
+
+#: The ways out of an edge ``wave_mode = "none"`` refuses because no merge could ever put its
+#: prerequisite's work on the dependent's base (#844, :func:`never_land`), shared by the
+#: strict refusal and the tolerant hold so they say the same thing. Publish's own refusal
+#: (``publish._none_edge_refusal``) gives the same reasons.
+NEVER_LAND_WAYS_OUT = ("give the prerequisite's brief the dependent's `Repo + branch target`, "
+                       "with no `Onto branch` in either brief, and restore a brief.md that "
+                       "cannot be read; or, once that work is on the dependent's base, drop "
+                       "the edge from the dependent's brief")
+
+#: The three fields that declare a dependency edge, by the label a brief writes, each with
+#: its reader (:func:`declared_deps` folds the same three into one edge).
+_DEP_FIELDS = (("Depends on", brief.depends_on),
+               ("Depends on (merged)", brief.depends_on_merged),
+               ("Stacks on", brief.stacks_on))
+
+
+def never_land(cfg: Config, bundles: list[Path]) -> dict[str, list[str]]:
+    """Under ``wave_mode = "none"`` (#844), each of ``bundles`` with a dependency edge whose
+    prerequisite can never land on its base, by name, with each such edge as the brief names
+    it and why (``"`Depends on: 0001`: its brief targets …"``, in :data:`_DEP_FIELDS` order);
+    ``{}`` in any other mode. That mode holds a dependent until its prerequisite's PR has
+    merged into the dependent's own target base (``flow._runnable``), so such an edge would
+    hold it for good. Judged from the briefs alone, never the host or a record, so a dry run
+    refuses it too. An edge can never land when the prerequisite's brief:
+
+    - targets another repo or branch than the dependent's;
+    - declares ``Onto branch``: its work is a commit on another PR's branch, never a PR of
+      its own into that base;
+    - names no usable ``Repo + branch target`` and the edge is ``Depends on (merged)``:
+      publish opens it no PR, so nothing of it ever merges;
+    - cannot be read, or is gone, while the prerequisite has a patch: the base its work lands
+      on cannot be judged;
+
+    or, for a prerequisite with work to land there, when the dependent's own brief declares
+    ``Onto branch``: its work goes onto that PR's branch, which no merge into its target base
+    is known to reach.
+
+    A prerequisite that is COMPLETE and ships nothing (a close/no-fix, ``merged.has_patch``
+    False) is never refused, whatever its brief: nothing of it has to land. One with no patch
+    and no brief (an id with no bundle) is not either: ``flow._runnable`` names it not ready.
+    A plain ``Depends on`` or ``Stacks on`` prerequisite whose brief names no usable target
+    is not refused: nothing of it could reach the base (``integrate._fold_candidates``), so
+    ``flow._runnable`` counts it ready. One in the batch is judged by its brief's declared
+    target, as one outside it. A dependent with no usable target of its own takes a merge into
+    any branch, so only the first reason does not apply to it. ``bundles`` is what the caller
+    will build; a bundle with no brief is not read."""
+    if cfg.wave_mode != "none":
+        return {}
+    out: dict[str, list[str]] = {}
+    for b in bundles:
+        bp = b / "brief.md"
+        if not bp.exists():
+            continue
+        target, onto = brief.repo_target(bp), brief.onto_branch(bp)
+        why = [f"`{label}: {dep}`: {reason}" for label, read in _DEP_FIELDS for dep in read(bp)
+               if (reason := _never_lands(cfg.find_bundle(dep), label, target, onto))]
+        if why:
+            out[b.name] = why
+    return out
+
+
+def _never_lands(p: Path, label: str, target: tuple[str, str],
+                 onto: tuple[str, str] | None) -> str:
+    """Why prerequisite ``p``, named by a ``label`` edge of a dependent whose own target is
+    ``target`` (``("", "")``: none usable) and whose own ``Onto branch`` is ``onto``, can never
+    land on that target, or "": the one judgement :func:`never_land` makes per edge (#844)."""
+    ships = merged.has_patch(p)
+    try:
+        if ships is False and state.state(p) == state.COMPLETE:
+            return ""          # a finished close/no-fix: nothing of it has to land
+    except (OSError, ValueError):   # a bundle that cannot be read: judged by its brief below
+        pass
+    try:
+        prepo, pbase = brief.repo_target(p / "brief.md")
+        ponto = brief.onto_branch(p / "brief.md")
+    except (OSError, ValueError):   # gone, or not text (ValueError covers a bad decode)
+        return ("" if ships is False else "it has a patch.diff, but its brief.md cannot be "
+                "read, so the base its work lands on cannot be judged")
+    base = target[1] or "any base"
+    if ponto is not None:
+        return (f"its brief declares `Onto branch: {ponto[0]}/{ponto[1]}`, so its work is a "
+                f"commit on another PR's branch, never a PR of its own into {base}")
+    if not (prepo and pbase):
+        return ("its brief names no usable `Repo + branch target`, so publish opens it no PR "
+                "and nothing of it ever merges" if label == "Depends on (merged)" else "")
+    if all(target) and (prepo, pbase) != target:
+        return (f"its brief targets {pbase} ({prepo}), not {target[1]} ({target[0]}), so its "
+                f"PR never merges into {target[1]}")
+    if onto is not None:
+        return (f"the dependent declares `Onto branch: {onto[0]}/{onto[1]}` itself, so its "
+                f"work goes onto that PR's branch, which no merge into {base} is known to "
+                f"reach")
+    return ""
 
 
 def _group_text(group: list[str], names: set[str]) -> str:
@@ -241,8 +361,9 @@ def compute_waves(cfg: Config, bundles: list[Path], *,
     folds onto the integration branch in one step. Raises :class:`DependencyGraphError`
     (a ``ValueError``, via :func:`check_dep_graph`) on an unschedulable graph — a cycle,
     or a dependency neither in this batch nor already COMPLETE (nor ``offered``, passed
-    straight to :func:`check_dep_graph`) — and, in merge mode, on a ``Merges with`` group
-    (#412). No fields declared ⇒ one wave, sort-by-name.
+    straight to :func:`check_dep_graph`; in none mode only an edge inside the batch counts) —
+    and, in merge mode, on a ``Merges with`` group (#412), and in none mode on an edge that
+    can never land on its base (#844). No fields declared ⇒ one wave, sort-by-name.
     """
     # cycle / unresolved dep → ValueError, before any work
     check_dep_graph(cfg, bundles, offered=offered)
@@ -350,13 +471,22 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
     — or when it sits in a dependency cycle, or, under ``wave_mode = "merge"``, when it is a
     ``Merges with`` group member (:func:`merge_groups`, #412). Held-ness propagates to
     in-batch dependents (a fixpoint: a bundle whose prerequisite is held can't build either).
+    Under ``wave_mode = "none"`` (#844) each bundle the strict check refuses there is held
+    first, with that reason and its ways out: an edge whose prerequisite can never land on
+    its base (:func:`never_land`). An edge to a bundle outside the batch is not resolved in
+    that mode, so it holds nothing here: ``flow._runnable`` judges it at its wave. Cycles and
+    the propagation to in-batch dependents are as in every mode.
     The schedulable remainder is a valid DAG that :func:`compute_waves` levels without
     raising. ``held`` maps each held bundle name to a one-line reason for the caller to
     report."""
     names = {b.name for b in bundles}
     by_name = {b.name: b for b in bundles}
     edges: dict[str, list[str]] = {}
-    held: dict[str, str] = {}
+    # What check_dep_graph refuses in none mode, held here instead, with the same reason and
+    # ways out (#844), before the loop below reads an edge: in that mode the loop resolves no
+    # edge to a bundle outside the batch, so a bundle held here gets this reason alone.
+    held: dict[str, str] = {n: f"declares {'; '.join(why)} — {NEVER_LAND_WAYS_OUT}"
+                            for n, why in never_land(cfg, bundles).items()}
     for b in bundles:
         bp = b / "brief.md"
         in_batch: list[str] = []
@@ -367,6 +497,8 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
             if dn in names:
                 in_batch.append(dn)
                 continue
+            if cfg.wave_mode == "none":
+                continue  # judged at its wave by `flow._runnable` (#844), never here
             resolved = cfg.bundle(dep) if dep in stacks else cfg.find_bundle(dep)
             if state.state(resolved) != state.COMPLETE:
                 unresolved.append(dep)

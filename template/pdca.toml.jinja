@@ -111,7 +111,7 @@ overflow = 0
 # Wave-based batch sequencing (#wave-model). When `{{ cli_name }} flow` is given several ids it runs
 # them as an ordered sequence of dependency waves (computed from each brief's `Depends on`
 # / `Conflicts with`): a wave's bundles build in parallel, then its accepted work reaches
-# the NEXT wave's base one of two ways.
+# the NEXT wave's base one of two ways, or (`none`) not at all.
 #   wave_mode = "stack"  (default) — merge each wave's accepted, published PR branches onto a
 #       run-scoped integration branch the next wave builds on; every PR targets the real
 #       base. This is PUSH-ONLY (a fork has push), keeps the STOP discipline (the harness
@@ -137,6 +137,24 @@ overflow = 0
 #       "require branches to be up to date" (`strict`) in the base's branch protection for
 #       merge mode: the host then also refuses a merge if the base moves after the driver's
 #       last read, a window no client-side check can close.
+#   wave_mode = "none"   — carry nothing between waves: each accepted bundle is built on,
+#       and opens its draft PR against, its own target base, as in a single-bundle run. No
+#       integration line is created or pushed, nothing is folded, readied or merged, and a
+#       `stack-base` file an earlier stack-mode run left moves no base (it is left as it is).
+#       Waves still order the builds: of a `Conflicts with` pair the later one is built on
+#       the plain base. `Depends on`, `Depends on (merged)` and `Stacks on` all mean the
+#       same here: the dependent is built only once its prerequisite's PR has merged into
+#       the dependent's own target base and that base, as fetched, has the merge. Until
+#       then the run holds the dependent before building it (exit 3) and names the PR to
+#       merge: merge it, then re-run. A prerequisite with no PR on record for that base, or
+#       whose PR state or base cannot be read, fails the run instead (exit 1). An edge that
+#       can never land on the dependent's base (the prerequisite targets another repo or
+#       branch or declares `Onto branch`, or the dependent declares `Onto branch` while the
+#       prerequisite has work to land there) is refused before anything is built (exit 2),
+#       and publish refuses it too. A dry run (`--no-publish`, or a stub publisher) asks no
+#       host and holds nothing. A target base that is a branch another bundle's publish
+#       record names is refused at publish. `Onto branch` (with no edge) and `Merges with`
+#       behave as under "stack".
 wave_mode = "stack"
 # The `gh pr merge` strategy when wave_mode = "merge": "merge" (a merge commit — auditable,
 # bisectable; the default), "squash", or "rebase". It governs only that final merge: the
