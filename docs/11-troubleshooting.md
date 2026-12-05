@@ -250,10 +250,38 @@ leaf sandbox denies the Docker socket. Name the command in
 `[leaves.sandbox] unsandboxed_commands` (Claude) or set `network_access = true`
 (Codex) ([05](05-check.md#docker-backed-conformance-gates-opt-in)).
 
-**A leaf fails to start after you added a sandbox exemption.** The leaf now
-loads project settings only, so authentication kept in your user settings
-(`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) is not seen. Move it into the
-environment. The error is in the bundle's `*.error.log`.
+**A claude Check leaf fails to start.** Every claude reviewer and advisory
+loads project settings only, the policy the harness seeds, exemption or not
+([05](05-check.md#the-leaf-sandbox)). Authentication kept in your user
+settings (`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) is not seen. Move it into
+the environment. The error is in the bundle's `*.error.log`.
+
+**§6 says a claude (or no-family) Check leaf did not run, and its error log
+says "not spawned".** The harness did not start it. The log names why: a word
+of its `argv` outside the shapes the harness can confine, with its position
+(a relative path to `claude` or `cli.js` is one), an option missing its
+value, `CLAUDE_CODE_RESTRICTED` or any `NODE_OPTIONS` in the flow's
+environment, a `model` or `effort` that starts with `-`, or a sandbox policy
+that could not be written. Fix that, then re-run
+([05](05-check.md#the-leaf-sandbox)).
+
+**A Check leaf runs Claude Code but is not confined.** Under `generic`,
+`other` or a family name of your own, the harness detects only the shapes
+docs 05 lists. An unlisted wrapper around Claude Code is not detected: it
+runs as before, seeded the credential deny but no grant and no
+`--setting-sources`, unless your `[families.<name>]` table sets a
+`settings_scope_argv`, which keeps the grants and flag it had before. A
+stderr warning says so when its `argv` names Claude Code. Set
+`family = "claude"` on it, or drop its `family`
+([05](05-check.md#the-leaf-sandbox)).
+
+**Every claude Check review comes back as a sandbox placeholder.** The
+sandbox cannot start. On Ubuntu 24.04 and later AppArmor denies the stock
+`/usr/bin/bwrap` the user namespace it needs: put a copy of `bwrap` with an
+AppArmor profile that grants `userns` first on the flow's `PATH`, prepending
+rather than replacing it. On native Windows it cannot start at all (Claude
+Code's sandbox supports macOS, Linux and WSL2 only): run the flow under WSL2
+([05](05-check.md#the-leaf-sandbox)).
 
 **`leaves: memory bound … is configured but this host cannot enforce it`.** No
 usable `systemd-run --user --scope` (no systemd, a container, macOS). The leaves

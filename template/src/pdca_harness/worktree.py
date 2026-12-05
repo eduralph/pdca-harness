@@ -7,12 +7,14 @@ dedicated git **worktree** off the target's base branch, so the primary checkout
 never touched. The worktree path is exposed to the builder and gate commands as
 ``$PDCA_WORKTREE``.
 
-On by default (``[driver].worktree``); **best-effort** — a target that is missing,
-not a git checkout, or whose base can't be resolved silently falls back to in-place
-(returns ``None``), so enabling it never breaks a cycle. The worktree is **reset and
-reused** per cycle (reset to the base before each Do), keyed by lane slot so concurrent
-lanes get private worktrees (never ``cp`` a worktree — its ``.git`` is an absolute
-pointer; each is created in place by ``git worktree add``).
+On by default (``[driver].worktree``). A target that is missing or not a git checkout
+gets no worktree (returns ``None``): Do then edits the target checkout in place, never the
+harness instance, and refuses a target it cannot edit there (#1029). A git checkout whose
+base can't be resolved raises (#235); one whose lane cannot be reset or added returns
+``None`` too, and Do refuses it rather than edit the primary checkout. The worktree is
+**reset and reused** per cycle (reset to the base before each Do), keyed by lane slot so
+concurrent lanes get private worktrees (never ``cp`` a worktree — its ``.git`` is an
+absolute pointer; each is created in place by ``git worktree add``).
 
 The lane is a warm *checkout* cache, never a trusted *content* cache: a gating read
 (:func:`for_gate`) always reconstructs ``base + patch.diff`` rather than trust what Do
@@ -67,9 +69,37 @@ class WorktreeError(Exception):
     """
 
 
+#: What every git :func:`_git` runs is told (#1029): run no hook and no fsmonitor command.
+#: A relative ``core.hooksPath`` (husky's ``.husky/_``) or ``core.fsmonitor`` resolves in the
+#: worktree git runs in, and a lane worktree is the tree a builder writes: ``reset --hard``
+#: there would run the ``post-index-change`` it planted, with the driver's rights and outside
+#: any sandbox. A lane shares the primary checkout's common dir and config, so the primary is
+#: told the same (``fetch``, ``worktree add``): an exemption for it would reopen the channel.
+#: Nothing this does needs a hook — it fetches, resets, cleans, applies a patch and adds or
+#: removes worktrees, and the sweep (``sweep._git``) cleans and resets lanes through it. Git
+#: LFS content still arrives (its smudge is ``filter.lfs.*``, no hook); only LFS's
+#: ``post-checkout`` read-only bit on lockable files is lost. ``/dev/null`` holds no hook and
+#: no one can make one; an EMPTY ``core.fsmonitor`` is "off" to every git (2.36+ reads it as
+#: boolean false; older git takes it as "no hook"), where ``false`` would make an older git
+#: run a command named ``false``. A command set in the repository's config itself (a
+#: ``filter.<driver>.smudge``, a ``core.sshCommand``) is not stopped here: docs/04-do.md
+#: lists that residual.
+_NO_HOOKS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=")
+
+
 def _git(repo: Path, *args: str) -> int:
-    """Run ``git -C repo args``, quietly; return the exit code (no raise)."""
-    return subprocess.run(["git", "-C", str(repo), *args],
+    """Run ``git -C repo args`` with no hook and no fsmonitor (:data:`_NO_HOOKS`), quietly;
+    return the exit code (no raise).
+
+    Git is also told that ``repo`` is the work tree (``--work-tree``, #1029). A
+    ``core.worktree`` in the shared ``<common>/config`` (with ``extensions.worktreeConfig``
+    on) or in a worktree's ``config.worktree`` would otherwise send git elsewhere: a lane's
+    ``reset --hard`` / ``clean -ffdxq`` would then wipe whatever directory a builder named
+    there, no hook involved. ``--work-tree`` overrides any ``core.worktree``. Every caller hands
+    in the top of a checkout (a lane, an overflow or pinned tree, the primary), so for the
+    primary's ``fetch`` and ``worktree add`` it names the tree they already run in."""
+    return subprocess.run(["git", *_NO_HOOKS, "-C", str(repo), "--work-tree",
+                           os.path.abspath(repo), *args],
                           capture_output=True, text=True).returncode
 
 
@@ -346,12 +376,13 @@ def ensure(d: Path, cfg: Config) -> Path | None:
     """Create or reset the per-cycle worktree off the target base; return its path.
 
     Reset-and-reused: an existing worktree is hard-reset to the base and cleaned; a new
-    one is added off the base. Best-effort for the cases where isolation legitimately can't
-    apply — disabled, unresolved / non-git target — which return None (the cycle then runs
-    in place, unchanged). But a real git checkout whose **base ref can't be resolved** is
-    NOT one of those: it raises :class:`WorktreeError` rather than fall back to in-place
-    (issue #235), because running Do/Check in the operator's primary checkout would violate
-    never-mutate. The primary checkout is never modified (worktrees are separate trees).
+    one is added off the base. Returns None where isolation legitimately can't apply —
+    disabled, unresolved / non-git target — and Do then edits the target checkout in place,
+    never the harness instance (#1029). A real git checkout whose **base ref can't be
+    resolved** raises :class:`WorktreeError` instead (issue #235), because running Do/Check
+    in the operator's primary checkout would violate never-mutate; one whose lane cannot be
+    reset or added returns None with a ``worktree:`` line, and Do refuses it for the same
+    reason (#1029). The primary checkout is never modified (worktrees are separate trees).
     """
     if not cfg.worktree:
         return None
@@ -377,22 +408,22 @@ def ensure(d: Path, cfg: Config) -> Path | None:
         if (wt / ".git").exists():
             # Reuse: drop the prior cycle's edits, return to a clean base.
             if _git(wt, "reset", "--hard", base_ref) != 0 or _git(wt, "clean", "-ffdq") != 0:
-                print(f"worktree: could not reset {wt} to {base_ref}; running in place",
-                      file=sys.stderr)
+                print(f"worktree: could not reset {wt} to {base_ref}; no worktree for "
+                      f"{d.name}", file=sys.stderr)
                 return None
             _stamp_owner(wt, d)  # this bundle's Do now owns the reused tree
             return wt
         # Create off the base. --force tolerates the base branch being checked out elsewhere.
         if _git(primary, "worktree", "add", "--force", str(wt), base_ref) != 0:
-            print(f"worktree: could not create {wt} off {base_ref}; running in place",
-                  file=sys.stderr)
+            print(f"worktree: could not create {wt} off {base_ref}; no worktree for "
+                  f"{d.name}", file=sys.stderr)
             return None
         _stamp_owner(wt, d)
         return wt
     except WorktreeError:
         raise  # fail closed (#235) — do NOT degrade an unresolvable base to in-place
     except Exception as exc:  # noqa: BLE001 — isolation is best-effort, never fatal
-        print(f"worktree: isolation unavailable for {d.name} ({exc}); running in place",
+        print(f"worktree: isolation unavailable for {d.name} ({exc}); no worktree",
               file=sys.stderr)
         return None
 

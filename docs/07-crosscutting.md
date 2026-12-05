@@ -939,10 +939,13 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   on it is accounted for by your base or a finished prerequisite's PR head, and
   starts the line when origin has none. Only a clean prerequisite is carried:
   the no-PR check above did not hold it (a held one's branch may hold an
-  earlier attempt, not the patch you accepted), its PR is open (or merged, with
-  its head already on your base or the line), it merges onto the line without
-  error, and, with `[driver].regate_between_waves`, the carried line's re-gate
-  is not red. A finished prerequisite that is not
+  earlier attempt, not the patch you accepted), its PR is open (or merged,
+  with its head already on your base or the line), its branch is still at
+  that PR head (any commit pushed onto it after the PR was read or merged,
+  even GitHub's "Update branch", is unreviewed: reset or delete the branch
+  to that head, or open a PR for the rest, and re-issue), it merges onto the
+  line without error, and, with `[driver].regate_between_waves`, the carried
+  line's re-gate is not red. A finished prerequisite that is not
   clean holds the bundles whose plain `Depends on` names it, and is named on one
   line with the reason and what to do; the rest of the run goes on. One judged
   not clean before the fold, by the no-PR check or from its PR state and head,
@@ -1154,8 +1157,16 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
 - **`"merge"`** (own-repo / continuous-delivery only) — actually `gh pr merge`s
   each non-final wave's PRs, so the next wave builds on a genuinely merged base.
   Needs merge rights on the base remote and relaxes STOP discipline for the
-  batch; fails closed if a PR turns out non-mergeable. `[driver].merge_method`
+  batch; fails closed if a PR turns out non-mergeable. Before every ready-mark the
+  driver asks the host whether the PR's head is in the base repository
+  (`isCrossRepository`), and refuses a fork PR or an answer it cannot read, leaving
+  the PR as it found it. `[driver].merge_method`
   picks the merge strategy (`"merge"` / `"squash"` / `"rebase"`).
+  A member whose publish pushed no branch this run (its re-publish failed before
+  the push, its texts failed, or its brief names no target) is held, not
+  attempted: the wave boundary never readies or merges it, its PR is left as it
+  is, and the bundles that depend on it or are its `Conflicts with` partners are
+  held while the rest of the run goes on.
   A merge-mode run marks each PR it pushes and then tries to merge as a
   non-final wave (`"merge_eligible": true` in the bundle's `publish.json`, with a
   hash of its `patch.diff` in `"merge_eligible_patch"`, written before the first
@@ -1402,8 +1413,9 @@ other is tracker sync — and neither should run mid-flow (both can race a live
 session):
 
 **`pdca sweep`** reclaims the harness's *own* worktree/build footprint — lane
-worktrees, integration worktrees, orphaned overflow trees — never bundle
-artifacts, never the primary checkout. It runs automatically at the
+worktrees, integration worktrees, orphaned overflow trees, and the publisher's
+copies left by a driver that was killed while it built one or while the publisher
+ran — never bundle artifacts, never the primary checkout. It runs automatically at the
 publish/freeze boundary (once a run's waves complete) and on demand:
 
 ```bash
@@ -1414,14 +1426,26 @@ pdca sweep --remove     # remove lane worktrees too, not just their build state
 
 `[driver].sweep_worktrees` sets the automatic behaviour: `"clean"` (default —
 strip build state via `git clean -fdxq` + `reset --hard`, keep the checkouts
-warm; remove integration/overflow trees outright since they never get reused
-anyway), `"remove"` (lane worktrees go too — Do / `pdca try` recreate on
-demand), or `"off"` (never sweep automatically; `pdca sweep` still works
-explicitly). This exists because it's a real failure mode, not a hypothetical
-one: a long-running instance let its lane build dirs (`target/`, `node_modules/`,
-…) accumulate past 200 GB, and *gating* gates started false-redding with `Disk
-quota exceeded` — an environment fault that read, at first, like a real
-regression in the patch.
+warm; remove integration/overflow trees and leftover publisher copies outright
+since they never get reused anyway), `"remove"` (lane worktrees go too — Do /
+`pdca try` recreate on demand), or `"off"` (never sweep automatically; `pdca
+sweep` still works explicitly). This exists because it's a real failure mode,
+not a hypothetical one: a long-running instance let its lane build dirs
+(`target/`, `node_modules/`, …) accumulate past 200 GB, and *gating* gates
+started false-redding with `Disk quota exceeded` — an environment fault that
+read, at first, like a real regression in the patch.
+
+A publisher copy (`<checkout>.pdca-publish-<pid>-*`, the directory holding the
+clone the publisher leaf reads, [03](03-plan.md#stop-discipline)) is removed by
+the run that made it, even on Ctrl-C. Only a driver killed outright leaves one
+behind, even halfway through the clone, or a removal that stops partway (a file
+another process holds open on Windows), which the driver reports on stderr. The
+sweep removes it once that driver's pid has exited, and only if it holds the
+marker file the driver writes there before it clones and removes last, or is
+empty (the driver died before it wrote the marker, so there is nothing to lose).
+A directory that merely has a matching name, or a symlink, is left alone, and so
+is one whose driver is still running. A sweep that can't remove all of one says
+so, and the next sweep tries again.
 
 **`pdca cleanup`** reconciles bundle state against the **issue tracker** instead
 — a different drift entirely: an issue closed by decision in-thread while its

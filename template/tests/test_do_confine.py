@@ -11,11 +11,13 @@ clone; no Claude, no network.
 
 from __future__ import annotations
 
+import io
 import shutil
 import subprocess as sp
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from pdca_harness import leaves
@@ -90,6 +92,7 @@ class DoBuildConfinement(unittest.TestCase):
         def fake_invoke(leaf, workdir, prompt, **kw):
             captured["workdir"] = workdir
             captured["extra_argv"] = kw.get("extra_argv")
+            captured["env"] = dict(kw.get("env") or {})
 
         builder = LeafConfig(mode="command", family="claude", argv=["claude", "-p"])
         cfg = _cfg(self.tmp, builder)
@@ -98,24 +101,31 @@ class DoBuildConfinement(unittest.TestCase):
         orig = leaves._invoke
         leaves._invoke = fake_invoke
         try:
-            leaves.do_build(d, cfg)
+            with redirect_stderr(io.StringIO()):  # "exited 0 but left no patch.diff"
+                leaves.do_build(d, cfg)
         finally:
             leaves._invoke = orig
         wt = self.tmp / "checkout.pdca-wt"
         self.assertEqual(captured["workdir"], cfg.root)                  # agent/hook discovery
-        self.assertEqual(captured["extra_argv"], ["--add-dir", str(wt)])  # grounded in the wt
+        # Grounded in the wt, as before; since #976 also granted its own output directory,
+        # which lies outside the cwd (workspace admission, #494).
+        out = captured["env"].get("PDCA_DO_OUTPUT", "")
+        self.assertEqual(captured["extra_argv"],
+                         ["--add-dir", str(wt), "--add-dir", out])
 
     def test_codex_family_gets_the_bundle_dir_as_a_writable_root(self) -> None:
         # #230: a sandboxing builder (codex `--sandbox workspace-write`) runs *in* the worktree
         # (cwd), but must also read brief.md + write patch.diff / build-notes.md / the test in
         # the BUNDLE dir, which is outside that cwd. do_build must grant the bundle dir as an
         # extra writable root via the family's grounding flag, else the Do beat can't produce
-        # its artifacts.
+        # its artifacts. #976: the builder now writes them into an output directory of its
+        # own, which is granted IN ADDITION (the bundle grant stays until #977).
         captured: dict = {}
 
         def fake_invoke(leaf, workdir, prompt, **kw):
             captured["workdir"] = workdir
             captured["extra_argv"] = kw.get("extra_argv")
+            captured["env"] = dict(kw.get("env") or {})
 
         builder = LeafConfig(mode="command", family="codex",
                              argv=["codex", "exec", "--sandbox", "workspace-write"])
@@ -125,12 +135,19 @@ class DoBuildConfinement(unittest.TestCase):
         orig = leaves._invoke
         leaves._invoke = fake_invoke
         try:
-            leaves.do_build(d, cfg)
+            with redirect_stderr(io.StringIO()):  # "exited 0 but left no patch.diff"
+                leaves.do_build(d, cfg)
         finally:
             leaves._invoke = orig
         wt = self.tmp / "checkout.pdca-wt"
         self.assertEqual(captured["workdir"], wt)                        # cwd confined (#136)
-        self.assertEqual(captured["extra_argv"], ["--add-dir", str(d)])  # bundle dir writable
+        extra = captured["extra_argv"]
+        self.assertEqual(extra[:2], ["--add-dir", str(d)])               # bundle dir writable
+        out = captured["env"].get("PDCA_DO_OUTPUT", "")                  # …and its output dir
+        self.assertTrue(out, "the codex builder was given no output directory")
+        self.assertEqual(extra[2:], ["--add-dir", out])
+        self.assertFalse(Path(out).resolve().is_relative_to(d.resolve()))
+        self.assertFalse(Path(out).resolve().is_relative_to(wt.resolve()))
 
 
 if __name__ == "__main__":
