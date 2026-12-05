@@ -1,9 +1,11 @@
-"""`[driver].wave_mode` accepts `stack` and `merge` and refuses everything else (issue #842).
+"""`[driver].wave_mode` accepts `stack`, `merge` and `none` and refuses everything else
+(issues #842, #927).
 
 Every check on the mode compares against `"merge"`, so a value the loader kept as given
 behaved as `"stack"` with no error. `Config.load` now raises `ValueError` instead of going on
 with any value at all, and the CLI's existing `except ValueError` turns that into one stderr
-line and exit 2. These tests go through the real loader and the real CLI; nothing is mocked.
+line and exit 2. `"none"` (#927) is a mode of its own, accepted silently. These tests go
+through the real loader and the real CLI; nothing is mocked.
 
 Run from the project root: PYTHONPATH=src python -m unittest discover -s tests
 """
@@ -44,6 +46,7 @@ class WaveModeValidation(unittest.TestCase):
         cases = (
             ('wave_mode = "stack"', "stack"),
             ('wave_mode = "merge"', "merge"),
+            ('wave_mode = "none"', "none"),   # #927: a mode of its own, no longer refused
             (None, "stack"),
         )
         for line, expected in cases:
@@ -57,7 +60,7 @@ class WaveModeValidation(unittest.TestCase):
             ('wave_mode = "bogus"', "'bogus'"),
             ('wave_mode = "Merge"', "'Merge'"),  # exact match: no case folding...
             ('wave_mode = "merge "', "'merge '"),  # ...and no stripping
-            ('wave_mode = "none"', "'none'"),
+            ('wave_mode = "None"', "'None'"),  # "none" is a mode (#927); its case is not
             ("wave_mode = 1", "1"),
             ("wave_mode = true", "True"),
             ('wave_mode = ["merge"]', "['merge']"),  # unhashable: must not be a TypeError
@@ -70,7 +73,7 @@ class WaveModeValidation(unittest.TestCase):
                 message = str(cm.exception)
                 self.assertIn("wave_mode", message)
                 self.assertIn(shown, message)
-                self.assertIn("stack | merge", message)
+                self.assertIn("stack | merge | none", message)
                 self.assertEqual(self.err.getvalue(), "")  # the CLI prints it, not the loader
 
     def test_cli_reports_one_line_and_exits_2(self) -> None:
@@ -90,7 +93,7 @@ class WaveModeValidation(unittest.TestCase):
         self.assertEqual(len(lines), 1, err.getvalue())
         self.assertIn("wave_mode", lines[0])
         self.assertIn("bogus", lines[0])
-        self.assertIn("stack | merge", lines[0])
+        self.assertIn("stack | merge | none", lines[0])
         self.assertNotIn("Traceback", lines[0])
 
 
