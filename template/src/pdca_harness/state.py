@@ -8,8 +8,11 @@ and inspectable (``ls`` answers the question).
 
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import brief, signoff
@@ -203,6 +206,117 @@ DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl")
 # evidence. Adding them to DOWNSTREAM_OF_BRIEF instead would fix the misclassification
 # below and break termination, which is the worse bug.
 CYCLE_EVIDENCE_ONLY = ("auto-iterate.json", "loop-telemetry.json", "deferred-findings.json")
+
+# Which beat owns each state-bearing bundle file (#919 / #976). A bundle file counts as
+# evidence only if the beat that owns it wrote it (docs 02/03: state is the files present).
+# The `do` rows (and the brief's test paths) are what Do's copy-in may bring in
+# (`leaves._copy_in`); a `check` / `signoff` file holds Do back (:func:`later_beat_evidence`)
+# unless an iterate keeps it on purpose (:data:`SURVIVES_ITERATE`); and no `plan` / `driver`
+# file may appear, change or go while the builder runs (`leaves._audit_bundle`). The lists
+# above keep their own readers (`_archive_iteration`, `is_resolved`).
+#
+# Keys are names or `fnmatch` patterns for a bundle's TOP-LEVEL entries, one owner per name.
+# The shared `*.error.log` / `*.memory.jsonl` globs are split by writer: Do's are the
+# driver's (the retry wrapper writes them), a plan reviewer's are Plan's, and every Check
+# leaf's are Check's — so a Plan log never holds Do back. An unmatched name is no state.
+OWNER_PLAN = "plan"
+OWNER_DO = "do"
+OWNER_DRIVER = "driver"
+OWNER_CHECK = "check"
+OWNER_SIGNOFF = "signoff"
+
+EVIDENCE_OWNERS: dict[str, str] = {
+    # Plan: the brief, its tracker thread and sources, a split child's lineage, and the plan
+    # review's artifacts, records and logs.
+    "brief.md": OWNER_PLAN,
+    "notes.json": OWNER_PLAN,
+    "sources": OWNER_PLAN,
+    "split-lineage.json": OWNER_PLAN,
+    "plan-advisory-*.md": OWNER_PLAN,
+    "plan-advisory-*.error.log": OWNER_PLAN,
+    "plan-advisory-*.memory.jsonl": OWNER_PLAN,
+    "plan-advisory-benefit.json": OWNER_PLAN,
+    "plan-advisory-cleared.json": OWNER_PLAN,
+    # Do: what the builder produces (and the test path(s) the brief names).
+    "patch.diff": OWNER_DO,
+    "build-notes.md": OWNER_DO,
+    # The driver: the close fast path, the rubric snapshot, the Do leaf's logs, the
+    # cross-attempt ledgers (CYCLE_EVIDENCE_ONLY: `autoiterate`, `_record_loop_attempt`;
+    # never Check's or sign-off's), the sizer's verdict, a wave's stack base, the attempt
+    # archives and the publish record, which an iterate keeps (`integrate`, `flow`).
+    CLOSE_MARKER: OWNER_DRIVER,
+    "MANUAL-VERIFICATION.md": OWNER_DRIVER,
+    "rubric-snapshot.md": OWNER_DRIVER,
+    "build.error.log": OWNER_DRIVER,
+    "build.memory.jsonl": OWNER_DRIVER,
+    "auto-iterate.json": OWNER_DRIVER,
+    "loop-telemetry.json": OWNER_DRIVER,
+    "deferred-findings.json": OWNER_DRIVER,
+    "sizing.json": OWNER_DRIVER,
+    "stack-base": OWNER_DRIVER,
+    "stack-base-tip": OWNER_DRIVER,
+    "iteration-v*": OWNER_DRIVER,
+    "publish.json": OWNER_DRIVER,
+    # Check: gates, reviewers and their logs, the size measured, the dependency verdict, SUMMARY.
+    "check-gates.json": OWNER_CHECK,
+    "check-gates.md": OWNER_CHECK,
+    GATE_LOGS_DIR: OWNER_CHECK,
+    "check-review.md": OWNER_CHECK,
+    "check-advisory-*.md": OWNER_CHECK,
+    "check-*.error.log": OWNER_CHECK,
+    "check-*.memory.jsonl": OWNER_CHECK,
+    "size-signal.json": OWNER_CHECK,
+    DEPENDENCY_ADJUDICATION: OWNER_CHECK,
+    "SUMMARY.md": OWNER_CHECK,
+    # Sign-off and after: the decision (applied with no human present when found), its
+    # carry-forward, merge-mode remarks, a refused accept's record (#782), the tracker
+    # comment `cleanup` posts verbatim, and the two publish artifacts.
+    "signoff-decision": OWNER_SIGNOFF,
+    SESSION_CARRY: OWNER_SIGNOFF,
+    MERGE_REMARKS: OWNER_SIGNOFF,
+    SAME_WAVE_REFUSAL: OWNER_SIGNOFF,
+    "tracker-comment.md": OWNER_SIGNOFF,
+    "commit-msg.txt": OWNER_SIGNOFF,
+    "pr-description.md": OWNER_SIGNOFF,
+}
+
+#: The owners whose files hold Do back while they sit in a PLANNED bundle (#976).
+LATER_BEAT_OWNERS = frozenset({OWNER_CHECK, OWNER_SIGNOFF})
+
+#: Later-beat and driver files an iterate KEEPS (`driver._archive_iteration` moves only
+#: DOWNSTREAM_OF_BRIEF / DOWNSTREAM_GLOBS). A legitimate PLANNED bundle can hold any of them,
+#: so they never hold Do back; Do checks the builder neither made nor changed one.
+SURVIVES_ITERATE = frozenset({"commit-msg.txt", "pr-description.md", "tracker-comment.md",
+                              "publish.json", *CYCLE_EVIDENCE_ONLY})
+
+
+def evidence_owners(name: str) -> set[str]:
+    """Every owner whose :data:`EVIDENCE_OWNERS` key matches the bundle entry ``name``,
+    without regard to case (a case-insensitive filesystem serves ``summary.md`` as
+    ``SUMMARY.md``). A name with more than one owner counts as each one's: fail-closed."""
+    folded = name.casefold()
+    return {owner for pattern, owner in EVIDENCE_OWNERS.items()
+            if fnmatch.fnmatchcase(folded, pattern.casefold())}
+
+
+def survives_iterate(name: str) -> bool:
+    """True if ``name`` is one of :data:`SURVIVES_ITERATE` (case-insensitively)."""
+    return name.casefold() in {n.casefold() for n in SURVIVES_ITERATE}
+
+
+def later_beat_evidence(d: Path, names: Iterable[str] | None = None) -> list[str]:
+    """The top-level entries of bundle ``d`` that hold Do back (#976), sorted.
+
+    A Check- or sign-off-owned entry that an iterate archives (or, for ``signoff-decision``,
+    that ``flow`` clears before any rebuild) is never present at a legitimate PLANNED, and a
+    Do beside one could let the bundle read past Check. Its presence is the hold, moving it
+    out the release; :data:`SURVIVES_ITERATE` never holds. ``names`` is a listing the caller
+    already made. Raises ``OSError`` when the bundle cannot be listed.
+    """
+    listing = os.listdir(d) if names is None else names
+    return sorted(name for name in listing
+                  if evidence_owners(name) & LATER_BEAT_OWNERS and not survives_iterate(name))
+
 
 # §9 outcome token → bundle state. state owns the state names, so the mapping
 # lives here; signoff knows only the tokens (no import cycle).

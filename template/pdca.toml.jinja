@@ -719,10 +719,11 @@ argv = []
 # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
 # (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
 # prompt is injected, whether the CLI must run from the harness root, whether it has
-# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic;
-# any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
+# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
+# other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
 # and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
 # the same builder_guard.py rules as claude's PreToolUse hook, vendor-neutrally.
+# A Check leaf the harness confines (docs 05, "The leaf sandbox") ignores these tables.
 # Override or extend per instance; adding a vendor is config, not a driver change:
 # [families.mycli]
 # grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
@@ -823,6 +824,12 @@ argv = []
 # [leaves.plan_advisory_selection]
 # mode = "vendor-complement"   # anchor: the PLANNER family (the brief's author)
 
+# Every claude Check leaf (the reviewer, each advisory; one with no `family` is claude) ALWAYS
+# runs under the policy the harness seeds into its temp cwd, whether or not this table sets
+# anything (#936): (0) to (2) below and the credential reads denied, so every one pays the cost
+# of (2). Its argv must be a shape docs 05 lists ("The leaf sandbox"), or the leaf is NOT run.
+# The keys below only add grants on top.
+#
 # Sandbox exemptions for the Check leaves (issue #276). The reviewer / advisory leaves run
 # under Claude Code's sandbox, which denies the DOCKER SOCKET. So a conformance gate that
 # brings up a live cluster (`docker compose` → etcd / TiKV / FDB) is permission-denied inside
@@ -879,9 +886,9 @@ argv = []
 # Empty (the default) ⇒ no exemptions; the leaf is fully sandboxed and a Docker-backed leg
 # will skip and defer to a human (today's behaviour).
 #
-# BOTH sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`,
-# documented next. They are independent opt-ins, but TOML forbids declaring the same table
-# twice, so uncomment the header ONCE and put both keys under it.
+# ALL the sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`
+# and `posture_reason`, documented next. They are independent, but TOML forbids declaring the
+# same table twice, so uncomment the header ONCE and put every key you use under it.
 
 # `network_access` — the CODEX-shaped grant, and the only way a codex leaf reaches Docker.
 #
@@ -908,13 +915,24 @@ argv = []
 # false (the default) ⇒ the codex leaf's network stays closed; a Docker-backed leg skips and
 # defers to a human (today's behaviour).
 #
-# ONE table, BOTH keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
+# `posture_reason` — WHY you accept a reviewer sandbox weaker than the harness's own (#917).
+# `{{ cli_name }} doctor` gives each command-mode reviewer, advisory and plan advisory a
+# "reviewer sandbox posture" row, judged as the run spawns it. A leaf the harness does not
+# confine (codex, gemini, an argv shape docs 05 does not list), or one either key above widens,
+# is a REQUIRED failure there until this records why; the row is then a WARN quoting it, which
+# `doctor --strict` still fails on. One reason for the whole instance. A leaf the harness will
+# not spawn stays required whatever it says, and so does a claude plan advisory while the flow's
+# environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs 05). A non-string or blank value
+# counts as absent.
+#
+# ONE table, ALL its keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
 # makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver
 # will not start at all (PR #292 review). Also note `network_access` must be the UNQUOTED
 # boolean `true`; a quoted "true"/"false" is rejected and the grant stays closed.
 # [leaves.sandbox]
 # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
 # network_access = true                                                                    # codex
+# posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor
 
 # Doctor rows (`{{ cli_name }} doctor`) — optional. The doctor derives its main checks from
 # this file (every command leaf's CLI + auth, gh, bundle root, notes_cmd); declare
