@@ -95,8 +95,9 @@ merge it into the line as **one append-only merge commit**. This uses the same m
 `_undone_paths` judgement (`:2266`) and `_reset_line` (`:2332`).
 
 - **Clean:** keep the merge, then fold the wave as today.
-- **Conflict:** drop the catch-up with one warning naming the paths, and fold onto the line
-  as it was. The run does not stop.
+- **Conflict:** drop the catch-up with one warning naming the paths and the line bundles
+  whose changes conflict with `main` there, and fold onto the line as it was. The run
+  does not stop. The bundles named are recorded for the run, for #756 and #757 to use.
 
 Then, when `[driver].regate_between_waves` is on (off by default), the existing re-gate runs
 on the result. A conflict that only `main`
@@ -223,7 +224,16 @@ Decided 2026-12-05 (Eduard Ralph):
   exception to rule 2 (§6).
 - **Turning catch-up off:** a `[driver].catch_up_base` setting, default `true` (§7).
 
+Follow-ups this proposal does not settle:
+
+- None of the rules in the Design section removes #756 or #757 (0.67.0). Both arise when a
+  bundle on the line no longer merges onto the moved `main`. That is exactly the case
+  where rule 3 drops the catch-up, so the line stays on the old `main` and the held
+  bundle is still blamed (#756), or advised onto a base that cannot be built (#757).
+  Rule 3's dropped catch-up is, however, the first point where the run knows *which*
+  line bundles no longer fit `main`. #948 should record them (not only the paths) in
+  its warning, and #756 and #757 build on that result: they depend on #948.
+
 Still open:
 
 - Whether the accepted rule also becomes an ADR is decided at acceptance.
-- #756 and #757 (0.67.0): do they still apply once #946 and #948 land? Re-check at Plan.
