@@ -388,6 +388,7 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
          bases: Bases | None = None, line_prs: LinePrs | None = None,
          finished_heads: Mapping[str, str] | None = None,
          rerun: Rerun | None = None,
+         moved: dict[str, str] | None = None,
          ) -> dict[tuple[str, str], tuple[str, Path | None]]:
     """Fold the cumulative accepted bundles' published branches onto a per-target
     integration branch.
@@ -540,6 +541,12 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
     (:class:`Rerun`). A stop on a squash or rebase merge records its bundle in it and names
     that re-run's lines (:func:`_gone_branch`). ``None``: the re-run of ``batch`` without that
     bundle.
+
+    ``moved`` (#653, the flow's pre-wave carry), with ``skipped`` and ``pr_heads``: a bundle
+    whose branch tip, as this fold fetched it, is not its ``pr_heads`` entry (the PR head the
+    carry judged on its own, earlier fetch) is not merged: it is skipped as a failed merge
+    is, and ``moved[name]`` is that judged head. A push that lands after this fold's own
+    fetch is still merged. ``None`` checks nothing.
     """
     candidates = _fold_candidates(accepted)
     if not candidates:
@@ -680,6 +687,16 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
                                                        f"in {wt} — check that checkout, then "
                                                        f"re-run")
                     try:
+                        # #653: the carry judged this branch at its PR head (``pr_heads``) on
+                        # its own fetch; this fold fetched again, so a push between the two
+                        # would be merged unreviewed. A tip other than the judged head is not
+                        # merged: skipped, and recorded in ``moved`` with the judged head.
+                        judged = pr.get(d.name) if moved is not None else None
+                        if judged and head is not None and head != judged:
+                            moved[d.name] = judged
+                            raise IntegrationError(
+                                f"its branch {refs[d.name][1]} is at {head[:12]}, which is not "
+                                f"the PR head that was judged ({judged[:12]})")
                         _merge_published(cfg, wt, d, refs[d.name], head, branch=branch,
                                          base=base, owners=tuple(owners.values()), batch=batch,
                                          rerun=rerun)

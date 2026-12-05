@@ -248,6 +248,15 @@ class Config:
     # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
     # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
     leaf_network_access: bool = False
+    # WHY this instance accepts a reviewer sandbox weaker than the harness's own
+    # ([leaves.sandbox] posture_reason, issue #917). `pdca doctor` gives every command-mode
+    # Check reviewer, advisory and plan advisory a posture row; one the harness does not confine,
+    # or one the two grants above widen, is a REQUIRED failure there until this records why —
+    # then a WARN quoting it, which `--strict` still escalates. One reason for the whole
+    # instance; a leaf the harness will not spawn, or a claude plan advisory under a flow
+    # variable that refuses a Check leaf, stays required whatever it says. Stripped; "" (the
+    # default) ⇒ no reason recorded.
+    leaf_posture_reason: str = ""
     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
@@ -677,6 +686,16 @@ class Config:
                   f"{_net!r} — treating it as FALSE (the grant stays closed). Write "
                   "`network_access = true`, unquoted.", file=sys.stderr)
         leaf_network_access = _net is True
+        # …and the operator's reason for accepting a weaker leaf sandbox (issue #917). It turns a
+        # REQUIRED `pdca doctor` posture row into a WARN, so it fails CLOSED like the grant above:
+        # only a string with text in it counts (stripped). A non-string, empty or whitespace-only
+        # value is reported and treated as ABSENT, so those rows stay required.
+        _reason = leaves.get("sandbox", {}).get("posture_reason")
+        leaf_posture_reason = _reason.strip() if isinstance(_reason, str) else ""
+        if _reason is not None and not leaf_posture_reason:
+            print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
+                  f"{_reason!r} — treating it as ABSENT (no reason recorded, so `doctor` keeps "
+                  "every weaker reviewer sandbox posture row required).", file=sys.stderr)
 
         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
@@ -857,6 +876,7 @@ class Config:
             advisory_leaves=advisory_leaves,
             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
             leaf_network_access=leaf_network_access,
+            leaf_posture_reason=leaf_posture_reason,
             advisory_selection=advisory_selection,
             plan_advisory_leaves=plan_advisory_leaves,
             plan_advisory_selection=plan_advisory_selection,

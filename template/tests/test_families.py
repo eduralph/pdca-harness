@@ -324,6 +324,40 @@ class SandboxConfig(unittest.TestCase):
         self.assertEqual(cfg.leaf_unsandboxed_commands, ["cargo xtask fdb-conformance"])
         self.assertIs(cfg.leaf_network_access, False)
 
+    # `posture_reason` (issue #917) records why the instance accepts a reviewer sandbox weaker
+    # than the harness's own, and turns a REQUIRED `pdca doctor` row into a WARN — so it is
+    # parsed as strictly as `network_access`. Read with getattr: where the key is not parsed at
+    # all, these must FAIL on their assertions rather than error on a missing attribute.
+
+    def test_posture_reason_is_parsed_and_stripped(self) -> None:
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            cfg = self._load('[leaves.sandbox]\n'
+                             'posture_reason = "  docker conformance gate, see ADR-x \\t"\n')
+        self.assertEqual(getattr(cfg, "leaf_posture_reason", None),
+                         "docker conformance gate, see ADR-x")
+        self.assertNotIn("posture_reason", buf.getvalue())      # a valid reason is not reported
+
+    def test_posture_reason_is_absent_by_default(self) -> None:
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            cfg = self._load("")
+        self.assertEqual(getattr(cfg, "leaf_posture_reason", None), "")
+        self.assertNotIn("posture_reason", buf.getvalue())      # nothing set, nothing to say
+
+    def test_a_non_string_or_blank_posture_reason_is_absent_and_reported(self) -> None:
+        """Fail CLOSED: only a string with text in it records a reason. Anything else is
+        treated as absent — the doctor rows it would soften stay required — and a `config:`
+        line says so, rather than the slip passing silently."""
+        for literal in ('""', '"   "', '"\\t\\n"', "5", "true", '["docker"]', '{ why = "x" }'):
+            with self.subTest(literal=literal):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    cfg = self._load(f"[leaves.sandbox]\nposture_reason = {literal}\n")
+                self.assertEqual(getattr(cfg, "leaf_posture_reason", None), "",
+                                 f"posture_reason = {literal} must record no reason")
+                self.assertIn("config: [leaves.sandbox] posture_reason", buf.getvalue())
+
 
 
 

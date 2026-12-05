@@ -284,9 +284,15 @@ class _StubLeafCase(unittest.TestCase):
                      default_branch="main", tracker_system="github", tracker_url="",
                      issue_id_example="#1", builder=_leaf(),
                      reviewer=LeafConfig(mode="stub", family="codex"), worktree=False)
+        # The builder edits the brief's target checkout, never the instance root (#1029): a
+        # plain directory outside the instance.
+        target = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, target, ignore_errors=True)
+        cfg.repo_checkouts = {"org/repo": str(target)}
         d = cfg.bundle("539")
         d.mkdir(parents=True)
-        (d / "brief.md").write_text("- **Slug:** headline\n- **Test file:** tests/test_x.py\n",
+        (d / "brief.md").write_text("- **Slug:** headline\n- **Repo + branch target:** org/repo"
+                                    " @ main\n- **Test file:** tests/test_x.py\n",
                                     encoding="utf-8")
         out = io.StringIO()
         with mock.patch.dict(os.environ, self._env(stream, "", 1, "", 0)), \
