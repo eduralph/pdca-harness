@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import collections.abc
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -711,6 +712,7 @@ def _invoke(
     on_event=None,
     profile: families.FamilyProfile | None = None,
     drop_env: collections.abc.Iterable[str] = (),
+    on_spawn: collections.abc.Callable[[], None] | None = None,
 ) -> None:
     """Run the leaf's configured command in ``workdir``, feeding it ``prompt``.
 
@@ -753,6 +755,18 @@ def _invoke(
     applied after the drop, so a key in both ends up with the overlay's value. A drop set
     takes effect even when ``env`` is empty or None. Neither given ⇒ the leaf inherits this
     process's environment unchanged, as before.
+
+    ``on_spawn``, when given, is called once the leaf's process has started — never for a
+    command that could not be started (not installed, not executable, a script whose ``#!``
+    interpreter is not there, or whose ``#!/usr/bin/env`` line names a command the run's
+    ``PATH`` lacks: :func:`_env_shebang_missing`), which raises as the spawn would (#1052).
+    Do's builder uses it to tell a launch that never happened from one whose builder ran.
+    Under a memory bound the process spawned is the wrapper, which starts whether the leaf's
+    command can be executed or not, so with ``on_spawn`` given the wrapper runs that command
+    through a probe that says whether its exec succeeded (:func:`_exec_watched`). A wrapper
+    that exits before it runs the probe raises :class:`LeafError` with its exit, an
+    interactive leaf's too: no leaf started, so that exit is no human leaving a session. Not
+    given ⇒ both spawns are as before.
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     role_argv, prompt_prefix = _role_injection(cfg, leaf, profile)
@@ -771,6 +785,16 @@ def _invoke(
     # The leaf sandbox's bwrap copy (#950): one PATH rule for the interactive and headless
     # spawns below.
     run_env = _with_sandbox_bin(_leaf_env(env, drop_env), profile)
+    if on_spawn is not None and leaf.argv:
+        # A script whose `#!/usr/bin/env` line names a command the run's PATH lacks: the
+        # kernel execs `env`, which starts, finds no such command and exits 127, so the spawn
+        # (and the probe below) succeed for a leaf that never started (#1052). Looked for
+        # first, and raised as a spawn of a missing command raises.
+        missing = _env_shebang_missing(leaf.argv[0], workdir, run_env)
+        if missing is not None:
+            raise FileNotFoundError(
+                errno.ENOENT, f"{os.strerror(errno.ENOENT)} (named by the `#!/usr/bin/env` "
+                f"line of {leaf.argv[0]}, looked for on the leaf's PATH)", missing)
     if leaf.interactive:
         # The seed may be spilled to a file when it would blow the OS single-argument
         # limit (#313). `finally` so a non-zero exit or a raising spawn still cleans up;
@@ -784,7 +808,27 @@ def _invoke(
         # a verified separator keep the bare-positional spawn, byte-identical.
         sep = [profile.seed_separator] if profile.seed_separator else []
         try:
-            subprocess.run(argv + sep + [seed], cwd=workdir, env=run_env)
+            if on_spawn is None:
+                subprocess.run(argv + sep + [seed], cwd=workdir, env=run_env)
+            else:
+                # `subprocess.run`, opened up so `on_spawn` is told once the child exists
+                # (#1052): the same wait, and the same kill if that wait is interrupted.
+                with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started), \
+                        subprocess.Popen(spawn + sep + [seed], cwd=workdir, env=run_env,
+                                         pass_fds=fds) as child:
+                    ran = started() is not False   # False: the wrapper never ran the probe
+                    try:
+                        rc = child.wait()
+                    except BaseException:
+                        child.kill()
+                        raise
+                if not ran:
+                    # No leaf started, so its wrapper's exit is a failed launch, not a human
+                    # leaving the session: raised as a headless spawn raises it (#1052), and
+                    # not retried, as for any leaf with no stream to say why it died.
+                    raise LeafError(rc, argv, produced=True, output=(
+                        f"the memory bound's wrapper exited {rc} before it ran the leaf's "
+                        "command, so the leaf never started"))
         finally:
             if spill is not None:
                 spill.unlink(missing_ok=True)
@@ -806,10 +850,12 @@ def _invoke(
     # session's numbers attributed to one leaf, worse than no numbers.
     telemetry = (_MemoryTelemetry(memory_log, _leaf_memory_bound(leaf, cfg))
                  if cap and memory_log is not None else None)
-    rc, output, produced = progress.run_with_heartbeat(
-        argv, cwd=workdir, input_text=prompt, label=label, status=status,
-        stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
-        env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=on_event)
+    with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
+        rc, output, produced = progress.run_with_heartbeat(
+            spawn, cwd=workdir, input_text=prompt, label=label, status=status,
+            stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
+            env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=on_event,
+            on_spawn=started, pass_fds=fds)
     if rc != 0:
         if telemetry is not None:
             # The death explained next to the death reported: the post-mortem rides
@@ -822,6 +868,147 @@ def _invoke(
         # retried — preserving the prior immediate-placeholder behavior for non-stream
         # leaves.
         raise LeafError(rc, argv, output=output, produced=produced or not use_stream)
+
+
+#: What a memory bound's wrapper runs in place of the leaf's own command when Do needs to know
+#: that command started (:func:`_exec_watched`, #1052): ``python -I -c <this> <fd> <command…>``.
+#: It writes ``+`` to ``fd`` (it ran), marks ``fd`` close-on-exec and execs the command as an
+#: unwrapped spawn would (``os.execvp``: the same ``PATH`` search, the same first error). An
+#: exec that succeeds closes ``fd``; one that fails writes its errno there, and the probe
+#: exits 127.
+_EXEC_PROBE = ("import os, sys\n"
+               "fd = int(sys.argv[1])\n"
+               "os.write(fd, b'+')\n"
+               "os.set_inheritable(fd, False)\n"
+               "try:\n"
+               "    os.execvp(sys.argv[2], sys.argv[2:])\n"
+               "except OSError as exc:\n"
+               "    os.write(fd, str(exc.errno or 0).encode())\n"
+               "os._exit(127)\n")
+
+
+@contextlib.contextmanager
+def _exec_watched(argv: list[str], at: int, on_spawn):
+    """``(spawn argv, pass_fds, on_spawn)`` for a spawn of ``argv``, whose first ``at`` words
+    are a memory bound's wrapper (#1052). The wrapper starts whether the leaf's own command
+    can be executed or not — ``systemd-run`` says it could not execute it and exits 1 — so
+    ``on_spawn`` would count a builder that never started. With ``on_spawn`` given and a
+    wrapper there, the wrapper runs :data:`_EXEC_PROBE` with one end of a pipe, and the
+    ``on_spawn`` handed back reads the pipe once the wrapper is spawned: it calls the caller's
+    own when the leaf's command was executed; raises the ``OSError`` an unwrapped spawn would
+    have raised (``FileNotFoundError`` for a command, or the interpreter its ``#!`` line names,
+    that is not there) when its exec failed; and calls nothing, returning False, when the
+    probe never ran (the wrapper failed before it), since then neither did the command. A
+    headless spawn then fails on the wrapper's own exit (``systemd-run``, the one wrapper
+    :func:`_memory_cap_prefix` makes, exits 1 when it runs nothing), and an interactive
+    spawn raises on that False. Anything else — no ``on_spawn``, no wrapper, no POSIX — is
+    handed back as given."""
+    if on_spawn is None or not at or len(argv) <= at or os.name != "posix" \
+            or not sys.executable:
+        yield argv, (), on_spawn
+        return
+    cmd = argv[at]
+    ends = dict(zip(("r", "w"), os.pipe()))
+
+    def close(end: str) -> None:
+        fd = ends.pop(end, None)
+        if fd is not None:
+            os.close(fd)
+
+    def started() -> bool:
+        close("w")
+        got = b""
+        while chunk := os.read(ends["r"], 64):
+            got = (got + chunk)[:64]
+        close("r")
+        if got[:1] != b"+":
+            return False  # the probe never ran, so neither did the leaf's own command
+        if len(got) > 1:
+            code = (int(got[1:]) if got[1:].isdigit() else 0) or errno.ENOEXEC
+            raise OSError(code, os.strerror(code), cmd)
+        on_spawn()
+        return True
+
+    try:
+        yield ([*argv[:at], sys.executable, "-I", "-c", _EXEC_PROBE, str(ends["w"]),
+                *argv[at:]], (ends["w"],), started)
+    finally:
+        close("w")
+        close("r")
+
+
+#: How much of a script the kernel reads for its ``#!`` line (Linux's ``BINPRM_BUF_SIZE``),
+#: and so all :func:`_env_shebang_missing` reads of it.
+_SHEBANG_MAX = 256
+
+#: Words a ``#!/usr/bin/env`` line may hold before the command it names that leave where
+#: ``env`` looks for that command as it was (:func:`_env_shebang_missing`): ``-S`` splits the
+#: rest of the line into words (the kernel hands ``env`` all of it as one), ``-v`` traces.
+_ENV_PLAIN_FLAGS = frozenset({"-S", "--split-string", "-v", "--debug"})
+
+
+def _env_shebang_missing(cmd: str, workdir: Path, run_env: dict | None) -> str | None:
+    """The command ``X`` that a ``#!/usr/bin/env [flags] X`` line has ``env`` run, when the
+    leaf's own command ``cmd`` is a script with such a line and ``X`` is not on the run's
+    ``PATH``; else None (#1052). ``cmd`` is found as its spawn finds it: on that ``PATH``, or
+    from ``workdir`` when it names a directory. For such a script the kernel execs ``env``,
+    which starts, says it found no ``X`` and exits 127: the spawn succeeds, and so does a
+    memory bound's exec probe (:func:`_exec_watched`), for a builder that never started.
+
+    Judged only when that is sure. Linux hands ``env`` all that follows it on the line as one
+    word, which only ``-S`` splits: unless that word begins with ``-S`` it is ``X`` whole,
+    spaces and all (``#!/usr/bin/env node --flag`` has ``env`` look for a ``node --flag``),
+    and one that begins with another option or holds an ``=`` is not judged. Split (after
+    ``-S``, or where the system splits the line itself), the words are cut at spaces and
+    tabs, as ``env -S`` cuts them; ``-S``, ``-v`` and ``NAME=VALUE`` words before ``X`` are
+    passed over. Anything else there that could change where ``env`` looks (``-i``, ``-u``,
+    ``-C``, ``-P``, an assignment to ``PATH``), an ``X`` that ``env -S`` would rewrite (a
+    quote, a ``$``, a backslash) and a file that is no regular file, or cannot be read
+    without waiting, are not judged: None. So is a script whose ``env`` is not there, which
+    its spawn fails on. Never raises."""
+    try:
+        path = os.pathsep.join(os.path.join(workdir, p) for p in os.get_exec_path(run_env))
+        found = os.path.join(workdir, cmd) if os.sep in cmd else shutil.which(cmd, path=path)
+        if not found:
+            return None  # the spawn fails on the command itself
+        fd = os.open(found, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            head = os.read(fd, _SHEBANG_MAX) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+        finally:
+            os.close(fd)
+        line, newline, _rest = head.partition(b"\n")
+        interp, *rest = (os.fsdecode(w) for w in
+                         re.split(rb"[ \t]+", line[2:].strip(b" \t"), maxsplit=1))
+        arg = rest[0] if rest else ""
+        if (not line.startswith(b"#!") or not (newline or len(head) < _SHEBANG_MAX)
+                or os.path.basename(interp) != "env"
+                or not os.access(os.path.join(workdir, interp), os.X_OK)):
+            return None
+        want = ""
+        if sys.platform.startswith("linux") and not arg.startswith("-S"):
+            if not arg or arg.startswith("-") or "=" in arg:
+                return None   # options `env` parses, or an assignment: not judged
+            want = arg
+        for word in () if want else re.split(r"[ \t]+", arg):
+            if word.startswith("-S") and len(word) > 2:
+                word = word[2:]   # `-Snode`: what follows -S, run together with it
+            if not word or word in _ENV_PLAIN_FLAGS:
+                continue
+            if "=" in word and not word.startswith("-"):
+                if word.partition("=")[0] == "PATH":
+                    return None
+                continue
+            if word.startswith("-") or not re.fullmatch(r"[\w.+@%:,/-]+", word):
+                return None
+            want = word
+            break
+        if not want:
+            return None   # no command: `env` runs the script itself, or prints its environment
+        there = (os.path.exists(os.path.join(workdir, want)) if "/" in want
+                 else shutil.which(want, path=path) is not None)
+        return None if there else want
+    except (OSError, ValueError):
+        return None
 
 
 # Two additions for the Do builder (#537), documented here rather than in the docstring
@@ -2559,7 +2746,9 @@ def do_build(d: Path, cfg: Config) -> None:
     # those failures with NO bundle-local trace at all — worse than before, since the stale
     # log was already cleared above — so a post-mortem was back to terminal scrollback for the
     # one failure mode most likely to hit a whole wave (#286 review).
-    run: dict = {}  # what the command path got to, for the report: `owned`, `staging` (#976)
+    # What the command path got to, for the report: `owned`, `staging` (#976); and for the
+    # lane's put-back, `base`, `launch`, `spawned` (#1052).
+    run: dict = {}
     try:
         # The lane lock (#296 review) spans ensure + the whole builder invocation, so an
         # out-of-band gate read can never reconstruct the lane under the builder's feet
@@ -3805,34 +3994,11 @@ def _unconfined_why(profile: families.FamilyProfile) -> str:
 def _link_state(p: Path, cap: int = _LINK_READ_MAX) -> bytes | str | None:
     """What ``p`` reads as: its bytes, ``None`` when absent, or ``"?"`` when it is no regular
     file (git follows a link; nothing git writes there is one), is larger than ``cap``, or
-    cannot be read. From ONE descriptor opened without following a link, read no further
-    than ``cap`` (:data:`_LINK_READ_MAX`; :data:`_CONFIG_READ_MAX` for a
-    ``config.worktree``). A host with no ``O_NOFOLLOW`` (Windows) gets the same guarantee
-    another way: the path is looked at first without following a link, and the descriptor
-    must then be that same regular file, so a link put there in between reads ``"?"`` too.
-    Never raises."""
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        seen = None if nofollow else os.lstat(p)
-        if seen is not None and not stat.S_ISREG(seen.st_mode):
-            return "?"
-        fd = os.open(p, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
-    except FileNotFoundError:
-        return None
-    except Exception:  # noqa: BLE001 — a link (ELOOP), a NUL in a path: not git's file
-        return "?"
-    try:
-        st = os.fstat(fd)
-        if (not stat.S_ISREG(st.st_mode) or st.st_size > cap
-                or (seen is not None
-                    and (st.st_dev, st.st_ino) != (seen.st_dev, seen.st_ino))):
-            return "?"
-        data = os.read(fd, cap + 1)
-        return data if len(data) <= cap else "?"
-    except Exception:  # noqa: BLE001 — never raises
-        return "?"
-    finally:
-        os.close(fd)
+    cannot be read — read no further than ``cap`` (:data:`_LINK_READ_MAX`;
+    :data:`_CONFIG_READ_MAX` for a ``config.worktree``), never through a link, and never
+    waiting on a FIFO. The one reader the lane's own checks use too
+    (``worktree._small_file``, #1052). Never raises."""
+    return worktree._small_file(p, cap)
 
 
 def _read_max(name: str) -> int:
@@ -4485,16 +4651,164 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
     return changed, linked
 
 
-def _after_builder(d: Path, unconfined: str,
-                   links: _GitLinks | None) -> tuple[list[Path], list[Path]]:
+def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
+                   lane: tuple[Path, str] | None = None, *,
+                   settle: bool = True) -> tuple[list[Path], list[Path]]:
     """Once the builder has stopped, however it ended: the one "ran unconfined" line of this
-    Do when no sandbox bounded it, then :func:`_git_redirects`. Never raises."""
+    Do when no sandbox bounded it, then :func:`_git_redirects` and, for this Do's ``lane``
+    (its worktree, and the commit its HEAD was detached at when the builder launched),
+    :func:`_lane_head_kept` — after :func:`_git_redirects`, whatever that found and put
+    back, so a branch the builder pointed the lane's HEAD at is taken off however else it
+    tampered there. ``settle``: False between two attempts of one Do, when a retry may still
+    be spawned in the lane, so its launch record stays (#1052). Never raises."""
     if unconfined:
         with contextlib.suppress(Exception):
             print(f"leaves: {d.name} — the Do builder ran unconfined ({unconfined}): no "
                   "sandbox kept it out of the bundle or the instance root, and only the checks "
                   "after it stopped stood between them.", file=sys.stderr, flush=True)
-    return _git_redirects(d, links)
+    changed, linked = _git_redirects(d, links)
+    if lane is not None:
+        changed = [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]
+    return changed, linked
+
+
+def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *,
+                    settle: bool = True) -> list[Path]:
+    """The builder's lane HEAD, once it stopped (#1052): detached at launch, it must be
+    detached still, at a commit git can read — whatever commit its own commits left it at. The
+    builder writes its lane's git dir, so it can point HEAD at any branch (``git symbolic-ref
+    HEAD refs/heads/main``, another lane's, a new name) — and the driver's next porcelain
+    reset in the lane would then move or create that branch, outside every sandbox; a later
+    put-back would take it for the branch the lane held. It can also leave HEAD detached at an
+    id that names no commit git can read (a commit of its own whose object it removed, a
+    blob's id, an id of nothing), which a symbolic-ref check alone takes for detached. Such a
+    HEAD, or one git can no longer read at all, is put back detached at the commit it was
+    launched at, and copy-in is refused (the path is returned), as for what
+    :func:`_git_redirects` finds. Run once :func:`_git_redirects` has put back what it could:
+    git is asked only of a lane whose ``.git`` and git dir lead to each other, and whose git
+    dir holds no link where a reftable keeps the lane's refs (``worktree.attached``,
+    ``worktree.head``, ``worktree.detach_at``; such a link is named with ``HEAD``); a HEAD git
+    cannot read is written back as its file, in the lane's own git dir as its files lead there
+    (``worktree._lane_git_paths``), or not at all. Once the lane reads detached at a commit
+    git can read — found so, or put back so — the launch record (``worktree.record_launch``)
+    is settled, unless ``settle`` is False (a retry may still be spawned there); a HEAD that
+    could not be put back leaves it, so the next Do never takes the branch it names for one
+    the lane held. Never raises."""
+    try:
+        now = worktree.attached(wt)
+        at = worktree.head(wt) if now == "" else None
+    except Exception:  # noqa: BLE001 — never raises: what cannot be read is put back
+        now = at = None
+    if now == "" and at is not None:
+        if settle:
+            _settle_launch(wt)
+        return []
+    head_file = links.lane / "HEAD" if links is not None and links.lane is not None else None
+    done = False
+    with contextlib.suppress(Exception):
+        done = worktree.detach_at(wt, launched)
+        if not done:
+            # A HEAD git cannot read at all, which git then takes for no repository: put back
+            # as its file (the whole HEAD, unless refs lie in a reftable), in the git dir the
+            # lane's files lead to, never through a link — or, with them astray, not at all.
+            found = worktree._lane_git_paths(wt)
+            done = (found is not None
+                    and _put_back(Path(found[0]) / "HEAD", f"{launched}\n".encode()))
+        done = done and worktree.attached(wt) == "" and worktree.head(wt) == launched
+    if done and settle:
+        _settle_launch(wt)
+    named = [head_file or wt / ".git"]
+    with contextlib.suppress(Exception):
+        # Where refs lie in a reftable, a link at the lane's `reftable` sends git's reads and
+        # writes of the lane's refs wherever it leads; no git runs in such a lane.
+        if head_file is not None and os.path.islink(head_file.parent / "reftable"):
+            named.append(head_file.parent / "reftable")
+    with contextlib.suppress(Exception):
+        what = (f"names the branch {now}, so a reset there would move or make it" if now else
+                "names no commit git can read (its object is missing, or it is no commit)"
+                if now == "" else "can no longer be read by git" + (
+                    f" (its git dir's `reftable`, where git keeps the lane's refs, is now a "
+                    f"link: {json.dumps(str(named[-1]))})" if len(named) > 1 else ""))
+        print(f"leaves: {d.name} — the HEAD of this Do's lane {json.dumps(str(wt))}, detached "
+              f"at launch, {what}; "
+              + (f"it was put back at {launched[:12]}." if done else
+                 "it could NOT be put back: remove the lane (`git worktree remove --force "
+                 "<lane>`, from the main checkout) before the next Do."), file=sys.stderr)
+    return named
+
+
+def _settle_launch(wt: Path) -> None:
+    """``worktree.settle_launch``, never raising: a record that cannot be cleared stays, and
+    the next Do then takes no branch the lane names for one it held — the safe side."""
+    with contextlib.suppress(Exception):
+        worktree.settle_launch(wt)
+
+
+def _held_branch(d: Path, lane_wt: Path | None) -> str | None:
+    """The branch reused lane ``lane_wt`` holds before this Do resets it, as a full ref name,
+    for :func:`_put_back_branch` (#1052) — or None: no lane, a detached HEAD, a branch with no
+    commit yet (no tree to put the lane back on), or one found while a launch is recorded for
+    the lane that the driver never saw end (``worktree.launch_unsettled``). That last is what
+    a driver killed while its builder ran leaves: the check of the lane's HEAD once the
+    builder stops never ran, so the branch may be one the builder pointed HEAD at, and putting
+    the lane back on it would hand that branch to whoever runs git there next. Such a lane is
+    detached where it is — no ref moves — and named on one line; it yields nothing to put
+    back. Never raises."""
+    if lane_wt is None:
+        return None
+    try:
+        held = worktree.attached(lane_wt)
+        if not held:
+            return None
+        at = worktree.head(lane_wt)
+        launch = worktree.launch_unsettled(lane_wt)
+    except Exception:  # noqa: BLE001 — never raises: nothing read, nothing to put back
+        return None
+    if launch is None:
+        return held if at is not None else None
+    commit, bundle = launch
+    detached = False
+    with contextlib.suppress(Exception):
+        detached = worktree.detach_at(lane_wt, at or commit)
+    with contextlib.suppress(Exception):
+        print(f"leaves: {d.name} — the lane {json.dumps(str(lane_wt))} names {held}, but the "
+              f"Do that last launched a builder there ({bundle or 'its name unreadable'}) "
+              "stopped before the driver checked the lane's HEAD (killed while the builder "
+              f"ran), so {held} may be the builder's doing and the lane is not put back on it: "
+              + (f"it is detached at {(at or commit)[:12]} now, and {held} did not move."
+                 if detached else
+                 f"it could NOT be detached ({held} did not move); remove the lane (`git "
+                 "worktree remove --force <lane>`, from the main checkout)."),
+              file=sys.stderr)
+    return None
+
+
+def _put_back_branch(d: Path, lane_wt: Path | None, held: str | None, *,
+                     was: str | None) -> None:
+    """A Do that stopped before its builder's process started — refused, its builder command
+    not found, or any other error or interrupt before then — leaves a reused lane on the
+    branch ``held`` it held, its index and files that branch's tree (#1052):
+    ``worktree.ensure`` detached it at the base ``was`` to reset it there, and nothing of the
+    builder's ran there to keep it so. The branch itself never moved. ``was`` is None when
+    ``worktree.ensure`` never got as far as detaching the lane: the driver left it as it
+    found it, so there is nothing to put back and nothing to say — whatever its HEAD reads as
+    now, which ``worktree.reattach`` would not be asked about. A put-back that fails leaves
+    the lane detached (``worktree.reattach`` names the branch last), and says so. Never
+    raises."""
+    if not held or lane_wt is None or was is None:
+        return
+    try:
+        if worktree.reattach(lane_wt, held, was=was):
+            return
+    except Exception:  # noqa: BLE001 — never raises; said below
+        pass
+    with contextlib.suppress(Exception):
+        print(f"leaves: {d.name} — the lane {json.dumps(str(lane_wt))} held {held} before this "
+              "Do, which stopped before its builder started, and could not be put back on it "
+              f"whole: it is left detached, its index and files the base's or part-way to "
+              f"{held}'s. {held} itself did not move. To have the lane back on it, from the "
+              "main checkout: `git worktree remove --force <lane>`, then `git worktree add "
+              f"--force <lane> {held.removeprefix('refs/heads/')}`.", file=sys.stderr)
 
 
 def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
@@ -4511,6 +4825,11 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     receives ``owned`` and ``staging`` for the caller's failure report. ``target`` is the
     brief's target checkout as :func:`do_build` read and held it before taking the lane lock
     (#1029).
+
+    A reused lane that held a branch is put back on it, whole, by every way this Do can stop
+    before its builder is spawned — a refusal, an error in any step of the setup, a builder
+    command that could not be started, an interrupt (:func:`_put_back_branch`, #1052) — and
+    by none after: once the builder's process has started, the lane holds what it did.
     """
     run = {} if run is None else run
     # The git hold again (#1029), now that the lane lock is held and right before
@@ -4519,10 +4838,33 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     _git_hold_before_do(d, cfg, target, lane=True)
     # What copy-in may bring in, read from the brief BEFORE the builder starts (#976).
     owned = run["owned"] = _do_owned_names(d)
+    # The branch a reused lane holds, read before `worktree.ensure` detaches it to reset it
+    # (#1052) — none while a launch the driver never saw end is recorded for the lane.
+    lane_wt = worktree._wt_dir(target) if cfg.worktree else None
+    held = _held_branch(d, lane_wt)
+    try:
+        _do_build_launch(d, cfg, builder, n, target=target, run=run, owned=owned)
+    except BaseException:
+        if not run.get("spawned"):
+            # No builder process started, so this Do's own launch record, if it wrote one,
+            # records nothing a builder did: settled, then the lane put back.
+            if run.get("launch") is not None:
+                _settle_launch(run["launch"])
+            _put_back_branch(d, lane_wt, held, was=run.get("base"))
+        raise
+
+
+def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, target: Path,
+                     run: dict, owned: list[str]) -> None:
+    """:func:`_do_build_command` from the lane's reset on: isolation, the builder's launch and
+    what follows once it stops. ``run`` also receives the ``base`` a reused lane's HEAD was
+    detached at (``worktree.ensure``), ``launch``, the lane whose launch this Do recorded
+    (``worktree.record_launch``), and ``spawned``, how many builder processes have started
+    (#1052)."""
     # Isolate Do in a per-cycle worktree off the base (issue #94) so the host's
     # primary checkout is never mutated. None ⇒ no worktree; a real checkout whose base ref
     # won't resolve RAISES (#235).
-    wt = worktree.ensure(d, cfg)
+    wt = worktree.ensure(d, cfg, record=run)
     profile = cfg.profile(builder)
     # The tree the builder edits (#1029): the worktree; with no worktree by design, the
     # target checkout outside the instance; refused here otherwise — an isolation failure
@@ -4584,6 +4926,23 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     # the attempts actually spawned (the wrapper asks for attempt N's prompt right before
     # spawning it), which is what the failure report names — not the budget.
     try:
+        # The lane must be detached at launch (#1052), so a commit of the builder's there moves
+        # the lane's own HEAD, never a branch every worktree shares — a lane made off a local
+        # branch (the default-branch fallback) or reused while it held one included.
+        # `worktree.ensure` left it so; a lane git cannot show detached refuses Do here. The
+        # commit its HEAD is at is read too, for the check once the builder stops
+        # (:func:`_lane_head_kept`). Before the record below, which follows the last git the
+        # driver runs.
+        launched = None
+        if wt is not None:
+            launched = worktree.head(wt) if worktree.attached(wt) == "" else None
+            if launched is None:
+                raise _refuse(d, f"the lane {json.dumps(str(wt))} could not be shown detached "
+                                 "at the base: it holds a branch the driver could not detach, "
+                                 "or a HEAD git cannot read, and a commit the builder made "
+                                 "there would move that branch. The builder was not started. "
+                                 "Remove the lane (`git worktree remove --force <lane>`, from "
+                                 "the main checkout); the next Do makes it again.")
         # What tells git where the edited tree's repository is (#1029), recorded after the last
         # git the driver runs before launch; checked once the builder stops. It may refuse, so
         # it comes before the driver's own Do-time writes into the bundle.
@@ -4594,6 +4953,23 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         # An audited file the driver cannot read refuses Do (#920), so it is looked for
         # before the attempt is counted.
         _refuse_unreadable(d, _unreadable(_bundle_listing(d, owned), owned))
+        if launched is not None:
+            # The launch, on disk beside the lane before the builder is spawned (#1052): a
+            # driver killed while the builder runs never checks the lane's HEAD once it stops,
+            # and the record it leaves keeps the next Do from taking a branch the builder
+            # pointed HEAD at for the one the lane held (`_held_branch`). Settled by that check
+            # (`_lane_head_kept`), or on the way out when no builder process started. One
+            # that cannot be written refuses Do, before the attempt is counted.
+            try:
+                worktree.record_launch(wt, launched, d.name)
+            except OSError as exc:
+                raise _refuse(d, f"the launch of this Do's builder could not be recorded beside "
+                                 f"its lane {json.dumps(str(wt))} ({json.dumps(str(exc))}), so "
+                                 "a driver killed while the builder ran would leave no trace "
+                                 "of it. The builder was not started. Fix what the error "
+                                 "names (the lane's parent directory must be writable), then "
+                                 "re-run.") from exc
+            run["launch"] = wt
         # The attempt is counted once nothing is left that refuses Do before launch (#1029):
         # a refused Do — an isolation failure included — counts none.
         _record_loop_attempt(d, n, builder, cfg)
@@ -4609,16 +4985,34 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         raise
     unconfined = _unconfined_why(profile)
     spent = 0
+    lane = (wt, launched) if wt is not None and launched else None
+    between: list[Path] = []  # what the check before a retry found (#1052)
 
     def prompt_for(attempt: int) -> str:
         nonlocal spent
-        if attempt > 1 and not hold.before_retry(d, before, owned):
-            raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
+        if attempt > 1:
+            # The lane as the attempt before left it is checked before a retry is spawned
+            # there, as once the builder stops for good (#1052): what tells git where a
+            # repository is (#1029), and the lane's HEAD — each put back as there, the launch
+            # still recorded. A retry is not spawned on anything found: it would build on it,
+            # and its commit would move a branch the HEAD names.
+            changed, linked = _after_builder(d, "", links, lane, settle=False)
+            if changed or linked:
+                between[:] = [*changed, *linked]
+                raise _RetryHalt(attempt)
+            if not hold.before_retry(d, before, owned):
+                raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
         spent = attempt
         if attempt == 1:
             return first
         return _build_prompt(d, cfg, worktree_root=wt, dead_attempts=attempt - 1,
                              output_dir=out, rubric=rubric, edit_root=edit_root)
+
+    def started() -> None:
+        # The builder's process has started (`_invoke`, once its spawn succeeded): from here
+        # on the lane holds what the builder does, so no put-back (#1052). A command that
+        # could not be started (not installed, not executable) never gets here.
+        run["spawned"] = run.get("spawned", 0) + 1
 
     redirects: tuple[list[Path], list[Path]] = ([], [])
     try:
@@ -4631,34 +5025,38 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
                 label=f"Do {d.name}",
                 status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
                 stream_json=True,  # Tier 3: show the builder's live tool-use
-                env=env, extra_argv=extra, cfg=cfg,
+                env=env, extra_argv=extra, cfg=cfg, on_spawn=started,
             )
         finally:
             # The builder has stopped, however it ended: before the driver runs git again
             # (copy-in's checks, the gates), what tells git where a repository is gets
-            # checked and put back, and an unconfined run says so, once per Do (#1029).
-            redirects = _after_builder(d, unconfined, links)
+            # checked and put back, and an unconfined run says so, once per Do (#1029); so
+            # does a lane HEAD the builder attached to a branch or left unreadable (#1052).
+            redirects = _after_builder(d, unconfined, links, lane)
     except _RetryHalt as halt:
         # What an earlier attempt changed or planted could not all be put back or taken out,
         # a Check or sign-off file is there, the bundle could not be listed, or a Ctrl-C
-        # landed inside a put-back, so attempt N was not spawned (#920). The refusal is the
+        # landed inside a put-back (#920) — or the lane held what the check before a retry
+        # refuses (`between`, #1052) — so attempt N was not spawned. The refusal is the
         # driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
         # Exception`, so no record was settled to say the builder failed, and this clean-up
         # and its one line are the only ones. An interrupt that landed inside a put-back
         # (`hold.stopped`) goes on once that line is out.
+        why = (f"{json.dumps([str(p) for p in between])} — what tells git where a repository "
+               "and its settings are, or which branch a reset moves — changed, held a symbolic "
+               "link or could not be checked (named above)" if between else
+               "the bundle could not be shown to read as it did at launch")
         how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
                f"{halt.attempt} started" if hold.stopped is not None else
-               f"failed on attempt {halt.attempt - 1} and was not retried, as the bundle "
-               "could not be shown to read as it did at launch")
+               f"failed on attempt {halt.attempt - 1} and was not retried, as {why}")
         try:
             line = _after_builder_line(d, before, owned, how, hold)
         except Exception:  # noqa: BLE001 — the refusal must still be raised
             line = None
         _drop_output_dir(cfg, out, only_if_empty=True)
         refused = _refuse(d, line or (
-            f"after the builder failed on attempt {halt.attempt - 1}, the bundle could not be "
-            f"shown to read as it did at launch, so attempt {halt.attempt} was not started "
-            "and nothing was copied in."))
+            f"after the builder failed on attempt {halt.attempt - 1}, {why}, so attempt "
+            f"{halt.attempt} was not started and nothing was copied in."))
         hold.raise_stopped()
         raise refused from None
     except OSError as unwritable:
@@ -4685,12 +5083,13 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         raise
     if err is None:
         # Copy-in is refused when the builder changed what tells git where a repository is
-        # — put back or not: nothing the driver ran since went through it (#1029).
+        # — put back or not: nothing the driver ran since went through it (#1029) — or
+        # attached its lane's HEAD to a branch (#1052).
         changed, linked = redirects
         why = (f"while the builder ran, {json.dumps([str(p) for p in [*changed, *linked]])} "
-               "— what tells git where a repository and its settings are — changed, held a "
-               "symbolic link or could not be checked (named above)" if changed or linked
-               else "")
+               "— what tells git where a repository and its settings are, or which branch a "
+               "reset moves — changed, held a symbolic link or could not be checked (named "
+               "above)" if changed or linked else "")
         try:
             taken = _bring_in(d, out, before, owned, hold, refuse_with=why)
         except BaseException as exc:
@@ -4963,10 +5362,15 @@ def _reviewer_target(d: Path, cfg: Config) -> Path | None:
     sibling checkout — but first ``git fetch`` it so grounding sees the current base. The
     fetch is **non-destructive** (refs only): never ``reset``/``checkout`` the human's
     working tree. Best-effort: any failure yields None and the reviewer grounds on the diff.
+
+    A worktree is handed on only once its files are checked as any lane's are before the
+    driver runs git there (``worktree._lane_git_dir``, #1052): :func:`_reviewer_repo` runs
+    ``git archive`` in it as the driver, and a filter its ``config.worktree`` or a
+    repository its ``.git`` leads to names would run then. One refused so yields None.
     """
     wt = worktree.path(d, cfg)
     if wt is not None:
-        return wt
+        return wt if worktree._lane_git_dir(wt) is not None else None
     from . import publish  # lazy: publish imports leaves, avoid an import cycle
     try:
         repo_spec, _base, _slug = publish._resolve_target(d)

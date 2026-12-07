@@ -76,6 +76,8 @@ def run_with_heartbeat(
     status: Callable[[], str] | None = None,
     telemetry: Callable[[int], str] | None = None,
     on_event: Callable[[dict], None] | None = None,
+    on_spawn: Callable[[], None] | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, str, bool]:
     """Run ``cmd``, printing ``… still working (NmSSs elapsed)`` every ``interval`` s.
 
@@ -212,6 +214,14 @@ def run_with_heartbeat(
     needs from the stream without this function learning the caller's question. Called
     only on the stream path, and only for a line that decodes to a JSON object. The
     same best-effort contract as ``telemetry``: any exception it raises is swallowed.
+
+    ``on_spawn``, if given, is called once, right after the child has been started — never
+    when the spawn itself fails (a command not found raises first). It is how a caller
+    tells "the child ran" from "no child ever existed" (issue #1052: Do puts a lane back
+    only for a builder that never started). What it raises (a caller's word that the
+    command the child was to run could not be executed) goes on once the child has been
+    stopped and waited for, and its pipes closed. ``pass_fds`` is handed to the spawn as
+    ``subprocess.Popen`` takes it: what the child keeps open (the pipe such a caller reads).
     """
     tee_err = (stream_json or tee_stderr) and not capture
     capture_out = capture or stream_json
@@ -235,8 +245,20 @@ def run_with_heartbeat(
     proc = subprocess.Popen(
         cmd, cwd=cwd, shell=shell, env=env, text=True,
         stdin=stdin, stdout=stdout, stderr=stderr,
-        start_new_session=sessionize,
+        start_new_session=sessionize, pass_fds=pass_fds,
     )
+    if on_spawn is not None:
+        try:
+            on_spawn()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            proc.wait()
+            raise
 
     chunks: list[str] = []
     err_tail: deque[str] = deque(maxlen=200)  # bounded stderr tail for a failed leaf
