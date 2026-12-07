@@ -2728,6 +2728,11 @@ def do_build(d: Path, cfg: Config) -> None:
         # then, whoever holds that lock may be part-way through making it.
         target = _target_checkout(d, cfg)
         _git_hold_before_do(d, cfg, target, lane=False)
+        # …and (#1054) a claude builder whose seed could not hold: an argv that could undo
+        # it, one that would not run headless, a flow variable that keeps it from loading or
+        # its hooks from running, an instance config that could never be seeded, or a host
+        # where its sandbox cannot start (#950's probe) — before the lane lock and any git.
+        _builder_sandbox_hold(d, cfg, builder)
     # Clear a stale tail from a prior attempt before EITHER backend runs — an iterate-do
     # archives it with its attempt, but a rebuild that didn't archive (a resumed run, a
     # backend switched to stub) would otherwise leave a log at the top level that describes
@@ -2782,9 +2787,10 @@ def do_build(d: Path, cfg: Config) -> None:
 # as evidence only if the beat that owns it wrote it (`state.EVIDENCE_OWNERS`). A command
 # builder writes into an output directory of its own; after it exits 0 the driver copies
 # the Do-owned names in (`_bring_in`); a Check- or sign-off-owned file in the bundle stops
-# Do. The builder is not confined (#977), so the driver compares the bundle with a listing
-# taken just before launch, takes out what it planted and puts back, from bytes it holds in
-# memory, what it changed (#920) — in this bundle; other bundles are #1038's.
+# Do. Only a claude builder under its seeded sandbox is kept out of the bundle (#1054); no
+# other is (#977), so the driver compares the bundle with a listing taken just before
+# launch, takes out what it planted and puts back, from bytes it holds in memory, what it
+# changed (#920) — in this bundle; other bundles are #1038's.
 # ----------------------------------------------------------------------------
 #: The environment variable a command builder reads its output directory from.
 DO_OUTPUT_ENV = "PDCA_DO_OUTPUT"
@@ -2819,7 +2825,8 @@ class DoRefused(RuntimeError):
 class _RetryHalt(BaseException):
     """Raised by Do's prompt callback to stop the retry wrapper before it spawns attempt
     ``attempt``: the bundle could not be shown to read as it did at launch
-    (:meth:`_Hold.before_retry`, #920). A ``BaseException``, so the wrapper's ``except
+    (:meth:`_Hold.before_retry`, #920), or a claude builder's seed no longer reads back as the
+    driver wrote it (:func:`_seed_changed`, #1054). A ``BaseException``, so the wrapper's ``except
     Exception`` neither records it as the builder's failure nor settles the record (its
     retry and settlement rules stay as they are for every caller); :func:`_do_build_command`
     turns it into the one refusal."""
@@ -2910,15 +2917,105 @@ def _new_output_dir(d: Path, cfg: Config, wt: Path | None) -> Path:
     return out
 
 
-def _drop_output_dir(cfg: Config, out: Path, *, only_if_empty: bool = False) -> None:
+class _Seed(NamedTuple):
+    """What the driver itself put into a claude builder's output directory before launch
+    (#1054), as :func:`_seed_record` read it then: each entry by its path under the
+    directory, with what :func:`_content` read there; and the tool cache it made
+    (``scratch``), whose contents are what the builder's tools cached, no work of its own."""
+    entries: dict[str, tuple]
+    scratch: frozenset[str] = frozenset()
+
+
+def _output_entries(out: Path, skip: frozenset[str] = frozenset()):
+    """Every entry under ``out`` as ``(its path under out, its path)``, links not followed,
+    none at or under an entry of ``skip``. Raises ``OSError`` when a directory in it cannot be
+    listed: what it cannot see is never read as nothing there."""
+    stack = [""]
+    while stack:
+        rel = stack.pop()
+        with os.scandir(out / rel if rel else out) as found:
+            listed = sorted(found, key=lambda e: e.name)
+        for entry in listed:
+            name = f"{rel}/{entry.name}" if rel else entry.name
+            if name in skip:
+                continue
+            yield name, Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(name)
+
+
+def _seed_record(out: Path, wrote: dict[str, bytes],
+                 scratch: frozenset[str] = frozenset()) -> _Seed:
+    """What the driver seeded in output directory ``out`` for this Do, read back once it is
+    written and before the builder starts: what :func:`_builder_left` later counts as the
+    driver's. ``wrote`` holds each file the driver wrote there, by its path under ``out``, with
+    the bytes it wrote. Each must read back as a regular file holding exactly those bytes, and
+    each directory above one as a directory; else ``OSError``, and the builder is not started.
+    Only those entries are recorded: no other is ever taken for the driver's. ``scratch``
+    names the entries recorded as there but not read into (the tool cache)."""
+    made = set(wrote)
+    for rel in wrote:
+        parts = rel.split("/")
+        made.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    entries = {rel: _content(path, False) for rel, path in _output_entries(out, scratch)
+               if rel in made}
+    for rel in sorted(made):
+        got, path = entries.get(rel), out / rel
+        if rel in wrote:
+            data = wrote[rel]
+            if got is None or got[:3] != ("file", len(data), hashlib.sha256(data).hexdigest()):
+                said = ("is not there" if got is None else "cannot be read" if got == ("?",)
+                        else "is not a regular file" if got[0] != "file"
+                        else "holds other bytes than were written")
+                raise OSError(f"{path} {said}")
+        elif got is None or not stat.S_ISDIR(os.lstat(path).st_mode):
+            raise OSError(f"{path} is not the directory the driver made")
+    return _Seed(entries, scratch)
+
+
+def _builder_left(out: Path, seed: _Seed | None = None) -> bool:
+    """Whether a Do's output directory holds anything the driver did not put there for THIS
+    Do (``seed``, #1054): an entry it did not seed, or one it seeded that reads otherwise now —
+    but nothing inside the tool cache it made. With no ``seed`` (the driver seeded nothing: a
+    builder of any family but claude) every entry is the builder's, a ``.claude/`` of its own
+    included. Raises ``OSError`` when a directory in it cannot be listed."""
+    entries = seed.entries if seed is not None else {}
+    for rel, path in _output_entries(out, seed.scratch if seed is not None else frozenset()):
+        if rel not in entries or _content(path, False) != entries[rel]:
+            return True
+    return False
+
+
+def _seed_changed(out: Path, seed: _Seed) -> str:
+    """What of the seed in a claude builder's output directory ``out`` no longer reads back as
+    :func:`_seed_record` recorded it, or ``""`` (#1054): a file the driver seeded that is not
+    there, cannot be read, or reads otherwise now (other bytes, another type, other permission
+    bits), or a directory above one that is not that directory now. Read again right before
+    EACH attempt is spawned: Claude Code reads its settings, its agent and the guard hook afresh
+    at every spawn, and an attempt before it may have changed them (it can with no sandbox, or
+    through a command the sandbox exempts), so a retry would run on that attempt's seed, not
+    the driver's. Never raises."""
+    for rel, was in sorted(seed.entries.items()):
+        path = out / rel
+        now = _content(path, False)
+        if now != was:
+            return (f"{json.dumps(str(path))} " + ("is not there" if not os.path.lexists(path)
+                                                   else "cannot be read" if now == ("?",)
+                                                   else "reads otherwise than it was seeded"))
+    return ""
+
+
+def _drop_output_dir(cfg: Config, out: Path, *, only_if_empty: bool = False,
+                     seed: _Seed | None = None) -> None:
     """Remove a Do's output directory once nothing in it is needed, and the shared parent
     once that is empty. Never raises: a leftover is only clutter, and must not turn a Do
-    that reached BUILT into a failed one."""
+    that reached BUILT into a failed one. ``only_if_empty`` keeps it when it holds anything
+    the builder left (:func:`_builder_left`): what the driver seeded there itself for this Do
+    (``seed``, #1054) is no work of the builder's, and counts as nothing."""
     try:
-        if only_if_empty:
-            out.rmdir()  # only succeeds when empty
-        else:
-            shutil.rmtree(out)
+        if only_if_empty and _builder_left(out, seed):
+            return  # it holds the builder's work: kept for the report
+        shutil.rmtree(out)
     except Exception:  # noqa: BLE001 — e.g. a deep tree's RecursionError (3.11)
         return
     with contextlib.suppress(OSError):
@@ -3667,13 +3764,14 @@ def _copy_in_left_unsafe(d: Path, before: dict[str, tuple], owned: list[str],
 
 
 def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str],
-              hold: _Hold, *, refuse_with: str = "") -> bool:
+              hold: _Hold, *, refuse_with: str = "", seed: _Seed | None = None) -> bool:
     """After a builder exited 0: take in its Do-owned outputs, or refuse (#976). True once
     they are in; False when it staged no ``patch.diff``: then nothing is copied in, as
     notes or a test alone would sit in a PLANNED bundle with no copy in the next Do's
     output directory, and that Do would refuse over them. ``refuse_with`` (#1029) is a
     reason found outside the bundle — a git redirect — to copy nothing in: what the builder
-    planted in the bundle is still taken out first.
+    planted in the bundle is still taken out first. ``seed`` is what the driver put into
+    ``staging`` itself (#1054), which the line on a missing ``patch.diff`` does not count.
 
     What the builder planted or wrote straight into the bundle is taken back out, and what
     it changed that was there at launch is put back from ``hold`` (#920). Nothing is copied
@@ -3711,8 +3809,13 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         raise _refuse(d, f"{refuse_with}. Nothing was copied in; the builder's output stays in "
                          f"{json.dumps(str(staging))}.")
     if no_patch:
+        try:
+            kept = "which is kept" if _builder_left(staging, seed) else (
+                "which held nothing of the builder's and is removed")
+        except OSError:
+            kept = "which is kept"
         print(f"leaves: {d.name} — the builder exited 0 but left no patch.diff in its "
-              f"output directory {staging}, which is kept; nothing was copied in and the "
+              f"output directory {staging}, {kept}; nothing was copied in and the "
               f"bundle stays {state.PLANNED}.", file=sys.stderr)
         return False
     copied: list[str] = []
@@ -4651,6 +4754,992 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
     return changed, linked
 
 
+# ----------------------------------------------------------------------------
+# Where a cwd-discovery builder runs, and the claude builder's seeded sandbox (#1054, of #1030
+# and #977). A claude builder found its agent, the STOP guard hook and its settings from its
+# cwd, which is why it ran from the instance root (#143), where nothing kept it out of any
+# bundle. It now runs IN its Do output directory. Before launch the driver seeds that
+# directory with the guard hook (where the instance ships it), the `builder` agent read from
+# the instance's `.claude/agents/builder.md` in its stock shape, and a fail-closed Claude Code
+# sandbox policy. It hands the policy and the agent over by flag with every setting source
+# off, so Claude Code loads nothing from a `.claude/` of any directory, the tree it edits
+# included. The builder may write the tree it edits, its lane's own git dir, the shared
+# object store and its output directory; it may READ its bundle and the instance root, never
+# write them. Its argv is screened as a confined Check leaf's is (#936), and #950's probe asks
+# first whether the sandbox can start here. Any other `cwd_discovery` family runs in its
+# output directory too, with no seed, and says it ran unconfined.
+# ----------------------------------------------------------------------------
+#: The guard hook as the seed holds it and as the stock ``builder.md`` registers it
+#: (``$CLAUDE_PROJECT_DIR/<this>``, its front-matter).
+_BUILDER_GUARD = ".claude/hooks/builder_guard.py"
+#: Where the seed holds the builder's settings and its agent. Claude Code reads neither from
+#: there by itself: the launch hands each over by a flag (``--settings``, ``--agents``).
+_BUILDER_SETTINGS = ".claude/settings.json"
+_BUILDER_AGENTS = ".claude/agents.json"
+#: The one agent the driver delivers: the instance's ``.claude/agents/builder.md``.
+_BUILDER_AGENT = "builder"
+#: The setting sources a seeded claude builder loads: none. Its settings and agent ride on
+#: those flags, so Claude Code loads no ``.claude/`` of a tree ``--add-dir`` grants or of its
+#: cwd's parents (no agent, skill, command or hook of theirs), nor the operator's user
+#: settings. Only managed policy, the operator's own, still loads. Nor any MCP server
+#: (``--strict-mcp-config``: only those ``--mcp-config`` names, which the screen refuses): with
+#: every setting source off, Claude Code still loads the claude.ai connectors of the account
+#: it runs as, MCP servers whose tools act outside the sandbox and that no ``Edit`` deny
+#: covers.
+_BUILDER_SCOPE_ARGV = ("--setting-sources", "", "--strict-mcp-config")
+#: The instance's own settings files, which a claude builder loaded when it ran from the
+#: instance root: project scope, then local scope. Their ``deny`` / ``ask`` rules are merged
+#: into the seed (:func:`_instance_rules`); a hook in either refuses Do.
+_INSTANCE_SETTINGS = ("settings.json", "settings.local.json")
+#: Claude Code tools whose permission rules name a PATH (``Read(.env)``), as opposed to a
+#: command (``Bash(sudo:*)``); only those are re-anchored when they are merged in.
+_PATH_RULE_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "NotebookEdit",
+                              "Glob", "Grep"})
+_PERMISSION_RULE = re.compile(r"(?s)^([A-Za-z]+)\((.*)\)$")
+#: The guard hook's command, as the stock ``builder.md`` registers it. ``$CLAUDE_PROJECT_DIR``
+#: is the builder's cwd, its output directory, so it names the seeded copy.
+_GUARD_COMMAND = f'python3 "$CLAUDE_PROJECT_DIR/{_BUILDER_GUARD}"'
+#: The stock guard registration, line by line as ``builder.md.jinja`` renders its ``hooks``
+#: block with the comments dropped. The second and fourth open a list item (``- ``); the
+#: third and fifth are keys of that item's mapping.
+_STOCK_HOOK_LINES = ("PreToolUse:", "- matcher: Bash", "hooks:", "- type: command",
+                     f"command: {_GUARD_COMMAND}")
+#: The hooks the delivered agent carries when its file registers the stock guard.
+_STOCK_HOOKS = {"PreToolUse": [{"matcher": "Bash",
+                                "hooks": [{"type": "command", "command": _GUARD_COMMAND}]}]}
+#: The front-matter keys of the stock ``builder.md`` (``builder.md.jinja``): any other key
+#: refuses Do. ``name``, ``tools`` and ``model`` are one-line scalars; ``description`` one,
+#: or a ``>-`` / ``>`` / ``|`` block; ``hooks`` exactly :data:`_STOCK_HOOK_LINES`. Never
+#: ``mcpServers``: Claude Code starts the servers an agent handed over by ``--agents`` names
+#: for itself even under ``--strict-mcp-config``.
+_AGENT_KEYS = ("name", "description", "tools", "model", "hooks")
+_AGENT_KEY_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?: (.*))?")
+_AGENT_BLOCK_HEADERS = (">-", ">", "|")
+#: What a plain one-line scalar may not open with, or hold, to be read here as written.
+_AGENT_INDICATORS = tuple("[]{},#&*!|>%@`'\"")
+#: The read-only tools a seeded builder may use anywhere, as the template's own settings
+#: allow them: its brief and what its prompt names lie outside its working directories, in
+#: the bundle and the instance root. Every deny still wins, and a settings file handed over
+#: by ``--settings`` is honoured whether Claude Code trusts the workspace or not.
+_READ_TOOLS = ("Read", "Grep", "Glob")
+#: Entries of the edited tree's git dirs that hold code git runs, denied by SPELLING whether
+#: or not they exist: nothing is made in a git dir to deny it.
+_GIT_DENIED = ("hooks", "config.worktree", "modules")
+#: …and those denied only where they exist: git runs no repository beside an empty
+#: ``commondir``, and Claude Code's Linux sandbox blocks a denied path that is not there with
+#: an empty placeholder while a command runs.
+_GIT_DENIED_IF_THERE = ("config", "commondir", "gitdir")
+#: Of the common dir every lane shares, what ``git add`` / ``git commit`` in a lane write:
+#: the object store, and nothing else (#1052 makes it safe to share). The lane's HEAD is
+#: detached at launch (#1052), so a commit moves it, in the lane's own git dir. No shared ref
+#: (a branch, a tag, a remote-tracking ref, ``packed-refs``) lies in any place it writes.
+_GIT_SHARED = ("objects",)
+#: The flow environment a seeded claude builder is refused under, beside :data:`_REFUSED_ENV`:
+#: each keeps Claude Code from running the hooks the driver hands it by flag, the guard's
+#: among them. Only the NAME is ever reported.
+_UNHOOKED_ENV = {
+    "CLAUDE_CODE_SIMPLE": "Claude Code's bare mode, which fires no settings or agent hook",
+    "CLAUDE_CODE_SAFE_MODE": "Claude Code's safe mode, which runs only managed hooks and ignores "
+                             "`--agents`",
+}
+#: The permission modes a claude builder may name: those that keep the seeded deny rules in
+#: force. ``bypassPermissions`` (what ``--dangerously-skip-permissions`` asks for too) and any
+#: mode not listed refuse Do.
+_BUILDER_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "dontAsk"})
+#: How an MCP server's tools are named (``mcp__<server>`` / ``mcp__<server>__<tool>``), read
+#: without regard to case: a claude builder's ``--allowedTools`` may allow none of them.
+_MCP_TOOL = "mcp__"
+#: The flags that run Claude Code headless, the only way it reads ``--agents`` from a file.
+_PRINT_FLAGS = ("-p", "--print")
+#: This Do's tool cache (``XDG_CACHE_HOME``, ``PRE_COMMIT_HOME``), inside its own output
+#: directory, where no other Do's builder writes. Made only for a sandboxed claude builder,
+#: and then, with its seed, recorded as the driver's (:func:`_seed_record`).
+_TOOL_CACHE = ".pdca-tool-cache"
+#: The characters an output directory's name may hold for :func:`_all_but` to leave it out
+#: alone (``issue_<id>-`` and ``mkdtemp``'s ``[a-z0-9_]``): each is one UTF-16 code unit, and
+#: none is a character Claude Code's rule matcher reads otherwise inside a class.
+_PORTABLE = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-")
+#: The instance's project instructions, which a claude builder loaded as project memory when
+#: it ran from the instance root: its prompt names each one the instance holds, read-only.
+_INSTANCE_INSTRUCTIONS = ("AGENTS.md", "CLAUDE.md")
+
+
+class _Launch(NamedTuple):
+    """How :func:`_builder_launch` runs this Do's builder."""
+    workdir: Path
+    extra: list[str]
+    unconfined: str                            # "" when a sandbox bounds it, else why none does
+    profile: families.FamilyProfile | None     # what it spawns on, when not its family's own
+    seed: _Seed | None = None                  # what the driver seeded in its output directory
+
+
+def _claude_builder(profile: families.FamilyProfile) -> bool:
+    """Whether this builder gets the claude seed: a builder of the ``claude`` family."""
+    return profile.name == "claude"
+
+
+def _builder_sandboxed(cfg: Config, profile: families.FamilyProfile) -> bool:
+    """Whether this builder runs under the seeded Claude Code sandbox: a claude builder, and
+    no ``[leaves.builder] sandbox = false``."""
+    return _claude_builder(profile) and cfg.builder_sandbox
+
+
+def _guard_left_behind(profile: families.FamilyProfile) -> bool:
+    """Whether this builder's own STOP hook (``native_guard``) is left where it no longer
+    runs: a ``cwd_discovery`` family other than claude finds its hooks from its cwd, which
+    was the instance root and is now its Do output directory (:func:`_builder_launch`), where
+    no hook of the instance's is. It gets the driver's ``gh`` PATH shim in that hook's place,
+    as a family with none does. A claude builder's hook is the driver's to hand it
+    (``--agents``)."""
+    return profile.native_guard and profile.cwd_discovery and not _claude_builder(profile)
+
+
+def _option_values(words: list[str], option: str) -> list[str]:
+    """Every value ``option`` takes in ``words``, an argv :func:`_unconfinable_argv` passed:
+    ``--opt=V`` holds one, ``--opt V…`` one or more."""
+    found: list[str] = []
+    i = 0
+    while i < len(words):
+        if words[i].startswith(option + "="):
+            found.append(words[i][len(option) + 1:])
+        elif words[i] == option:
+            while i + 1 < len(words) and _value(words[i + 1]):
+                i += 1
+                found.append(words[i])
+        i += 1
+    return found
+
+
+def _unconfinable_builder_argv(builder: LeafConfig) -> str:
+    """Why a claude builder's CONFIGURED argv — ``[leaves.builder]``, a routed variant's, an
+    escalation rung's — could undo the seed the driver hands it, or ``""``.
+
+    First ``--add-dir``, in either spelling and to any directory: the driver grants the
+    builder its write roots itself (:func:`_builder_launch`), and a directory its argv named
+    would be one more, outside them. Then the shapes a confined Check leaf may have
+    (:func:`_unconfinable_argv`, docs 05 "The leaf sandbox"): no ``--settings``,
+    ``--setting-sources``, ``--agents``, ``--dangerously-skip-permissions`` or wrapper, since
+    only the driver hands Claude Code settings and agents. Then no MCP tool
+    (:data:`_MCP_TOOL`) among what ``--allowedTools`` / ``--allowed-tools`` allow: the driver
+    starts no MCP server (:data:`_BUILDER_SCOPE_ARGV`) and allows none. Then a
+    ``--permission-mode`` of :data:`_BUILDER_PERMISSION_MODES`, no ``model`` / ``effort`` /
+    ``agent`` key opening with ``-``, and no agent but :data:`_BUILDER_AGENT`, the one the
+    driver delivers. Word by word, no shell parsing."""
+    words = [str(word) for word in builder.argv]
+    for i, word in enumerate(words):
+        if word == "--add-dir" or word.startswith("--add-dir="):
+            return (f"argv[{i}] {_quoted(word)} grants it a directory of its own choosing; the "
+                    "driver grants it the tree it edits, what of that tree's git dirs a commit "
+                    "writes and its output directory itself, and any other directory would be "
+                    "writable to it")
+    if why := _unconfinable_argv(words):
+        return why
+    for option in ("--allowedTools", "--allowed-tools"):
+        for listed in _option_values(words, option):
+            # Split on every comma and blank, a rule's parentheses not spared: a piece that
+            # merely could be read as an MCP tool refuses too (fail closed).
+            for tool in re.split(r"[\s,]+", listed):
+                if tool.lower().startswith(_MCP_TOOL):
+                    return (f"its `{option}` allows the MCP tool {_quoted(tool)}: an MCP "
+                            "server runs outside the builder's sandbox and no `Edit` deny "
+                            "covers its tools, so the driver starts none "
+                            "(`--strict-mcp-config`) and allows none")
+    for mode in _option_values(words, "--permission-mode"):
+        if mode not in _BUILDER_PERMISSION_MODES:
+            return (f"its `--permission-mode` {_quoted(mode)} is not one of "
+                    f"{', '.join(sorted(_BUILDER_PERMISSION_MODES))}, which keep the seeded "
+                    "deny rules in force")
+    for name in _LEAF_VALUE_KEYS:
+        if str(getattr(builder, name, "") or "").startswith("-"):
+            return (f"its `{name}` key opens with `-`, so the harness would hand Claude Code "
+                    "an option where it passes that key's value")
+    for agent in [*_option_values(words, "--agent"), str(builder.agent or "")]:
+        if agent and agent != _BUILDER_AGENT:
+            return (f"it runs as the agent {_quoted(agent)}, but the driver hands Claude Code "
+                    f"only `{_BUILDER_AGENT}` (.claude/agents/{_BUILDER_AGENT}.md), so that "
+                    "agent would not resolve, and no guard hook of its would run")
+    return ""
+
+
+def _argv_refusal(why: str) -> str:
+    return (f"the claude builder's argv could undo the seed the driver hands it: {why}. It "
+            "was not started. Give it an argv docs 04 lists (\"Where the claude builder "
+            "runs\").")
+
+
+def _builder_not_headless(builder: LeafConfig) -> str:
+    """Why a claude ``builder`` would not run headless, or ``""``. The driver hands Claude Code
+    the ``builder`` agent as a file (``--agents <file>``), which it reads only under ``--print``
+    (``claude --help``: "or with --print the path to a file that holds one"): in an interactive
+    session, or with no ``-p`` / ``--print`` in its argv, that agent — its role and the guard
+    hook it carries — would not load. ``builder`` is the leaf :func:`select_builder` chose: a
+    routed variant or an escalation rung that sets no ``interactive`` or ``argv`` of its own
+    inherits ``[leaves.builder]``'s (:func:`_leaf_from_spec`)."""
+    if builder.interactive:
+        return "it is `interactive = true`"
+    if not any(str(word) in _PRINT_FLAGS for word in builder.argv):
+        return "its argv has no `-p` (or `--print`)"
+    return ""
+
+
+def _sandbox_host_problem(platform: str | None = None) -> str:
+    """Why Claude Code's sandbox cannot start on this host, or ``""`` — by the checks behind
+    the REQUIRED rows of ``pdca doctor``'s leaf sandbox, never a second: a tool of
+    :data:`doctor._SANDBOX_DEPS` (``bwrap``, ``socat``) missing from the PATH a claude leaf
+    gets (:func:`doctor._have`; with ``failIfUnavailable`` Claude Code then refuses to start),
+    then #950's probe (:func:`doctor._nested_userns_probe`; every Bash call dies). What keeps a
+    check from answering is a problem too: fail closed. Linux only: elsewhere the sandbox
+    needs none of these (macOS's is Seatbelt). ``platform`` is injected for tests."""
+    if not (platform or sys.platform).startswith("linux"):
+        return ""
+    from . import doctor  # lazy: doctor imports leaves lazily as well
+    try:
+        missing = {tool: package for tool, (_why, package) in doctor._SANDBOX_DEPS.items()
+                   if not doctor._have(tool)}
+    except Exception as exc:  # noqa: BLE001 — a check that cannot answer fails closed
+        return (f"its dependencies ({', '.join(doctor._SANDBOX_DEPS)}) could not be looked up "
+                f"({type(exc).__name__}: {exc})")
+    if missing:
+        rows = ", ".join(f"`{tool}`" for tool in missing)
+        return (f"{rows} {'is' if len(missing) == 1 else 'are'} not on the PATH a claude leaf "
+                f"gets (`pdca doctor`'s {rows} row{'s' if len(missing) > 1 else ''}, which it "
+                f"requires). Fix: sudo apt install {' '.join(missing.values())}")
+    try:
+        status, hint = doctor._nested_userns_probe()
+    except Exception as exc:  # noqa: BLE001 — a probe that cannot answer fails closed
+        status, hint = doctor.MISSING, f"the probe could not run ({type(exc).__name__}: {exc})"
+    if status == doctor.OK:
+        return ""
+    said = " ".join(str(hint or status).split()).rstrip(".")
+    fix = "" if doctor._USERNS_FIX in said else f". Fix: {doctor._USERNS_FIX}"
+    return (f"#950's probe (`pdca doctor`'s `nested user namespaces (bwrap)` row) says: "
+            f"{said}{fix}")
+
+
+def _builder_sandbox_hold(d: Path, cfg: Config, builder: LeafConfig) -> None:
+    """Refuse to start Do — before the lane lock, ``worktree.ensure`` or any other git, before
+    it writes anything or counts an attempt — for a claude ``builder`` (the routed variant or
+    escalation rung :func:`select_builder` chose) whose seed could not hold: an argv that could
+    undo it (:func:`_unconfinable_builder_argv`); a builder that would not run headless, so the
+    agent it is handed would not load (:func:`_builder_not_headless`); a flow variable that
+    keeps the seed from loading (:func:`_unconfinable_env`) or the hooks it hands over from
+    running (:data:`_UNHOOKED_ENV`); an instance whose config alone could never be seeded — its
+    ``builder.md``, its settings files or its guard hook (:func:`_builder_inputs`, read again
+    when the seed is written). Under its sandbox, also a host where that sandbox cannot start:
+    a dependency ``pdca doctor`` requires missing, or #950's probe failing
+    (:func:`_sandbox_host_problem`). With ``[leaves.builder] sandbox = false`` the seed is
+    still handed over, so all but the host check still apply."""
+    profile = cfg.profile(builder)
+    if not _claude_builder(profile):
+        return
+    if why := _unconfinable_builder_argv(builder):
+        raise _refuse(d, _argv_refusal(why))
+    if why := _builder_not_headless(builder):
+        raise _refuse(d, f"the claude builder would not run headless: {why}. The driver hands "
+                         "it its `builder` agent, with the guard hook on it, as a file "
+                         "(`--agents <file>`), which Claude Code reads only under `-p`, so it "
+                         "would run with neither; it was not started. Run it headless: "
+                         "`interactive = false` and `-p` in its argv, as the template's is.")
+    if why := _unconfinable_env(os.environ):
+        raise _refuse(d, f"{why}: the seed the driver hands the claude builder would not "
+                         "load, and it is never run without it; it was not started.")
+    for name, why in _UNHOOKED_ENV.items():
+        if os.environ.get(name):
+            raise _refuse(d, f"the flow's environment sets `{name}`, {why}, so the guard hook "
+                             "the driver hands the claude builder would not run; unset it for "
+                             "the flow. It was not started.")
+    _builder_inputs(d, cfg)
+    if not _builder_sandboxed(cfg, profile):
+        return
+    if problem := _sandbox_host_problem():
+        raise _refuse(d, "Claude Code's sandbox cannot start on this host, so the claude "
+                         "builder would refuse to start or every Bash call it made would die; "
+                         f"it was not started. {problem.rstrip('.')}. Or, on a host where that "
+                         "is not possible, set `[leaves.builder] sandbox = false` in pdca.toml: "
+                         "the builder then runs with no sandbox, and every Do says so.")
+
+
+def _edit_rules(p: Path) -> list[str]:
+    """An ``Edit`` deny rule for ``p`` in each spelling of :func:`_plain` (``..`` taken out,
+    and as the kernel reads it): ``Edit(//abs/**)`` for a directory, ``Edit(//abs)`` for a
+    file, both for a path that is not there (it could be made as either). Written by
+    spelling: nothing is made to deny it. Claude Code applies an ``Edit`` deny to every
+    file-editing tool, merges it into its Bash sandbox's write-deny list, and lets it win over
+    any allow."""
+    there, is_dir = os.path.lexists(p), os.path.isdir(p)
+    out: list[str] = []
+    for s in _plain(p):
+        w = _rule_path(str(s)).rstrip("/")
+        if is_dir:
+            out.append(f"Edit(/{w}/**)")
+        elif there:
+            out.append(f"Edit(/{w})")
+        else:
+            out += [f"Edit(/{w})", f"Edit(/{w}/**)"]
+    return out
+
+
+def _class_without(c: str) -> str:
+    """A bracket class of EVERY UTF-16 code unit but ``/`` and the :data:`_PORTABLE` ``c`` in
+    either letter case. Claude Code's rule matcher has no negated class (a leading ``!`` or
+    ``^`` is a member), matches one code unit at a time and ignores case, so a class that held
+    ``c``'s other case would match ``c`` too. Written as ranges from U+0001 to U+FFFF whose
+    ends are raw characters: ``/`` and ``c`` are never an end, so neither is any of
+    ``] \\ * ? /``, the characters that matcher reads otherwise inside a class. A character
+    above U+FFFF is two code units, each in a range."""
+    skip = sorted({ord("/"), ord(c.lower()), ord(c.upper())})
+    out, lo = "", 1
+    for s in [*skip, 0x10000]:         # the code unit past the last ends the last range
+        if lo < s:
+            out += chr(lo) if lo == s - 1 else f"{chr(lo)}-{chr(s - 1)}"
+        lo = s + 1
+    return out
+
+
+def _all_but(name: str) -> list[str] | None:
+    """Gitignore patterns for ONE path segment that, together, match every name but ``name``,
+    what exists now and what is made later: every shorter or longer name, and every name as
+    long that differs from it at one place, by any character (:func:`_class_without`), so a
+    name holding a space, ``é`` or an emoji is matched as well as a portable one. None when
+    ``name`` holds a character outside :data:`_PORTABLE`, which no class can leave out alone.
+    What these miss is a name that differs from it only by letter case: Claude Code matches a
+    rule without regard to case, so no rule can match such a name and not ``name`` too. No
+    Do's directory is one (``mkdtemp`` writes lower case), and the builder can make none: its
+    sandbox grants it no write in the output base, and its file tools write nowhere outside
+    its working directories."""
+    if not name or any(c not in _PORTABLE for c in name):
+        return None
+    n = len(name)
+    found = ["?" * k for k in range(1, n)] + ["?" * (n + 1) + "*"]
+    found += ["?" * i + f"[{_class_without(c)}]" + "?" * (n - 1 - i) for i, c in enumerate(name)]
+    return found
+
+
+def _output_base_denies(cfg: Config, staging: Path) -> tuple[list[str], list[Path]]:
+    """The ``Edit`` denies on the Do output base but this Do's own directory ``staging``, and
+    the entries the base holds now (each denied by its own spelling too): another Do's output
+    directory is what that Do's copy-in reads, and a file made there later
+    (``<instance>.pdca-do/CLAUDE.md``) would lie above every builder's cwd. Patterns
+    (:func:`_all_but`) cover what is made after launch, whatever its name holds; a deny on the
+    base itself would deny ``staging`` too, as a deny wins over any grant. Raises ``OSError``
+    when the base cannot be listed (what is in it could not be denied) or ``staging``'s name
+    holds a character no pattern can leave out."""
+    base = _output_base(cfg)
+    own = staging.name
+    siblings = [base / name for name in sorted(os.listdir(base)) if name != own]
+    patterns = _all_but(own)
+    if patterns is None:
+        raise OSError(f"the output directory's name {json.dumps(own)} holds a character no "
+                      "deny rule can leave out alone; rename the bundle")
+    rules = [rule for p in siblings for rule in _edit_rules(p)]
+    for s in _plain(base):
+        w = _rule_path(str(s)).rstrip("/")
+        rules += [f"Edit(/{w}/{pat}{tail})" for pat in patterns for tail in ("", "/**")]
+    return rules, siblings
+
+
+def _git_denies(links: _GitLinks | None) -> tuple[list[Path], list[Path]]:
+    """``(what it writes, what is denied)`` in the git dirs of the tree the builder edits,
+    read from what #1029 recorded at launch (:func:`_git_links`): no git is run. Granted, so
+    ``git add`` / ``git commit`` work: for a lane, its own git dir and, of the common dir it
+    shares with every other lane, only :data:`_GIT_SHARED` — no shared ref, and no lane
+    another Do adds while it runs, lies in a place it writes; with no lane, the common dir
+    (a target checkout edited in place: its ``.git``, which lies in the tree anyway).
+    Denied in the lane's git dir and the common dir: :data:`_GIT_DENIED` by spelling and
+    :data:`_GIT_DENIED_IF_THERE` where they are. For a lane also the primary checkout's own
+    ``HEAD`` and ``index``, every other lane's git dir there now and the lane's ``.git`` file;
+    with no lane, ``worktrees/`` whole, where it is."""
+    if links is None:
+        return [], []
+    common, lane = links.common, links.lane
+    gits = list(dict.fromkeys(g for g in (lane, common) if g is not None))
+    denied = [g / name for g in gits for name in _GIT_DENIED]
+    denied += [g / name for g in gits for name in _GIT_DENIED_IF_THERE
+               if os.path.lexists(g / name)]
+    if lane is None:
+        if os.path.lexists(common / "worktrees"):
+            denied.append(common / "worktrees")
+        return [common], list(dict.fromkeys(denied))
+    denied += [common / name for name in ("HEAD", "index") if os.path.lexists(common / name)]
+    denied += [Path(e.path) for e in _worktree_entries(common) if not _same(Path(e.path), lane)]
+    if links.gitfile is not None:
+        denied.append(links.gitfile)
+    shared = [common / name for name in _GIT_SHARED if os.path.isdir(common / name)]
+    return [lane, *shared], list(dict.fromkeys(denied))
+
+
+def _anchored_rule(rule: str, root: Path) -> list[str]:
+    """``rule`` as it read when the builder ran with ``root`` as its cwd and project root.
+
+    A Claude Code path rule is absolute (``//abs``), home-relative (``~/x``), relative to the
+    settings file's project root (``/x``) or relative to the cwd (``x``, ``./x``). The last two
+    would now aim at the output directory instead, so they are rewritten as absolute under
+    ``root``, in each spelling of :func:`_plain`. A name with no slash inside it (``.env``)
+    matches at any depth, so it becomes ``<root>/**/.env``. Any other rule — a Bash command, a
+    domain, an absolute or home path — comes back unchanged."""
+    m = _PERMISSION_RULE.match(rule.strip())
+    if not m or m.group(1) not in _PATH_RULE_TOOLS:
+        return [rule]
+    tool, spec = m.group(1), m.group(2)
+    if not spec or spec.startswith(("//", "~")):
+        return [rule]
+    if spec.startswith("./"):
+        rel = spec[2:]
+    elif spec.startswith("/"):
+        rel = spec.lstrip("/")
+    elif "/" in spec.rstrip("/"):
+        rel = spec
+    else:
+        rel = f"**/{spec}"
+    return [f"{tool}(/{_rule_path(str(s)).rstrip('/')}/{rel})" for s in _plain(root)]
+
+
+class _InstanceRules(NamedTuple):
+    """The instance's own rules, merged into a claude builder's seed (:func:`_instance_rules`)."""
+    deny: list[str]
+    ask: list[str]
+
+
+def _named_hooks(hooks) -> str:
+    """The hooks of a settings ``hooks`` value, named for a refusal, whatever its shape: each
+    event, quoted, with the commands (or types) it registers, cut short — and, where the value,
+    an event's entries or a hook in one is not the shape Claude Code reads (an object of events,
+    each a list of ``{"matcher": …, "hooks": [{"type": …, "command": …}]}``), what is there
+    instead, as JSON, cut short. It names them, never judges one: any hook there refuses
+    (:func:`_instance_rules`). Never raises, so a malformed declaration refuses on its file's
+    line like any other."""
+    def shown(value) -> str:
+        try:
+            said = json.dumps(value)
+        except (TypeError, ValueError, RecursionError):  # loaded JSON: deep nesting, at most
+            said = f"a {type(value).__name__} too deep to show"
+        said = said if len(said) <= 120 else said[:120] + "…"
+        return "`" + said.replace("<!--", "<! --") + "`"
+
+    if not isinstance(hooks, dict):
+        return f"a `hooks` value that is no object of events: {shown(hooks)}"
+    said = []
+    for event, entries in hooks.items():
+        found = []
+        for entry in entries if isinstance(entries, list) else [entries]:
+            listed = entry.get("hooks") if isinstance(entry, dict) else None
+            if not isinstance(listed, list):
+                found.append(f"an entry that holds no list of hooks: {shown(entry)}")
+                continue
+            for hook in listed:
+                run = (hook.get("command") or hook.get("type")) if isinstance(hook, dict) else None
+                found.append(_quoted(run[:120]) if isinstance(run, str) and run
+                             else f"a hook that names no command: {shown(hook)}")
+        said.append(f"{_quoted(str(event)[:120])}: {', '.join(found) or 'no hook'}")
+    return "; ".join(said)
+
+
+def _instance_rules(cfg: Config) -> _InstanceRules:
+    """The ``permissions.deny`` and ``permissions.ask`` rules of the instance's own settings
+    files (:data:`_INSTANCE_SETTINGS`), which a claude builder loaded when it ran from the
+    instance root: ``deny`` on ``sudo`` and on reading ``.env`` or key files, ``ask`` on ``gh
+    pr ready`` / ``merge`` / ``release`` (in ``-p`` mode an ``ask`` is a refusal). It now loads
+    only its seed (:data:`_BUILDER_SCOPE_ARGV`), so they are merged there, path rules made
+    absolute (:func:`_anchored_rule`). ``allow`` is not: it only widens.
+
+    Raises ``ValueError`` (or ``OSError``) when such a file is there but cannot be read as
+    settings — a link that leads nowhere, no regular file (a directory, a FIFO), a file the
+    driver may not read, malformed JSON — or registers a hook: a hook runs outside the
+    builder's sandbox, and none is ever carried into the seed or silently dropped. So does a
+    ``"hooks": null``, which supplies no event object: only a ``hooks`` key that is absent,
+    or ``{}``, registers none. Only a name with nothing at it, not even a link, means there is
+    no such file. A ``.claude`` that is there but is not a directory refuses too."""
+    deny: list[str] = []
+    ask: list[str] = []
+    claude = Path(cfg.root) / ".claude"
+    if os.path.lexists(claude) and not claude.is_dir():
+        raise ValueError(f"{claude} is there but is not a directory the settings can be read in")
+    for name in _INSTANCE_SETTINGS:
+        src = claude / name
+        try:
+            mode = os.stat(src).st_mode  # through a link: one that leads nowhere raises
+        except FileNotFoundError:
+            if os.path.lexists(src):
+                raise ValueError(f"{src} is a link that leads nowhere") from None
+            continue  # nothing there: no settings of that name
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"{src} is there but is not a file the settings can be read from")
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError are ones
+            raise ValueError(f"{src} is not valid JSON ({exc})") from None
+        except RecursionError as exc:  # nested deeper than the decoder goes: on its line too
+            raise ValueError(f"{src} nests deeper than the driver reads JSON ({exc})") from None
+        if not isinstance(data, dict):
+            raise ValueError(f"{src} is not a settings object")
+        if "hooks" in data and data["hooks"] is None:
+            # Not "no hooks": a declaration with no event object in it, which Claude Code
+            # does not read as settings either. What it was meant to register is unknown.
+            raise ValueError(f"{src} sets `\"hooks\": null`, so no event object was supplied "
+                             "where its hooks are declared, and the driver cannot tell what "
+                             "that file registers; remove the key, or give it an object of "
+                             "events (`{}` for none)")
+        if data.get("hooks", {}) != {}:
+            raise ValueError(f"{src} registers hooks ({_named_hooks(data['hooks'])}): a hook "
+                             "runs outside the claude builder's sandbox, and the driver neither "
+                             "carries one into its seed nor drops one; move it out of that "
+                             "file")
+        perms = data.get("permissions") or {}
+        if not isinstance(perms, dict):
+            raise ValueError(f"`permissions` in {src} is not an object")
+        for key, out in (("deny", deny), ("ask", ask)):
+            listed = perms.get(key) or []
+            if not isinstance(listed, list) or not all(isinstance(r, str) for r in listed):
+                raise ValueError(f"`permissions.{key}` in {src} is not a list of rules")
+            for rule in listed:
+                out += _anchored_rule(rule, Path(cfg.root))
+    return _InstanceRules(list(dict.fromkeys(deny)), list(dict.fromkeys(ask)))
+
+
+def _agent_scalar(text: str) -> str | None:
+    """A one-line YAML scalar as the stock ``builder.md`` writes one, read exactly, or None:
+    a JSON-escaped double-quoted string, a single-quoted one (``''`` a quote), or a plain
+    value that opens with no YAML indicator and holds no ``: `` or `` #``."""
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return None
+        return value if isinstance(value, str) else None
+    if len(text) >= 2 and text[0] == text[-1] == "'":
+        inner = text[1:-1]
+        return None if inner.replace("''", "").count("'") else inner.replace("''", "'")
+    if (not text or text.startswith(_AGENT_INDICATORS) or text in ("-", "?", ":")
+            or text.startswith(("- ", "? ", ": ")) or ": " in text or " #" in text
+            or text.endswith(":")):
+        return None
+    return text
+
+
+def _stock_hooks_end(fm: list[tuple[int, int, str]], k: int) -> int:
+    """Where the stock guard registration that opens after the ``hooks:`` line ``fm[k]`` ends,
+    or raises ``ValueError`` naming the hook event and what the block registers from the first
+    line that is not that registration (:data:`_STOCK_HOOK_LINES`) on. ``fm`` holds the
+    front-matter's structural lines as ``(line number, column, text)``, blank and comment lines
+    dropped. Any indentation is read, as long as each level nests in the last: the list items
+    deeper than their key, and each item's second key where its first key begins."""
+    block_end = next((j for j in range(k + 1, len(fm)) if fm[j][1] == 0), len(fm))
+
+    def named(j: int) -> str:
+        """The block from ``fm[j]`` to its end, as read: what it registers, named."""
+        said = " ".join(text for _number, _col, text in fm[j:block_end])
+        return _quoted(said if len(said) <= 400 else said[:400] + "…")
+
+    def event(j: int) -> str:
+        """The hook event the block's line ``fm[j]`` falls under, as read: the key of the last
+        line at or above it on the block's first level, where its events are."""
+        top = fm[k + 1][1]
+        text = next(fm[i][2] for i in range(j, k, -1) if fm[i][1] <= top)
+        return _quoted(text.split(":", 1)[0].strip()[:120])
+
+    lines = fm[k + 1:min(block_end, k + 1 + len(_STOCK_HOOK_LINES))]
+    if not lines:
+        raise ValueError("its `hooks` block names no hook event, so it is not the stock guard "
+                         "registration")
+    if len(lines) < len(_STOCK_HOOK_LINES):
+        raise ValueError(f"its `hooks` block is not the stock guard registration: under the "
+                         f"event {event(k + 1)} it registers {named(k + 1)}")
+    at_key = 0                                   # where the next key must begin, once known
+    parent = 0                                   # the column of the line it nests in
+    for j, ((number, col, text), want) in enumerate(zip(lines, _STOCK_HOOK_LINES), k + 1):
+        item = want.startswith("- ")
+        body = text[1:].lstrip(" ") if item and text.startswith("-") else text
+        ok = (text.startswith("- ") if item else True) and body == (want[2:] if item else want)
+        if at_key:
+            ok = ok and col == at_key
+            at_key = 0
+        else:
+            ok = ok and col > parent
+        if not ok:
+            raise ValueError(f"its `hooks` block is not the stock guard registration: under the "
+                             f"event {event(j)}, from line {number} it registers {named(j)}")
+        if item:
+            at_key = col + len(text) - len(body)  # the item's mapping begins after `- `
+        parent = col
+    end = k + 1 + len(_STOCK_HOOK_LINES)
+    if end < block_end:
+        raise ValueError(f"its `hooks` block holds more than the stock guard registration: "
+                         f"under the event {event(end)}, from line {fm[end][0]} it registers "
+                         f"{named(end)}")
+    return end
+
+
+def _builder_agent(cfg: Config) -> tuple[dict, bool]:
+    """The instance's ``.claude/agents/builder.md`` as ``--agents`` takes it, and whether it
+    registers the guard hook — or ``ValueError`` / ``OSError``: no such file, or one this does
+    not classify as the stock shape.
+
+    Not a YAML parser: a narrow, fail-closed check of the shape ``builder.md.jinja`` renders.
+    Blank lines and full-line ``#`` comments, at any indentation, are ignored. Top-level keys
+    come in any order, each at most once, drawn from :data:`_AGENT_KEYS`; ``name`` (which must
+    be ``builder``), ``tools`` and ``model`` are one-line scalars (:func:`_agent_scalar`);
+    ``description`` is one too, or a ``>-`` / ``>`` / ``|`` block whose indented lines are
+    taken as opaque text; ``hooks``, if there, is exactly the stock guard registration
+    (:func:`_stock_hooks_end`). Its body, below the front-matter, is the agent's prompt. The
+    driver builds what it hands Claude Code from what it read: the hooks it delivers are the
+    stock registration (:data:`_STOCK_HOOKS`) or none, so nothing this misreads can deliver
+    a hook."""
+    path = Path(cfg.root) / ".claude" / "agents" / f"{_BUILDER_AGENT}.md"
+    if not path.is_file():
+        raise OSError(f"{path} is missing, so the `{_BUILDER_AGENT}` agent would not resolve")
+    try:
+        lines = [line.rstrip() for line in path.read_text(encoding="utf-8").split("\n")]
+    except ValueError as exc:  # UnicodeDecodeError is one
+        raise ValueError(f"{path} cannot be read as text ({exc})") from None
+    if not lines or lines[0] != "---":
+        raise ValueError(f"{path}: its first line is not the `---` that opens a front-matter")
+    end = next((i for i in range(1, len(lines)) if lines[i] == "---"), None)
+    if end is None:
+        raise ValueError(f"{path}: its front-matter has no closing `---`")
+
+    def bad(number: int, text: str, what: str) -> ValueError:
+        return ValueError(f"{path}: line {number} {_quoted(text)} {what}, which is not the "
+                          "stock shape of builder.md")
+
+    fm: list[tuple[int, int, str]] = []          # (line number, column, text)
+    for i in range(1, end):
+        line = lines[i]
+        text = line.lstrip(" \t")
+        if not text or text.startswith("#"):
+            continue                             # a blank or a full-line comment
+        indent = line[:len(line) - len(text)]
+        if "\t" in indent:
+            raise bad(i + 1, line, "is indented with a tab")
+        fm.append((i + 1, len(indent), text))
+    found: dict = {}
+    hooked = False
+    k = 0
+    while k < len(fm):
+        number, col, text = fm[k]
+        m = _AGENT_KEY_LINE.fullmatch(text) if col == 0 else None
+        if m is None:
+            raise bad(number, text, "is no top-level `key: value`")
+        key, value = m.group(1), (m.group(2) or "").strip(" ")
+        if key not in _AGENT_KEYS:
+            raise bad(number, text, f"sets `{key}`, a key the driver does not deliver (it "
+                                    f"delivers {', '.join(_AGENT_KEYS)})")
+        if key in found:
+            raise bad(number, text, f"sets `{key}` a second time")
+        if key == "hooks":
+            if value:
+                raise bad(number, text, "is not the stock guard registration in block form")
+            try:
+                k = _stock_hooks_end(fm, k)
+            except ValueError as exc:            # named with its source, the file
+                raise ValueError(f"{path}: {exc}; a hook other than the stock guard is never "
+                                 "carried into the builder's seed nor dropped") from None
+            found[key] = hooked = True
+            continue
+        k += 1
+        if key == "description" and value in _AGENT_BLOCK_HEADERS:
+            block = []
+            while k < len(fm) and fm[k][1] > 0:
+                block.append(fm[k][2])
+                k += 1
+            found[key] = ("\n" if value == "|" else " ").join(block)
+            continue
+        scalar = _agent_scalar(value)
+        if scalar is None:
+            raise bad(number, text, "holds no one-line value read here")
+        if k < len(fm) and fm[k][1] > 0:
+            raise bad(fm[k][0], fm[k][2], f"goes on the value of `{key}` over more lines")
+        found[key] = scalar
+    if found.get("name") != _BUILDER_AGENT:
+        raise ValueError(f"{path}: its `name` is {_quoted(str(found.get('name')))}, not "
+                         f"{_quoted(_BUILDER_AGENT)}")
+    if not str(found.get("description") or "").strip():
+        raise ValueError(f"{path}: it has no `description`, which Claude Code requires")
+    agent: dict = {"description": found["description"],
+                   "prompt": "\n".join(lines[end + 1:]).strip()}
+    if "tools" in found:
+        agent["tools"] = [t.strip(" ") for t in found["tools"].split(",") if t.strip(" ")]
+    if "model" in found:
+        agent["model"] = found["model"]
+    if hooked:
+        agent["hooks"] = json.loads(json.dumps(_STOCK_HOOKS))
+    return agent, hooked
+
+
+class _BuilderInputs(NamedTuple):
+    """What a claude builder's seed carries from the instance's own config
+    (:func:`_builder_inputs`)."""
+    agent: dict                    # the `builder` agent, as `--agents` takes it
+    hooked: bool                   # whether it registers the guard hook
+    instance: _InstanceRules       # the deny / ask rules of the instance's settings files
+    guard: bytes | None            # the guard hook as read; None where the instance ships none
+
+
+def _builder_inputs(d: Path, cfg: Config) -> _BuilderInputs:
+    """What a claude builder's seed carries from the instance — its ``builder`` agent
+    (:func:`_builder_agent`), the rules of its settings files (:func:`_instance_rules`) and its
+    guard hook, read whole — or :class:`DoRefused`: a ``builder.md`` that is missing or not the
+    stock shape; instance settings that cannot be read, or that register a hook; an agent that
+    registers the guard while ``.claude/hooks/builder_guard.py`` is missing; a guard there that
+    the agent does not register, or that cannot be read. Only the instance's config decides
+    these, so the hold reads them before the lane lock and any git
+    (:func:`_builder_sandbox_hold`): such a Do refuses before it touches the lane. The seed
+    reads them again as it is written (:func:`_seed_claude_builder`), so what is seeded is what
+    was read then."""
+    root = Path(cfg.root)
+    try:
+        agent, hooked = _builder_agent(cfg)
+        instance = _instance_rules(cfg)
+    except (OSError, ValueError) as exc:
+        raise _refuse(d, f"the claude builder's agent or the instance's settings cannot be "
+                         f"handed to it as the driver hands them ({json.dumps(str(exc))}); it "
+                         "is never run without them, and was not started.") from exc
+    guard = root / _BUILDER_GUARD
+    agent_md = root / ".claude" / "agents" / f"{_BUILDER_AGENT}.md"
+    if hooked and not guard.is_file():
+        raise _refuse(d, f"{json.dumps(str(agent_md))} "
+                         f"registers the guard hook ({_GUARD_COMMAND}), but "
+                         f"{json.dumps(str(guard))} is missing, so the hook would block every "
+                         "Bash call; it was not started. Restore the guard file, or render the "
+                         "instance with ship_merge_guard = false.")
+    if not os.path.lexists(guard):
+        return _BuilderInputs(agent, hooked, instance, None)
+    if not hooked:
+        # The instance ships the guard, but the agent that would run it does not register it
+        # (its `hooks:` block was edited out, lost in a `copier update` merge, or the guard
+        # file outlived a re-render with ship_merge_guard = false). Claude Code runs a hook
+        # only from where it is registered, and the claude family has no `gh` PATH shim in its
+        # place (`native_guard`), so that builder would run with no STOP guard at all.
+        raise _refuse(d, f"{json.dumps(str(guard))} is there, but {json.dumps(str(agent_md))} "
+                         f"does not register it (the stock `hooks:` block, {_GUARD_COMMAND}), "
+                         "so the claude builder would run with no STOP guard and the driver "
+                         "seeds no hook its agent does not run; it was not started. Restore that "
+                         "block in builder.md, or remove the guard file if the instance is "
+                         "rendered with ship_merge_guard = false.")
+    try:
+        # Read whole, never best-effort (`_seed_sandbox_agents`): a link that leads nowhere
+        # or a file the driver may not read refuses; the seed holds exactly these bytes.
+        data = guard.read_bytes()
+    except OSError as exc:
+        raise _refuse(d, f"the guard hook {json.dumps(str(guard))} cannot be read "
+                         f"({json.dumps(str(exc))}), so it could not be seeded for the claude "
+                         "builder; it is never run without it, and was not started.") from exc
+    return _BuilderInputs(agent, hooked, instance, data)
+
+
+def _seed_builder_settings(cfg: Config, staging: Path, *, sandbox: bool, deny: list[str],
+                           deny_write: list[Path], writable: list[Path],
+                           instance: _InstanceRules) -> bytes:
+    """Write the claude builder's settings (:data:`_BUILDER_SETTINGS`) into its cwd
+    ``staging`` and return the bytes written; the launch hands them over with ``--settings``.
+    Raises on any failure (:class:`_LeafNotSpawned`, ``OSError``): the builder never runs
+    without them.
+
+    The base is EXACTLY what a confined Check leaf gets (:func:`_seed_sandbox_settings`,
+    ``confined``): the sandbox on and fail-closed (``enabled``, ``allowUnsandboxedCommands:
+    false``, ``failIfUnavailable: true``), the ``[leaves.sandbox]`` exemptions and network
+    grants the instance opted into, the credential deny (#935) and the operator's own denies
+    (#936). On top, for the builder:
+
+    * ``permissions.deny`` — ``deny`` (the bundle, the instance root, the bundle root, the
+      output base but ``staging``, the seeded ``.claude/``, what git runs), then the
+      instance's own ``deny`` rules; its ``ask`` rules as ``ask``;
+    * ``permissions.allow`` — the read-only :data:`_READ_TOOLS`, which is what the builder's
+      reads of its brief and the instance root rest on; no ``Edit`` or ``Write`` anywhere;
+    * ``permissions.blockWritesOutsideWorkingDirectories`` — its file tools write nowhere but
+      its working directories (its cwd and what ``--add-dir`` grants), whatever an allow says;
+    * ``sandbox.filesystem`` — ``writable`` (the tree it edits and what of its git dirs a
+      commit writes) as write roots beside its cwd, and ``deny_write`` again by exact path.
+
+    With ``sandbox`` off (``[leaves.builder] sandbox = false``) the ``sandbox`` block goes and
+    everything else stays."""
+    _seed_sandbox_settings(cfg, staging, families.BUILTIN["claude"], confined=True)  # raises
+    dest = staging / _BUILDER_SETTINGS
+    policy = json.loads(dest.read_text(encoding="utf-8"))
+    permissions = policy.setdefault("permissions", {})
+    permissions["deny"] = list(dict.fromkeys([*deny, *permissions.get("deny", []),
+                                              *instance.deny]))
+    permissions["allow"] = list(dict.fromkeys([*permissions.get("allow", []), *_READ_TOOLS]))
+    if instance.ask:
+        permissions["ask"] = list(dict.fromkeys([*permissions.get("ask", []), *instance.ask]))
+    permissions["blockWritesOutsideWorkingDirectories"] = True
+    if sandbox:
+        fs = policy["sandbox"].setdefault("filesystem", {})
+        fs["allowWrite"] = list(dict.fromkeys(
+            [*fs.get("allowWrite", []), *(str(s) for p in writable for s in _plain(p))]))
+        fs["denyWrite"] = list(dict.fromkeys(
+            [*fs.get("denyWrite", []), *(str(s) for p in deny_write for s in _plain(p))]))
+    else:
+        policy.pop("sandbox", None)
+    data = (json.dumps(policy, indent=2) + "\n").encode("utf-8")
+    dest.write_bytes(data)  # bytes as they are: what is read back is compared with them
+    return data
+
+
+def _seed_claude_builder(d: Path, cfg: Config, staging: Path, edit_root: Path,
+                         links: _GitLinks | None, *, sandbox: bool) -> tuple[list[Path], _Seed]:
+    """Seed a claude builder's cwd ``staging`` before launch and return what of its git dirs
+    it writes outside the tree it edits (:func:`_git_denies`), which the launch grants beside
+    that tree, and what was seeded (:func:`_seed_record`) — or :class:`DoRefused`, before an
+    attempt is counted.
+
+    What it seeds, from the instance's config as read now (:func:`_builder_inputs`, which the
+    hold read too): the guard hook, where the instance ships one (no best-effort handling: one
+    that cannot be read refuses); the agent in :data:`_BUILDER_AGENTS`; the settings
+    (:func:`_seed_builder_settings`), with the instance's rules merged; and, under the sandbox,
+    its tool cache. Each file is then read back, and must hold exactly the bytes written
+    (:func:`_seed_record`) — as it must again right before each attempt is spawned, retries
+    included (:func:`_seed_changed`, in :func:`_do_build_launch`). Refused: an output base
+    that cannot be listed; what :func:`_builder_inputs` refuses; a seed that cannot be written
+    or does not read back as written; and a tree, git path or output directory it must write
+    that lies in a path its seed denies (a checkout inside the instance root): it could not
+    do its work."""
+    root = Path(cfg.root)
+    try:
+        base_rules, siblings = _output_base_denies(cfg, staging)
+    except OSError as exc:
+        raise _refuse(d, f"the Do output base {json.dumps(str(_output_base(cfg)))} cannot be "
+                         f"listed, or its entries cannot be denied by name "
+                         f"({json.dumps(str(exc))}): another Do's output directory there would "
+                         "be left writable to the claude builder, and it was not started.") from exc
+    try:
+        gits, git_denied = _git_denies(links)
+    except OSError as exc:
+        raise _refuse(d, f"the git dir of the tree the claude builder edits cannot be listed "
+                         f"({json.dumps(str(exc))}), so another lane's git dir there could not "
+                         "be denied to it; it was not started.") from exc
+    inputs = _builder_inputs(d, cfg)
+    fixed = [("bundle", d), ("instance root", root), ("bundle root", Path(cfg.bundle_root)),
+             *(("other Do output directory", p) for p in siblings)]
+    for what, g in (("tree it edits", edit_root), ("output directory", staging),
+                    *(("git path", g) for g in gits)):
+        for label, protected in fixed:
+            if _inside(g, protected):
+                raise _refuse(d, f"the claude builder's {what} {json.dumps(str(g))} lies inside "
+                                 f"the {label} {json.dumps(str(protected))}, which its seed "
+                                 "denies, so it could not write there; it was not started. "
+                                 "Move the target checkout (or the instance) so they do not "
+                                 "nest, then re-run.")
+    seed = staging / ".claude"
+    denied = [d, root, Path(cfg.bundle_root), seed, *git_denied]
+    deny = [rule for p in denied for rule in _edit_rules(p)] + base_rules
+    outside = [g for g in gits if not _inside(g, edit_root)]  # a `.git` in the tree is in it
+    wrote: dict[str, bytes] = {}                 # each file seeded, with the bytes written
+    try:
+        if inputs.guard is not None:
+            (seed / "hooks").mkdir(parents=True, exist_ok=True)
+            (staging / _BUILDER_GUARD).write_bytes(inputs.guard)
+            wrote[_BUILDER_GUARD] = inputs.guard
+        wrote[_BUILDER_SETTINGS] = _seed_builder_settings(
+            cfg, staging, sandbox=sandbox, deny=deny, deny_write=[*denied, *siblings],
+            writable=[edit_root, *outside], instance=inputs.instance)
+        agents = (json.dumps({_BUILDER_AGENT: inputs.agent}, indent=2) + "\n").encode("utf-8")
+        (staging / _BUILDER_AGENTS).write_bytes(agents)
+        wrote[_BUILDER_AGENTS] = agents
+        if sandbox:
+            (staging / _TOOL_CACHE).mkdir()
+    except (OSError, ValueError, _LeafNotSpawned) as exc:
+        raise _refuse(d, f"could not write the claude builder's seed into "
+                         f"{json.dumps(str(seed))} ({json.dumps(str(exc))}); it is never run "
+                         "without it, and was not started.") from exc
+    try:
+        # Read back before launch: what the driver cannot verify it never hands over. Under
+        # `-p` Claude Code ignores, without a word, a settings file it cannot load, and the
+        # builder would run with no sandbox and none of the denies. The record is also what
+        # alone counts as the driver's once the builder stops (`_builder_left`).
+        seeded = _seed_record(staging, wrote, frozenset({_TOOL_CACHE} if sandbox else ()))
+    except OSError as exc:
+        raise _refuse(d, f"the claude builder's seed in {json.dumps(str(seed))} does not read "
+                         f"back as the driver wrote it ({json.dumps(str(exc))}); it is never "
+                         "run on a seed the driver could not verify, and was not started.") from exc
+    return outside, seeded
+
+
+def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
+                    profile: families.FamilyProfile, staging: Path, edit_root: Path,
+                    links: _GitLinks | None, env: dict) -> _Launch:
+    """Where and how this Do's builder runs (#1054), or :class:`DoRefused` before launch;
+    ``env`` gets what the launch adds.
+
+    * claude: in its output directory ``staging``, seeded (:func:`_seed_claude_builder`),
+      granted the tree it edits and what a commit writes of its git dirs (``--add-dir``: the
+      places its sandbox writes, :func:`_git_denies`), and handed its seed by flags alone —
+      every setting source and every MCP server off (:data:`_BUILDER_SCOPE_ARGV`), the seeded
+      settings (``--settings``) and its agent (``--agents``) — so Claude Code loads nothing
+      from a ``.claude/`` of any directory, trusted or not — and run as that agent
+      (``--agent builder``, added where neither its argv nor its ``agent`` key names one, so
+      the guard hook on it runs for the builder's own calls). It spawns on the BUILT-IN claude
+      profile, so no ``[families.claude]`` key adds argv the screen never read (as for a
+      Check leaf, #936). Under its sandbox its tool cache is this Do's own
+      (``XDG_CACHE_HOME``, ``PRE_COMMIT_HOME``). With ``[leaves.builder] sandbox = false`` it
+      keeps all of that but the sandbox and the cache, and runs unconfined.
+    * another ``cwd_discovery`` family (one of its own, or codex or gemini set so too): in its
+      output directory, never the instance root, granted the tree it edits; no seed, and
+      unconfined, which its one line says with its family's name. A STOP hook of its own
+      (``native_guard``) is not found from there: it gets the ``gh`` PATH shim in its place
+      (:func:`_guard_left_behind`), and its line says that too.
+    * any other family: in the tree it edits (#136, #1029), as before."""
+    if _claude_builder(profile):
+        sandboxed = _builder_sandboxed(cfg, profile)
+        gits, seeded = _seed_claude_builder(d, cfg, staging, edit_root, links,
+                                            sandbox=sandboxed)
+        spawn = families.BUILTIN["claude"]
+        flag = spawn.grounding_flag
+        extra = [w for p in dict.fromkeys([edit_root, *gits]) for w in (flag, str(p))]
+        extra += [*_BUILDER_SCOPE_ARGV, "--settings", str(staging / _BUILDER_SETTINGS),
+                  "--agents", str(staging / _BUILDER_AGENTS)]
+        # …and it runs AS that agent. Claude Code runs an agent `--agents` hands it as the
+        # session only when `--agent` names it; otherwise the agent is a subagent the session
+        # may never call, and the guard hook on it never runs for the builder's own Bash. Its
+        # `agent` key adds `--agent` (:func:`_role_injection`), and the screen lets that key and
+        # its argv name only `builder`; where neither names one, the driver does.
+        if not (str(builder.agent or "")
+                or _option_values([str(w) for w in builder.argv], "--agent")):
+            extra += ["--agent", _BUILDER_AGENT]
+        key = (builder.family or "").strip().lower()
+        ignored = [k for k in (cfg.families.get(key) or {}) if k in vars(spawn) and k != "name"]
+        if ignored:
+            print(f"leaves: [families.{key}] {', '.join(ignored)} ignored for the Do builder: "
+                  "the driver hands it its seed, so it spawns on the built-in claude profile "
+                  "(#1054)", file=sys.stderr)
+        if not sandboxed:
+            return _Launch(staging, extra, "the claude builder's seeded sandbox is off: "
+                                           "[leaves.builder] sandbox = false", spawn, seeded)
+        cache = staging / _TOOL_CACHE
+        env["XDG_CACHE_HOME"] = str(cache)
+        env["PRE_COMMIT_HOME"] = str(cache / "pre-commit")
+        return _Launch(staging, extra, "", spawn, seeded)
+    unconfined = _unconfined_why(profile)
+    if unconfined and _names_claude_code(builder.argv):
+        unconfined += ("; its argv runs Claude Code: set `family = \"claude\"` to run it under "
+                       "the seed the driver hands a claude builder")
+    flag = profile.grounding_flag
+    if profile.cwd_discovery:
+        # Any other family that finds its config from its cwd runs from its output directory,
+        # never the instance root (#136, #1029), and is granted the tree it edits; the harness
+        # seeds it nothing there, so it runs unconfined, as its one line says. A STOP hook of
+        # its own stays behind with the instance root: the `gh` PATH shim stands in for it
+        # (`_guard_left_behind`, `_do_build_launch`), and the same line says so.
+        unconfined = unconfined or (
+            f"the '{profile.name}' family is set to `cwd_discovery = true`, so it runs from its "
+            "Do output directory, where the harness confines nothing: only a claude builder "
+            "gets the seed the driver writes there")
+        if _guard_left_behind(profile):
+            unconfined += ("; the STOP hook of its own (`native_guard = true`) that it found "
+                           "from the instance root is not found from there, so it gets the "
+                           "driver's `gh` PATH shim in that hook's place")
+        return _Launch(staging, [flag, str(edit_root)] if flag else [], unconfined, None)
+    # Other command builders (codex, a local agentic CLI) have no cwd-walking agent machinery,
+    # so they are confined by running *in* the tree they edit (cwd): the worktree, or with no
+    # worktree the target checkout — never the harness root, where nothing stops them writing
+    # a bundle (#136, #1029). But the builder must ALSO read brief.md in the BUNDLE dir, which
+    # is outside that cwd — and a sandboxing family (codex `--sandbox workspace-write`) can
+    # only write cwd + roots granted with its grounding flag. So the bundle dir stays an extra
+    # writable root (#230) beside the output directory; a family with no grounding flag
+    # (generic) is unsandboxed and reaches both anyway.
+    return _Launch(edit_root, [flag, str(d), flag, str(staging)] if flag else [], unconfined,
+                   None)
+
+
 def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
                    lane: tuple[Path, str] | None = None, *,
                    settle: bool = True) -> tuple[list[Path], list[Path]]:
@@ -4871,41 +5960,17 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     # included, which never falls back to the operator's checkout — before an output
     # directory exists.
     edit_root = _builder_edit_root(d, cfg, wt, target)
-    # The builder's output directory (#976), fresh for this Do and shared by its retries.
-    # Every family with a grounding flag is granted it ON TOP of what it had: it lies outside
-    # a codex sandbox's cwd and outside what claude's `acceptEdits` covers (the bundle grant
-    # stays until #977).
+    # The builder's output directory (#976), fresh for this Do and shared by its retries. A
+    # claude builder (any cwd-discovery family) RUNS in it (#1054); every other family with a
+    # grounding flag is granted it beside the bundle (:func:`_builder_launch`, below).
     out = run["staging"] = _new_output_dir(d, cfg, wt)
-    grant = [profile.grounding_flag, str(out)] if profile.grounding_flag else []
     env = {"PDCA_WORKTREE": str(wt)} if wt else {}
-    if profile.cwd_discovery:
-        # A cwd-discovery family (claude) finds its subagents AND the builder_guard
-        # PreToolUse hook by walking up from its cwd, so cwd MUST stay the harness root
-        # (.claude/agents + .claude/settings live there). Confining its cwd to the
-        # worktree would hide both — `--agent builder` would not resolve and the
-        # STOP-discipline guard would not load. It is grounded in the tree it edits via
-        # the profile's grounding flag + the prompt instead (as in #94), not by cwd.
-        # (The profile is the SELECTED builder's, so an escalated/variant claude
-        # backend gets this too.) #977's child-2 (#1030) moves it out of the root.
-        extra = ([profile.grounding_flag, str(edit_root), *grant] if profile.grounding_flag
-                 else None)
-        workdir = cfg.root
-    else:
-        # Other command builders (codex, a local agentic CLI) have no cwd-walking agent
-        # machinery, so CONFINE them by running *in* the tree they edit (cwd): the
-        # worktree, or with no worktree the target checkout — never the harness root, where
-        # nothing stops them writing a bundle (#136, #1029). But the builder must ALSO read
-        # brief.md in the BUNDLE dir, which is outside that cwd — and a sandboxing family
-        # (codex `--sandbox workspace-write`) can only write cwd + roots granted with its
-        # grounding flag. So the bundle dir stays an extra writable root (#230) beside the
-        # output directory; a family with no grounding flag (generic) is unsandboxed and
-        # reaches both anyway.
-        workdir = edit_root
-        extra = [profile.grounding_flag, str(d), *grant] if profile.grounding_flag else None
     env[DO_OUTPUT_ENV] = str(out)
-    if not profile.native_guard:
+    if not profile.native_guard or _guard_left_behind(profile):
         # A family without its own PreToolUse STOP hook gets the driver's `gh`
-        # PATH shim — the same builder_guard rules, enforced vendor-neutrally.
+        # PATH shim — the same builder_guard rules, enforced vendor-neutrally. So does a
+        # `cwd_discovery` family other than claude whose hook is its own (#1054): it found
+        # that hook from the instance root, and it runs from its output directory now.
         env = guard.shim_env(cfg, env)
     # The builder runs on the SAME resilient path as the reviewer and both advisories
     # (#537). It was the one of them still on plain `_invoke`, so no builder failure was
@@ -4947,6 +6012,9 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # git the driver runs before launch; checked once the builder stops. It may refuse, so
         # it comes before the driver's own Do-time writes into the bundle.
         links = _git_links(d, wt, target)
+        # Where and how the builder runs (#1054): a claude builder's cwd is seeded here, from
+        # what was just recorded, or Do is refused before an attempt is counted.
+        launch = _builder_launch(d, cfg, builder, profile, out, edit_root, links, env)
         rubric = rubric_mod.for_builder(d, cfg, worktree_root=wt)
         first = _build_prompt(d, cfg, worktree_root=wt, output_dir=out, rubric=rubric,
                               edit_root=edit_root)
@@ -4980,13 +6048,25 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # the builder changes (#920). What it cannot read now refuses Do here, though the
         # attempt is then counted: it became unreadable after the check above.
         hold = _take_hold(d, before, owned)
+        # …and a claude builder's seed (#1054), read back once more as the last thing before
+        # attempt 1 is spawned, as each retry's is right before its own (`prompt_for`). One
+        # that no longer reads as the driver wrote it refuses Do here, though the attempt is
+        # then counted: it changed after the read-back that recorded it.
+        if launch.seed is not None and (why := _seed_changed(out, launch.seed)):
+            raise _refuse(d, f"the claude builder's seed no longer reads back as the driver "
+                             f"wrote it: {why}; it is never run on a seed the driver could not "
+                             "verify, and was not started.")
     except BaseException:
         _drop_output_dir(cfg, out)  # nothing was launched: nothing in it is the builder's
         raise
-    unconfined = _unconfined_why(profile)
+    unconfined = launch.unconfined
+    # What the driver seeded in the output directory for THIS Do (#1054): only that counts as
+    # nothing when a Do with no patch decides whether the builder left work there.
+    seed = launch.seed
     spent = 0
     lane = (wt, launched) if wt is not None and launched else None
     between: list[Path] = []  # what the check before a retry found (#1052)
+    unseeded: list[str] = []  # …and in the seed (#1054)
 
     def prompt_for(attempt: int) -> str:
         nonlocal spent
@@ -5002,6 +6082,12 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                 raise _RetryHalt(attempt)
             if not hold.before_retry(d, before, owned):
                 raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
+            # A claude builder's seed, read back right before the retry is spawned (#1054), as
+            # attempt 1's was: the attempt before may have changed it, and Claude Code reads it
+            # afresh at each spawn. A retry is not spawned on one that reads otherwise.
+            if seed is not None and (why := _seed_changed(out, seed)):
+                unseeded[:] = [why]
+                raise _RetryHalt(attempt)
         spent = attempt
         if attempt == 1:
             return first
@@ -5020,12 +6106,13 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # Watch the output directory, where the builder writes, so the heartbeat shows
             # patch.diff / build-notes.md appearing there.
             err = _invoke_leaf_resilient(
-                builder, workdir, prompt_for,
+                builder, launch.workdir, prompt_for,
                 error_log=d / BUILD_ERROR_LOG,
                 label=f"Do {d.name}",
                 status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
                 stream_json=True,  # Tier 3: show the builder's live tool-use
-                env=env, extra_argv=extra, cfg=cfg, on_spawn=started,
+                env=env, extra_argv=launch.extra or None, cfg=cfg,
+                profile=launch.profile, on_spawn=started,
             )
         finally:
             # The builder has stopped, however it ended: before the driver runs git again
@@ -5037,14 +6124,17 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # What an earlier attempt changed or planted could not all be put back or taken out,
         # a Check or sign-off file is there, the bundle could not be listed, or a Ctrl-C
         # landed inside a put-back (#920) — or the lane held what the check before a retry
-        # refuses (`between`, #1052) — so attempt N was not spawned. The refusal is the
-        # driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
+        # refuses (`between`, #1052), or a claude builder's seed no longer read back as the
+        # driver wrote it (`unseeded`, #1054) — so attempt N was not spawned. The refusal is
+        # the driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
         # Exception`, so no record was settled to say the builder failed, and this clean-up
         # and its one line are the only ones. An interrupt that landed inside a put-back
         # (`hold.stopped`) goes on once that line is out.
         why = (f"{json.dumps([str(p) for p in between])} — what tells git where a repository "
                "and its settings are, or which branch a reset moves — changed, held a symbolic "
                "link or could not be checked (named above)" if between else
+               "the claude builder's seed no longer reads back as the driver wrote it: "
+               f"{unseeded[0]}" if unseeded else
                "the bundle could not be shown to read as it did at launch")
         how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
                f"{halt.attempt} started" if hold.stopped is not None else
@@ -5053,7 +6143,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             line = _after_builder_line(d, before, owned, how, hold)
         except Exception:  # noqa: BLE001 — the refusal must still be raised
             line = None
-        _drop_output_dir(cfg, out, only_if_empty=True)
+        _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
         refused = _refuse(d, line or (
             f"after the builder failed on attempt {halt.attempt - 1}, {why}, so attempt "
             f"{halt.attempt} was not started and nothing was copied in."))
@@ -5066,7 +6156,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         err = unwritable.__cause__
         if err is None:  # an OSError of the builder's own: it may have planted first (#976)
             _clean_after_builder(d, before, owned, "failed", hold)
-            _drop_output_dir(cfg, out, only_if_empty=True)
+            _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
             hold.raise_stopped()
             raise
         print(f"leaves: {d.name} — could not write {BUILD_ERROR_LOG} ({unwritable})",
@@ -5078,7 +6168,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # landed inside a put-back (#920).
         _clean_after_builder(d, before, owned,
                              "failed" if isinstance(exc, Exception) else "was stopped", hold)
-        _drop_output_dir(cfg, out, only_if_empty=True)
+        _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
         hold.raise_stopped()
         raise
     if err is None:
@@ -5091,7 +6181,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                "reset moves — changed, held a symbolic link or could not be checked (named "
                "above)" if changed or linked else "")
         try:
-            taken = _bring_in(d, out, before, owned, hold, refuse_with=why)
+            taken = _bring_in(d, out, before, owned, hold, refuse_with=why, seed=seed)
         except BaseException as exc:
             # A refusal cleaned up and printed its line itself; anything else (an I/O
             # failure copy-in undid, an interrupt) gets the same clean-up as above.
@@ -5099,18 +6189,19 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                 _clean_after_builder(d, before, owned,
                                      "exited" if isinstance(exc, Exception) else "was stopped",
                                      hold)
-            _drop_output_dir(cfg, out, only_if_empty=True)  # kept for the report if not empty
+            # Kept for the report if not empty.
+            _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
             hold.raise_stopped()
             raise
         # Taken in: the output directory has served its purpose. Else kept, unless empty.
-        _drop_output_dir(cfg, out, only_if_empty=not taken)
+        _drop_output_dir(cfg, out, only_if_empty=not taken, seed=seed)
         return
     # A failed builder copies nothing in (#976). What it planted goes and what it changed
     # is put back (#920), named on one line with any later-beat file it left; that never
     # masks its own failure, re-raised below (an interrupt that landed inside a put-back
     # goes on instead, once that line is out).
     _clean_after_builder(d, before, owned, "failed", hold)
-    _drop_output_dir(cfg, out, only_if_empty=True)
+    _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
     hold.raise_stopped()
     if getattr(err, "transient", False):
         print(f"leaves: {d.name} — transient: the builder leaf exited "
@@ -5154,8 +6245,22 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
     in_place = (f"There is no worktree for this Do: make the target-source edits in the "
                 f"target checkout {edit_root}, never in the harness instance; cite path:line "
                 "against it. " if worktree_root is None and edit_root is not None else "")
+    # The instance root (#1054): a claude builder no longer runs there, so neither the project
+    # instructions it loaded from there nor the project files its role names by a relative
+    # path are found from its cwd. The prompt names both, read-only: it writes none of them,
+    # nor the bundle its brief is in.
+    instance = ""
+    if cfg is not None:
+        told = [str(Path(cfg.root) / name) for name in _INSTANCE_INSTRUCTIONS
+                if os.path.isfile(Path(cfg.root) / name)]
+        instance = (f"The harness instance root {cfg.root} is READ-ONLY to you, as is the "
+                    "bundle directory. "
+                    + (f"Read its project instructions first ({', '.join(told)}): your working "
+                       "directory does not load them. " if told else "")
+                    + "The project files your role names by a relative path (pdca.toml, "
+                      "docs/INTEGRATION.md, …) are there too, not in your working directory. ")
     return (
-        f"You are the Do builder. Read {d}/brief.md. If $PDCA_WORKTREE is set, make ALL "
+        f"You are the Do builder. Read {d}/brief.md. {instance}If $PDCA_WORKTREE is set, make ALL "
         "target-source edits there — it is an isolated git worktree off the target's base "
         "(the host's primary checkout is NOT touched); cite path:line against it. "
         f"{in_place}Build to "

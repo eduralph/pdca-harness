@@ -159,6 +159,12 @@ default). Keys every leaf table takes:
 | `model`, `effort` | Mapped through the family profile to its model flag and effort mapping; recorded per attempt in `loop-telemetry.json`. Explicit flags in `argv` win. |
 | `memory_max` | This leaf's own memory bound, overriding `[driver].leaf_memory_max`; `"off"` opts it out. Variants and escalations inherit their base leaf's. |
 
+`[leaves.builder]` alone also takes:
+
+| Key | Default | What it does |
+|---|---|---|
+| `sandbox` | `true` | A claude builder (and a variant or escalation rung of family `claude`) runs in its Do output directory under the seed the driver writes there, with Claude Code's sandbox on and fail-closed; Do refuses to launch it on a host where that sandbox cannot start ([04](04-do.md#where-the-claude-builder-runs-issue-1054)). `false` is the opt-out for such a host: no `sandbox` block is seeded, everything else stays, and every Do prints one line saying the builder ran unconfined. Only the boolean `false` turns it off; any other value keeps it on, with a note. |
+
 Array tables that extend a leaf:
 
 | Table | Keys | What it does |
@@ -185,8 +191,8 @@ A Check leaf the harness confines ignores its table, with a note on stderr
 | `grounding_flag` | `""` | The flag that grants the leaf an extra directory (`--add-dir` for Claude, `--include-directories` for Gemini); empty means grounding by `$PDCA_TARGET` and `$PDCA_WORKTREE` only. |
 | `role_injection` | `inline` | `flag` (Claude's `--agent`), `inline` (the `agents/<name>.md` body prepended to the prompt) or `none`. |
 | `stream_argv` | `[]` | Flags that turn on a live tool-use stream, if the CLI has one. |
-| `cwd_discovery` | `false` | `true` runs the CLI from the harness root so it discovers project settings (Claude-style). |
-| `native_guard` | `false` | `true` means the CLI has its own STOP hook; otherwise a non-Claude builder gets the driver's `gh` PATH shim, the same rules as `builder_guard.py`. |
+| `cwd_discovery` | `false` | `true` marks a CLI that finds its project settings from its cwd (Claude-style). A Do builder of it runs from its Do output directory, never the harness root: a third-party CLI loses the harness root as its discovery root, and with it the STOP hook it discovered there. Claude gets the seed the driver writes there ([04](04-do.md#where-the-claude-builder-runs-issue-1054)); any other such family gets none, gets the driver's `gh` PATH shim whatever its `native_guard`, and each Do prints one line saying it ran unconfined, naming the family. |
+| `native_guard` | `false` | `true` means the CLI has its own STOP hook; otherwise a non-Claude builder gets the driver's `gh` PATH shim, the same rules as `builder_guard.py`. A Do builder of a non-Claude `cwd_discovery` family gets the shim with `true` too: it discovered that hook from the harness root, which it no longer runs from. |
 
 ## `[doctor]` and `[[doctor.checks]]`
 
