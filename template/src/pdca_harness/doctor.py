@@ -391,16 +391,34 @@ def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
     grants) for every confinable family, with no `[leaves.sandbox]` exemption involved —
     so a claude-family plan reviewer needs the dependencies even when no exemption is
     configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them).
+
+    So does a claude Do BUILDER (#1054, :func:`_builder_sandbox_expected`): the driver seeds it
+    the same fail-closed sandbox, unless ``[leaves.builder] sandbox = false``.
     """
     leaves_map = _command_leaves(cfg)
     if any(cfg.profile(leaf).settings_scope_argv
            for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
+        return True
+    if _builder_sandbox_expected(cfg, leaves_map):
         return True
     exempt = bool(getattr(cfg, "leaf_unsandboxed_commands", None))
     return any(c.confinement is not None
                and (c.confinement.confined
                     or (exempt and bool(c.confinement.profile.settings_scope_argv)))
                for c in readings)
+
+
+def _builder_sandbox_expected(cfg: Config, leaves_map: dict[str, LeafConfig]) -> bool:
+    """Whether a Do builder a real run may spawn — ``[leaves.builder]``, a routed variant or an
+    escalation rung (``leaves_map``, :func:`_command_leaves`) — is a claude one the driver runs
+    under its seeded, fail-closed sandbox (#1054): Do then refuses to start it without the
+    sandbox's dependencies. Not with ``[leaves.builder] sandbox = false``. Read as Do reads
+    it (``leaves._builder_sandboxed``): a :class:`Config` field, its default set where a
+    Config is made, so no second default here could tell doctor otherwise than Do."""
+    if not cfg.builder_sandbox:
+        return False
+    return any(cfg.profile(leaf).name == "claude" for role, leaf in leaves_map.items()
+               if role == "builder" or role.startswith(("variant:", "escalation:")))
 
 
 def _auth_probe(family: str) -> tuple[str, str] | None:
