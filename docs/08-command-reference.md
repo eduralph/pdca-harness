@@ -403,9 +403,10 @@ config:
   naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
   records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
 - the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
-  a sandbox that must start — every claude Check leaf the harness confines, a
-  claude plan reviewer, a bounded `[leaves.sandbox]` exemption — REQUIRED,
-  because without them that sandbox cannot start and the leaf refuses to run.
+  a sandbox that must start (not on macOS, whose sandbox needs neither) —
+  every claude Check leaf the harness confines, a claude plan reviewer, a
+  bounded `[leaves.sandbox]` exemption — REQUIRED, because without them that
+  sandbox cannot start and the leaf refuses to run.
   Both are looked up on the `PATH` a claude leaf gets, which puts the
   `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
   with a `bwrap` there, the same section adds `nested user namespaces
