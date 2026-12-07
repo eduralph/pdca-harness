@@ -224,8 +224,9 @@ act_cadence = 5
 # stale lane/integration/overflow trees and their build dirs (target/, node_modules, …)
 # have accumulated >200 GB and false-redded GATING gates with 'Disk quota exceeded'
 # mid-`cargo test` — an environment fault misattributed to the patch.
-#   "clean"  (default) — strip lane worktrees of build state (`git clean -fdxq` +
-#            `reset --hard`; the bulk of the footprint) but keep the checkouts warm;
+#   "clean"  (default) — strip lane worktrees of build state (HEAD detached and checked
+#            out again by plumbing, then `git clean -ffdxq`; the bulk of the footprint; a
+#            file that is not HEAD's is named, #1052) but keep the checkouts warm;
 #            remove integration + overflow trees outright (each fold resets its tree to a
 #            freshly fetched ref — the base, or the run's pushed tip — so their reuse value
 #            is nil).
