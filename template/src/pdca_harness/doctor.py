@@ -963,7 +963,12 @@ def run(cfg: Config, *, strict: bool = False) -> int:
         # consequence of a miss is not a degraded feature, it is a false security claim (#289).
         # Every seed now carries `failIfUnavailable`, so a miss makes the leaf refuse to start
         # instead: still REQUIRED, as a reviewer that cannot start reviews nothing.
-        for tool, (why, package) in _SANDBOX_DEPS.items():
+        # Not on macOS (#1053): Claude Code's macOS sandbox uses neither bwrap nor socat, so
+        # the rows there are two false REQUIRED failures. Every other platform keeps them, native
+        # Windows included: no sandbox starts there at all, and dropping the rows would let
+        # doctor pass while every claude leaf refuses to start.
+        deps = {} if sys.platform == "darwin" else _SANDBOX_DEPS
+        for tool, (why, package) in deps.items():
             r.row(OK if _have(tool) else MISSING, f"{tool} ({why})",
                   "" if _have(tool) else
                   f"sudo apt install {package} — without it the leaf sandbox cannot start, so "
