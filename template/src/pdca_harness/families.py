@@ -48,9 +48,11 @@ class FamilyProfile:
     # to the task prompt), or "none".
     role_injection: str = "inline"
     agent_flag: str = ""
-    # True ⇒ the CLI discovers project agents/hooks by walking up from cwd, so a
-    # builder must run FROM THE HARNESS ROOT and be grounded in its worktree via
-    # grounding_flag; False ⇒ confine the builder by cwd in the worktree (#136).
+    # True ⇒ the CLI discovers project agents/hooks by walking up from cwd, so a Do
+    # builder of it runs from its Do output directory, NEVER the harness root, grounded in
+    # its worktree via grounding_flag: claude under the seed the driver writes there, any
+    # other such family unconfined (#1054); False ⇒ confine the builder by cwd in the
+    # worktree (#136).
     cwd_discovery: bool = False
     # True ⇒ the family enforces the STOP discipline itself (claude's PreToolUse
     # hook); False ⇒ the driver wraps the leaf with the `gh` PATH shim (guard.py).

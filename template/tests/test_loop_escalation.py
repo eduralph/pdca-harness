@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from pdca_harness import leaves
 from pdca_harness.config import Config, LeafConfig
@@ -213,6 +214,15 @@ class TelemetryRecordsTheTier(unittest.TestCase):
         # A target that is no git checkout → worktree.ensure returns None → edit it in place.
         (d / "brief.md").write_text("- **Slug:** s\n" + _target_outside(self, cfg),
                                     encoding="utf-8")
+        # The `builder.md` a claude builder is handed, and a host its sandbox starts on: no
+        # CLI is spawned (#1054).
+        (self.tmp / ".claude" / "agents").mkdir(parents=True)
+        (self.tmp / ".claude" / "agents" / "builder.md").write_text(
+            "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+            encoding="utf-8")
+        host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+        host.start()
+        self.addCleanup(host.stop)
         orig = leaves._invoke
         leaves._invoke = lambda *a, **kw: None
         try:

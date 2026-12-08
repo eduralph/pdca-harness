@@ -73,3 +73,4 @@ frontmatter, and both sides of every supersession agree. Run
 | [0019](0019-supersession.md) | How a frozen document is superseded | — | Proposed |
 | [0020](0020-bug-track.md) | Bug track: reported bugs are reproduced as a red test before any fix, verified where the stranger's code never ran, and accepted by merging a bundle pull request | — | Proposed |
 | [0021](0021-bug-track-runner.md) | Bug-track jobs run in containers on one disposable runner per batch; the driver runs in an operator's container and holds no leaf credential | — | Proposed |
+| [0023](0023-pinned-base-per-bundle.md) | The base is a pinned commit per bundle; the current main is met only at publish and fold, by merge | — | Proposed |

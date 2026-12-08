@@ -35,12 +35,12 @@ in its own microVM on a dedicated job host. The job host is a local machine by d
 cloud VM created per batch for heavy targets such as wyrd, whose x86_64 SIMD paths and long
 CPU-bound builds were ADR-0021's main reason for Google Cloud.
 
-Two other documents wait on this one. Proposal 0004 (draft,
+Two other documents wait on this one. Proposal 0006 (draft,
 [#961](https://github.com/eduralph/pdca-harness/pull/961)) decides that the driver's App key
 is held by a minter under its own identity, on whichever backend the decision replacing
 ADR-0021 allows (its decision Q4). And issue
 [#965](https://github.com/eduralph/pdca-harness/issues/965), the loop-host baseline split
-out of proposal 0004, asks whether host hardening becomes its own proposal or part of this
+out of proposal 0006, asks whether host hardening becomes its own proposal or part of this
 one (open question 5).
 
 ## Threat model
@@ -140,7 +140,7 @@ Carried over:
   capabilities, seccomp, user namespaces, cgroup limits; dependencies from a read-only
   cache disk a trusted job builds from the target's `main`.
 - **The driver's credentials** (§4), with the App key held by a minter under its own
-  identity rather than by the driver, as proposal 0004 (draft,
+  identity rather than by the driver, as proposal 0006 (draft,
   [#961](https://github.com/eduralph/pdca-harness/pull/961)) decides in its decision Q4.
 - **The runner seam** (§5): the backend is reached through the `LeafRunner` seam that
   ADR-0010 is to decide, and talks to its provider through a CLI or plain HTTPS, never a

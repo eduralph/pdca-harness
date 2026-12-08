@@ -235,8 +235,9 @@ act_cadence = 5
 # stale lane/integration/overflow trees and their build dirs (target/, node_modules, …)
 # have accumulated >200 GB and false-redded GATING gates with 'Disk quota exceeded'
 # mid-`cargo test` — an environment fault misattributed to the patch.
-#   "clean"  (default) — strip lane worktrees of build state (`git clean -fdxq` +
-#            `reset --hard`; the bulk of the footprint) but keep the checkouts warm;
+#   "clean"  (default) — strip lane worktrees of build state (HEAD detached and checked
+#            out again by plumbing, then `git clean -ffdxq`; the bulk of the footprint; a
+#            file that is not HEAD's is named, #1052) but keep the checkouts warm;
 #            remove integration + overflow trees outright (each fold resets its tree to a
 #            freshly fetched ref — the base, or the run's pushed tip — so their reuse value
 #            is nil).
@@ -510,7 +511,8 @@ mode = "{{ leaves_mode }}"
 family = "{{ builder_family }}"
 interactive = false
 # Role prompt: canonical body agents/builder.md. Claude resolves it via the baked
-# `--agent builder`; codex (no agent flag) has it inlined into the prompt.
+# `--agent builder` (the driver hands it .claude/agents/builder.md with `--agents`);
+# codex (no agent flag) has it inlined into the prompt.
 agent = "builder"
 {% if builder_family == "claude" -%}
 argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
@@ -524,6 +526,19 @@ argv = ["codex", "exec", "--sandbox", "workspace-write"]
 {% else -%}
 argv = []
 {% endif %}
+# A claude builder (this leaf, a variant or a rung of family "claude") runs in its Do output
+# directory, never this instance root, under a seed the driver writes there and hands it by
+# flag (`--setting-sources ""`, `--strict-mcp-config`, `--settings`, `--agents`): Claude
+# Code's sandbox on and fail-closed, no MCP server, writes only to the tree it edits, its
+# lane's git dir, the shared object store and its output directory; the bundle and this
+# instance root read-only to it (docs 04, "Where the claude builder runs"). It runs headless:
+# `--agents` is read from a file only under `-p`, so Do refuses one that is `interactive` or
+# has no `-p`. Do refuses its argv if it could undo that seed (an `--add-dir`, `--settings`,
+# `--setting-sources`, `--agents`, `--mcp-config`, `--dangerously-skip-permissions`, an
+# `mcp__…` tool in `--allowedTools`), and refuses to launch it on a host where the sandbox
+# cannot start — `{{ cli_name }} doctor` checks the same rows. On a host that cannot run it,
+# opt out: the builder keeps everything but the sandbox, and every Do says it ran unconfined.
+# sandbox = false
 # Builder escalation ladder (issue #135) — optional. A bundle that fails Check and
 # iterates re-runs the builder; without escalation it re-fails with the same model until
 # you discontinue. Declare stronger backends keyed on the attempt number; do_build picks
@@ -729,7 +744,8 @@ argv = []
 
 # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
 # (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
-# prompt is injected, whether the CLI must run from the harness root, whether it has
+# prompt is injected, whether the CLI finds its config from its cwd (then a Do builder of it
+# is run from the Do output directory, never the harness root), whether it has
 # its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
 # other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
 # and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
@@ -740,8 +756,10 @@ argv = []
 # grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
 # role_injection = "inline"                  # "flag" | "inline" | "none"
 # stream_argv = []                           # flags for a live tool-use stream, if any
-# cwd_discovery = false                      # true ⇒ run from harness root (claude-style)
-# native_guard = false                       # true ⇒ skip the driver's gh PATH shim
+# cwd_discovery = false                      # true ⇒ Do runs it from its output dir, unconfined
+# native_guard = false                       # true ⇒ skip the driver's gh PATH shim, except
+#                                            # for a cwd_discovery Do builder, whose own hook
+#                                            # is not found from its output dir
 #
 # Any leaf may also carry, mapped through its family's profile (explicit argv wins):
 #   agent  = "reviewer"   # role prompt: canonical body is agents/<name>.md. Claude passes
