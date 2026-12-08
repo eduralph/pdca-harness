@@ -159,8 +159,8 @@ plan, or whether this gap stays documented as it is for drive claims.
   record. Every heartbeat is a push. Old claim commits become unreachable and are
   garbage-collected by the forge.
 - A host that sleeps past its lease loses its bundle, and a successor may already have
-  redone the work. That is the price of not leaving a dead host's claim in place, and the
-  fence keeps it from double-publishing.
+  redone the work. That is the price of not leaving a dead host's claim in place. The
+  fence narrows double-publishing but does not yet rule it out (see *Open question*).
 - The `claim.json` format becomes a contract between harness versions running on
   different hosts. Once a second consumer reads it (the issue-selection advisory, the bug
   track), it is promoted to a spec, `flight-claim/v1`, under the proposal and spec process
@@ -170,3 +170,22 @@ plan, or whether this gap stays documented as it is for drive claims.
   guarantees that the data has a place to live.
 - Reversal is cheap while the feature is opt-in: turn the key off and delete
   `refs/pdca/flight/*`.
+
+## Open question
+
+**The fence is a check before the write, not part of the write.** A holder can pass the
+`ls-remote` check, sleep past its lease, and then make the pending push, PR or tracker
+change after a successor has taken the claim over; a rejected heartbeat afterwards cannot
+undo that write. So, as written, §1 does not prevent double-publishing. It only makes it
+unlikely. Before this ADR is accepted it must choose one of:
+
+- **Fence at the write.** Make each remote write itself conditional on the claim, for
+  example by pushing the branch and the claim ref in one atomic push
+  (`git push --atomic --force-with-lease=refs/pdca/flight/<bundle>:<own commit>`), and
+  say how writes that cannot be made atomic with a ref (PR creation, tracker changes)
+  are covered.
+- **Weaken the guarantee.** State that overlapping writes can happen after a lease
+  expiry, and define how the successor detects and reconciles them (a second draft PR for
+  the same bundle, a duplicate `pdca record`).
+
+Raised by the review of the PR that proposed this ADR (#964).
