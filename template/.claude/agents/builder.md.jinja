@@ -13,9 +13,11 @@ hooks:
     - matcher: Bash
       hooks:
         - type: command
-          # Rooted at the project dir, NOT relative: the builder's Bash cwd is the
-          # bundle dir (results/issue_<id>/), so a relative path resolved there,
-          # did not exist, and the failing hook blocked ALL Bash (exit 2).
+          # Rooted at the project dir, NOT relative: a relative path that did not
+          # resolve failed the hook, which blocked ALL Bash (exit 2). The builder's cwd
+          # is its Do output directory ($PDCA_DO_OUTPUT), never the instance root or the
+          # bundle; the driver seeds this guard under that directory, so
+          # $CLAUDE_PROJECT_DIR (that cwd) resolves to the seeded copy.
           command: python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py"
 {% endif %}
 ---

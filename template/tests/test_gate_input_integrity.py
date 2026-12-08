@@ -97,6 +97,20 @@ def _new(name: str, module=worktree):
     return found
 
 
+def _claude_builder_ready(case: unittest.TestCase, root: Path) -> None:
+    """What a claude Do builder needs since #1054: the instance's ``builder.md``, which Do
+    hands it with ``--agents`` and refuses to start it without, and a host its sandbox starts
+    on — faked, as the builder is, so the runner's own host decides no cell here."""
+    agents = root / ".claude" / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "builder.md").write_text(
+        "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+        encoding="utf-8")
+    host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+    host.start()
+    case.addCleanup(host.stop)
+
+
 def _cfg(root: Path, builder: LeafConfig) -> Config:
     return Config(
         root=root,
@@ -164,6 +178,7 @@ class _Lane(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.root = self.tmp / "instance"
         self.root.mkdir()
+        _claude_builder_ready(self, self.root)
         self.primary = self.tmp / "checkout"
         origin = self.tmp / "origin.git"
         _run("git", "init", "-q", "--bare", str(origin))

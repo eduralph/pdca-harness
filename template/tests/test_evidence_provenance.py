@@ -56,6 +56,20 @@ CLASS_I = ["check-gates.json", "check-gates.md", "gate-logs", "check-review.md",
 OWNERS = {"plan", "do", "driver", "check", "signoff"}
 
 
+def _claude_builder_ready(case: unittest.TestCase, root: Path) -> None:
+    """What a claude Do builder needs since #1054: the instance's ``builder.md``, which Do
+    hands it with ``--agents`` and refuses to start it without, and a host its sandbox starts
+    on — faked, as the builder is, so the runner's own host decides no cell here."""
+    agents = root / ".claude" / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "builder.md").write_text(
+        "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+        encoding="utf-8")
+    host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+    host.start()
+    case.addCleanup(host.stop)
+
+
 def _cfg(root: Path, builder: LeafConfig) -> Config:
     return Config(
         root=root,
@@ -70,6 +84,16 @@ def _cfg(root: Path, builder: LeafConfig) -> Config:
         reviewer=LeafConfig(mode="stub", family="codex"),
         base_remote="origin",
     )
+
+
+#: What the driver seeds into a claude builder's output directory before launch (#1054): its
+#: settings, agent and guard under `.claude/`, and its tool cache.
+SEEDED = {".claude", ".pdca-tool-cache"}
+
+
+def _unseeded(listing: list[str] | None) -> list[str] | None:
+    """``listing`` (an output directory's, at launch) without what the driver seeded there."""
+    return None if listing is None else [n for n in listing if n not in SEEDED]
 
 
 def _listing(d: Path) -> set[str]:
@@ -153,6 +177,7 @@ class _Case(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.root = self.tmp / "instance"
         self.root.mkdir()
+        _claude_builder_ready(self, self.root)
         self.primary = self.tmp / "checkout"
         origin = self.tmp / "origin.git"
         sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
@@ -225,18 +250,24 @@ class TheBuilderGetsAnOutputDirectoryOfItsOwn(_Case):
         self._run(fake, via_driver=False)
         out = fake.seen[0]["out"]
         self.assertIsNotNone(out, "the builder was given no $PDCA_DO_OUTPUT")
-        self.assertEqual(fake.seen[0]["fresh"], [], "the output directory was not fresh")
+        self.assertEqual(_unseeded(fake.seen[0]["fresh"]), [],
+                         "the output directory was not fresh")
         for parent in (self.d, self.wt, self.root):
             self.assertFalse(out.resolve().is_relative_to(parent.resolve()),
                              f"the output directory lies inside {parent}")
         self.assertEqual(out.parent.name, f"{self.root.name}.pdca-do")
 
     def test_the_prompt_and_the_retry_notice_name_it_not_the_bundle(self) -> None:
-        fake = _Fake(self.d)
+        # Both asked for while the Do runs, as its retry wrapper asks: once it is over, its
+        # output directory is gone, and with it the claude builder's seed, which a retry is
+        # spawned on only as the driver wrote it (#1054).
+        asked: dict[str, str] = {}
+        fake = _Fake(self.d, after=lambda: asked.update(
+            first=fake.seen[0]["prompt"](1), retry=fake.seen[0]["prompt"](2)))
         self._run(fake, via_driver=False)
         out = fake.seen[0]["out"]
         self.assertIsNotNone(out)
-        first, retry = fake.seen[0]["prompt"](1), fake.seen[0]["prompt"](2)
+        first, retry = asked["first"], asked["retry"]
         self.assertIn(f"output directory {out}", first)
         self.assertIn(f"${OUT_ENV}", first)
         self.assertNotIn(f"Produce, in the bundle directory {self.d}", first)
@@ -258,7 +289,7 @@ class TheBuilderGetsAnOutputDirectoryOfItsOwn(_Case):
         self._run(again, via_driver=False)
         self.assertIsNotNone(again.seen[0]["out"])
         self.assertNotEqual(again.seen[0]["out"], first)
-        self.assertEqual(again.seen[0]["fresh"], [])
+        self.assertEqual(_unseeded(again.seen[0]["fresh"]), [])
 
     def test_the_heartbeat_watches_it(self) -> None:
         fake = _Fake(self.d, stage=False)
@@ -274,8 +305,8 @@ class TheBuilderGetsAnOutputDirectoryOfItsOwn(_Case):
         self.assertTrue(status and "patch.diff ✓" in status[0],
                         f"the heartbeat did not see the output directory: {status}")
 
-    # The grants (codex: bundle + output directory; claude: cwd kept, worktree + output
-    # directory) are checked in test_do_confine.py.
+    # The grants (codex: bundle + output directory; claude: cwd = the output directory,
+    # worktree + what a commit writes of its git dirs) are checked in test_do_confine.py.
 
     def test_the_builder_role_text_names_the_output_directory(self) -> None:
         body = next(TEMPLATE / "agents" / n for n in ("builder.md.jinja", "builder.md")
