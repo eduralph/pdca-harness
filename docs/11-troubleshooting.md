@@ -128,7 +128,9 @@ attempt's PR still in review), `pdca publish <id>` pushes the accepted patch to
 that branch and then fails, every time. That open PR then holds the patch: put
 its URL in the bundle's `publish.json` as `pr_url`, then re-run (or close that
 PR and publish again, for a new one). The line says this whenever the record
-names no PR, or an earlier attempt's PR.
+names no PR, or an earlier attempt's PR. Under `"none"`, `pdca publish <id>`
+puts that PR's URL in the record itself, and does not fail, when that PR is the
+only open PR from the branch's owner into the bundle's base.
 
 When publish would refuse the bundle as it stands, the line says what to do
 first. A `Stacks on` parent archived in `completed/`: the bundle is judged

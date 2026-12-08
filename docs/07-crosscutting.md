@@ -912,9 +912,13 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   The check never asks the host, so a record that names no PR may still be on
   an open PR: one opened by hand, or an earlier attempt's PR still open on the
   same branch, for which `gh pr create` opens no second one. The line says so,
-  and the step then is to put that PR's URL in `publish.json` as `pr_url`. In
-  merge mode, a bundle whose record names no PR, in a wave that is not the
-  last, still stops that wave's merge, and the run exits 1, as before.
+  and the step then is to put that PR's URL in `publish.json` as `pr_url`.
+  Under `"none"`, publish records that PR itself when `gh pr create` fails and
+  one `gh pr list` lookup finds exactly one open PR from the branch's owner
+  into the bundle's base; the hand step stays for every other outcome and in
+  the other modes. In merge mode, a bundle whose record names no PR, in a wave
+  that is not the last, still stops that wave's merge, and the run exits 1, as
+  before.
 
   The check is also what a re-run does with a finished id. The same
   `pdca flow <ids>` checks each id it skips as COMPLETE in the same way (and
