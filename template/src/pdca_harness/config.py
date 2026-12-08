@@ -379,8 +379,8 @@ class Config:
     # branch the next wave builds on — push-only, fork-safe, STOP discipline intact;
     # "merge" (own-repo / CD) instead `gh pr merge`s each wave before the next; "none"
     # (#927) carries nothing: each bundle is built on and opens its draft PR against its own
-    # target base, no line is pushed, and a bundle the run builds may declare no
-    # dependency edge (waves.py). [driver].wave_mode in pdca.toml.
+    # target base, no line is pushed, and a dependent is built only once its prerequisite's
+    # PR has merged into its base (#844, flow.py). [driver].wave_mode in pdca.toml.
     wave_mode: str = "stack"
     # The `gh pr merge` strategy for wave_mode="merge" (issue #wave-model): merge | squash |
     # rebase. Default "merge" (a merge commit — auditable, bisectable). [driver].merge_method.

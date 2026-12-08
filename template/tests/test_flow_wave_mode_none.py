@@ -11,22 +11,24 @@ go to the instance repo, as in a single-bundle run.
 
 Four rules close four families of cases by design:
 
-- A bundle the run builds may declare no dependency edge (`Depends on`, `Depends on
-  (merged)`, `Stacks on`), whatever it names: `pdca flow <ids>` exits 2, the sweep and split
-  adoption hold the bundle, `pdca waves` reports it unschedulable, each with that mode's
-  reason, before any edge is resolved. A named id the run does not build is not read. A field
-  that parses to no id (`none`, `—`, a placeholder, a prose-led value) is no edge.
-- Publish itself refuses a brief that declares an edge, after its texts/T4 steps and before
-  any git step or the `Onto branch` hand-off, through `pdca publish` and the flow alike: an
-  edge the up-front check never saw (an iterate-plan applied mid-run, a hand publish) pushes
+- A dependency edge (`Depends on`, `Depends on (merged)`, `Stacks on`) holds its dependent
+  until the prerequisite's PR has merged into the dependent's base (#844, its own suite,
+  tests/test_flow_wave_mode_none_hold.py). Only an edge no merge could release, one that can
+  never land on that base, is refused: `pdca flow <ids>` exits 2, the sweep and split
+  adoption hold the bundle, `pdca waves` reports it unschedulable, each with that reason,
+  before any edge is resolved. A named id the run does not build is not read. A field that
+  parses to no id (`none`, `—`, a placeholder, a prose-led value) is no edge.
+- Publish itself refuses a brief with such an edge, after its texts/T4 steps and before any
+  git step or the `Onto branch` hand-off, through `pdca publish` and the flow alike: an edge
+  the up-front check never saw (an iterate-plan applied mid-run, a hand publish) pushes
   nothing, and the flow holds the bundle on no PR with that refusal and its way out.
 - The `stack-base` marker is read and judged in one place (`publish.applied_stack_base`, the
   marker a reader builds on; `publish.stack_base_recorded`, whether a marker path exists at
   all, the file never opened). Every reader of a base takes its answer from there; under
   "none" no marker, in any state, moves a base or raises, and none is written or removed.
-  Under "none" only, the no-PR check (#926) also takes a PR on the target an existing marker
-  gives, so a PR a stack-mode run opened against the real base still counts after the switch;
-  in stack and merge mode every reader, that check included, gets what it got before. The
+  Under "none" no `Stacks on` chains either (#844): a PR a stack-mode run opened against the
+  real base is on the bundle's own target, so it still counts after the switch; in stack and
+  merge mode every reader, the no-PR check (#926) included, gets what it got before. The
   check parses the bundle's record once a call.
 - A target base that is a branch another bundle's publish record names is refused at publish
   by the branch name alone, the repository never compared, through `pdca publish` and the
@@ -87,6 +89,10 @@ _NO_PR = "is on no PR against its target"
 _UNPUSHED = "pushed no branch this run"
 #: The words of `flow._publish_bundle`'s line for a publish that returned non-zero.
 _NOT_DONE = "is COMPLETE but publish did not complete"
+#: The first way out of an edge that can never land on its dependent's base (#844).
+_NEVER_WAYS_OUT = "give the prerequisite's brief the dependent's `Repo + branch target`"
+#: Why an edge to a prerequisite that targets `rel` can never land on `main` (#844).
+_OTHER_BASE = "its brief targets rel (org/repo), not main (org/repo), so its PR never merges"
 #: The `Onto branch` PR the `gh pr list` stub reports for `feature/x`.
 ONTO_PR = "https://example.test/org/repo/pull/7"
 #: The base every bundle of these cases targets, as `<base_remote>/<base>`.
@@ -497,10 +503,10 @@ class WaveModeNone(unittest.TestCase):
         return lines[0]
 
     def _assert_edge_refusal(self, text: str, iid: str, field: str, dep: str) -> None:
-        """``text`` gives publish's edge refusal of ``iid``: the bundle, the field and the
-        edge, and "stack" or "merge" as the way out."""
+        """``text`` gives publish's refusal of ``iid`` for an edge that can never land on its
+        base (#844): the bundle, the field and the edge, and the ways out."""
         self.assertIn(f"issue_{iid} declares `{field}: {dep}`: ", text)
-        self.assertIn('wave_mode = "stack" or "merge"', text)
+        self.assertIn(_NEVER_WAYS_OUT, text)
         self.assertIn(f"`pdca signoff {iid} --iterate-do`", text)
 
     # -- (a) independent bundles: a draft PR each against the base, nothing else on origin --
@@ -552,55 +558,49 @@ class WaveModeNone(unittest.TestCase):
                             self.assertIn(mode, str(cm.exception))
                 self.assertEqual(err.getvalue(), "")
 
-    # -- (c) a bundle the run builds may declare no dependency edge -------------------------
+    # -- (c) an edge that can never land on its base refuses the run (#844) -----------------
 
-    def test_c_a_dependency_edge_on_a_bundle_the_run_builds_refuses_it_before_any_build(self):
-        # The prerequisite outside the batch is COMPLETE, active or archived to completed/…
-        self._build(self._plan("P1"))
-        self._build(self._plan("P2"))
+    def test_c_an_edge_that_can_never_land_refuses_the_run_before_any_build(self):
+        # The prerequisite is a bundle of the batch, one outside it COMPLETE, active or
+        # archived to completed/, or a child the named split parent SP offers the run (#590).
+        self._build(self._plan("P1", target="org/repo @ rel"))
+        self._build(self._plan("P2", extra="- **Onto branch:** origin/feature/x\n"))
         (self.cfg.bundle_root / "completed").mkdir()
         shutil.move(str(self.cfg.bundle("P2")), str(self.cfg.bundle_root / "completed"))
         self.assertEqual(state.state(self.cfg.find_bundle("P2")), state.COMPLETE)
-        # …or a child the named split parent SP offers the run (#590), or a bundle that is
-        # neither in the run nor COMPLETE, or no bundle at all.
-        self._split_parent({"K": ""})
-        self._plan("Q")
-        # The ids named, and each edge: (the bundle that declares it, the field, the id).
-        # Every one is refused with none mode's reason and ways out, never with another
-        # check's (finish the prerequisite, add it to the ids, drop one edge of a cycle),
-        # which would leave the edge for the next run to refuse.
+        self._split_parent({"K": "- **Onto branch:** origin/feature/x\n"})
+        self._plan("Q", target="")                            # no usable target
+        onto = "its brief declares `Onto branch: origin/feature/x`"
+        # The ids named, the bundle each declares its edge on, its extra brief lines, the
+        # edge, and why it can never land. Each is refused with that reason and the ways
+        # out, never with another check's (finish the prerequisite, add it to the ids).
         cases = (
-            (["A1", "B1"], [("B1", "Depends on", "A1")]),
-            (["A2", "B2"], [("B2", "Depends on (merged)", "A2")]),
-            (["A3", "B3"], [("B3", "Stacks on", "A3")]),
-            (["B4"], [("B4", "Depends on", "P1")]),
-            (["B5"], [("B5", "Depends on (merged)", "P2")]),
-            (["S5"], [("S5", "Stacks on", "P2")]),        # archived: no active parent either
-            (["SP", "B6"], [("B6", "Depends on", "K")]),  # an offered seed child
-            (["SP", "S6"], [("S6", "Stacks on", "K")]),
-            (["B7"], [("B7", "Depends on", "Q")]),          # PLANNED, not in the run
-            (["S7"], [("S7", "Stacks on", "9999")]),         # no such bundle
-            (["C1", "C2"], [("C1", "Depends on", "C2"), ("C2", "Depends on", "C1")]),  # a cycle
+            (["A1", "B1"], "B1", "", "Depends on: A1", _OTHER_BASE),
+            (["B2"], "B2", "", "Depends on (merged): P1", _OTHER_BASE),
+            (["S2"], "S2", "", "Stacks on: P2", onto),             # archived, `Onto branch`
+            (["SP", "B3"], "B3", "", "Depends on: K", onto),       # an offered seed child
+            (["B4"], "B4", "", "Depends on (merged): Q",
+             "its brief names no usable `Repo + branch target`"),
+            (["B5"], "B5", "- **Onto branch:** origin/feature/x\n", "Stacks on: P0",
+             "the dependent declares `Onto branch: origin/feature/x` itself"),
         )
-        for ids, edges in cases:
+        self._build(self._plan("P0"))
+        for ids, holder, extra, edge, why in cases:
+            field, _, dep = edge.partition(": ")
             for iid in ids:
                 if iid != "SP":
-                    self._plan(iid, extra="".join(f"- **{field}:** {dep}\n"
-                                                  for holder, field, dep in edges
-                                                  if holder == iid))
+                    self._plan(iid, target=f"org/repo @ {'rel' if iid == 'A1' else 'main'}",
+                               extra=f"{extra}- **{field}:** {dep}\n" if iid == holder else "")
             with self.subTest(ids=ids):
                 before = self._origin()
                 self.waves.clear()
                 rc = self._flow(ids)
                 self.assertEqual(rc, 2, self.err)
                 line = self._refusal_line("flow: ")
-                for holder, field, dep in edges:
-                    self.assertIn(f"issue_{holder} declares `{field}: {dep}`", line)
-                self.assertIn('wave_mode = "stack" or "merge"', line)
+                self.assertIn(f"issue_{holder} declares `{edge}`: {why}", line)
                 self.assertIn("refusing to start — no bundle was built", self.err)
-                self.assertIn('Ways out: set [driver] wave_mode = "stack"', self.err)
-                for other in ("neither in this batch", "to this run's ids", "dependency cycle",
-                              "drop one edge of the cycle"):
+                self.assertIn(f"Ways out: {_NEVER_WAYS_OUT}", self.err)
+                for other in ("neither in this batch", "to this run's ids", "dependency cycle"):
                     self.assertNotIn(other, self.err)
                 self.assertEqual(self.waves, [], self.err)            # nothing built
                 self.assertEqual(self.gh_calls, [])
@@ -646,25 +646,22 @@ class WaveModeNone(unittest.TestCase):
         self.assertEqual(self.waves, [["C"]], self.err)
         self._assert_published("C")
 
-    def test_c2_the_sweep_holds_a_bundle_with_a_dependency_edge_and_drives_the_rest(self):
+    def test_c2_the_sweep_holds_an_edge_that_can_never_land_and_drives_the_rest(self):
+        self._build(self._plan("R", target="org/repo @ rel"))   # COMPLETE: not swept
         self._plan("A")
-        self._plan("B", extra="- **Depends on:** A\n")
-        # An edge no other check would let through gets none mode's reason alone too: one
-        # that names no bundle, and two that form a cycle.
-        self._plan("D", extra="- **Depends on:** 9999\n")
+        self._plan("B", extra="- **Depends on:** R\n")
+        # A cycle is held as in every mode, with its own reason.
         self._plan("E", extra="- **Depends on:** F\n")
         self._plan("F", extra="- **Stacks on:** E\n")
         rc = self._flow([], csv="tracker.csv")
-        for iid, edge in (("B", "`Depends on: A`"), ("D", "`Depends on: 9999`"),
-                          ("E", "`Depends on: F`"), ("F", "`Stacks on: E`")):
+        for iid, why in (("B", f"— declares `Depends on: R`: {_OTHER_BASE}"),
+                         ("E", "— dependency cycle"), ("F", "— dependency cycle")):
             held = [x for x in self.err.splitlines()
                     if x.startswith(f"flow: issue_{iid} held this run")]
             self.assertEqual(len(held), 1, (iid, self.err))
-            self.assertIn(f"— declares {edge}: ", held[0])
-            self.assertIn('wave_mode = "stack" or "merge"', held[0])
-            self.assertIn('set [driver] wave_mode = "stack"', held[0])
-            for other in ("unresolved dependency", "dependency cycle", "prerequisite held"):
-                self.assertNotIn(other, held[0])
+            self.assertIn(why, held[0])
+            self.assertEqual(_NEVER_WAYS_OUT in held[0], iid == "B", held[0])
+            self.assertNotIn("unresolved dependency", held[0])
             self.assertEqual(self._state(iid), state.PLANNED, iid)
         self.assertEqual(self.waves, [["A"]], self.err)                 # only A built
         self._assert_published("A")
@@ -673,55 +670,63 @@ class WaveModeNone(unittest.TestCase):
         self.assertEqual(rc, 0, self.err)
 
     def test_c2_a_sweep_that_holds_every_bundle_names_none_mode_s_cause(self):
-        self._plan("D", extra="- **Depends on:** 9999\n")
+        self._build(self._plan("R", target="org/repo @ rel"))
+        self._plan("D", extra="- **Depends on:** R\n")
         self._flow([], csv="tracker.csv")
         self.assertIn("flow: issue_D held this run", self.err)
-        self.assertIn("flow: nothing schedulable — every in-flight bundle is held for a "
-                      'dependency edge, which wave_mode = "none" refuses.', self.err)
+        self.assertIn("flow: nothing schedulable — every in-flight bundle is held on an edge "
+                      "that can never land on its base, or a cycle.", self.err)
         self.assertNotIn("unresolved dependency or a cycle", self.err)
         self.assertEqual(self.waves, [], self.err)
 
-    def test_c2_split_adoption_holds_a_child_with_a_dependency_edge(self):
-        # An adopted child is a bundle the run builds: held, with none mode's reason.
-        self._split_parent({"K1": "", "K2": "- **Depends on:** child-1\n"})
+    def test_c2_split_adoption_holds_a_child_whose_edge_can_never_land(self):
+        # An adopted child is a bundle the run builds: held, with that reason.
+        self._split_parent({"K1": "",
+                            "K2": "- **Onto branch:** origin/feature/x\n"
+                                  "- **Depends on:** child-1\n"})
         rc = self._flow(["SP"])
         held = [x for x in self.err.splitlines() if x.startswith("flow: issue_K2 held this run")]
         self.assertEqual(len(held), 1, self.err)
-        self.assertIn("declares `Depends on: K1`", held[0])
-        self.assertIn('wave_mode = "stack" or "merge"', held[0])
+        self.assertIn("declares `Depends on: K1`: the dependent declares `Onto branch", held[0])
+        self.assertIn(_NEVER_WAYS_OUT, held[0])
         self.assertEqual(self.waves, [["K1"]], self.err)                # K2 never built
         self.assertEqual(self._state("K2"), state.PLANNED)
         self._assert_published("K1")
         self._assert_nothing_folded()
         self.assertEqual(rc, 0, self.err)
 
-    def test_c3_pdca_waves_reports_a_dependency_edge_unschedulable(self):
-        self._plan("A")
+    def test_c3_pdca_waves_reports_an_edge_that_can_never_land_unschedulable(self):
+        self._plan("A", target="org/repo @ rel")
         self._plan("B", extra="- **Stacks on:** A\n")
-        self._plan("C1", extra="- **Depends on:** C2\n")        # a cycle…
+        self._plan("C1", extra="- **Depends on:** C2\n")        # a cycle, as in every mode
         self._plan("C2", extra="- **Depends on:** C1\n")
-        self._plan("D", extra="- **Depends on (merged):** 9999\n")   # …and no such bundle
-        for ids, holder, edge in ((["A", "B"], "B", "`Stacks on: A`"),
-                                  (["C1", "C2"], "C1", "`Depends on: C2`"),
-                                  (["D"], "D", "`Depends on (merged): 9999`"),
-                                  ([], "B", "`Stacks on: A`")):     # no ids: every in-flight
+        for ids, why in ((["A", "B"], f"issue_B declares `Stacks on: A`: {_OTHER_BASE}"),
+                         (["C1", "C2"], "dependency cycle"),
+                         ([], f"issue_B declares `Stacks on: A`: {_OTHER_BASE}")):   # every one
             with self.subTest(ids=ids):
                 rc, out, err = self._waves(ids)
                 self.assertEqual(rc, 1, err)
                 self.assertTrue(err.startswith("unschedulable: "), err)
-                self.assertIn(f"issue_{holder} declares {edge}", err)
-                # The way out is in the message `pdca waves` prints, not only in the remedy.
-                self.assertIn('wave_mode = "stack" or "merge"', err)
-                for other in ("neither in this batch", "dependency cycle"):
-                    self.assertNotIn(other, err)
+                # The reason is in the message `pdca waves` prints, not only in the remedy.
+                self.assertIn(why, err)
+                self.assertNotIn("neither in this batch", err)
                 self.assertEqual(out, "")
+        # An edge that can land, or to no bundle at all, is scheduled: the run judges it at
+        # its wave (#844).
+        self._plan("A2")
+        self._plan("B2", extra="- **Stacks on:** A2\n")
+        self._plan("D", extra="- **Depends on (merged):** 9999\n")
+        rc, out, err = self._waves(["A2", "B2", "D"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("wave 0: A2, D", out)
+        self.assertIn("wave 1: B2", out)
 
-    # -- (c4) publish itself refuses a brief that declares an edge --------------------------
+    # -- (c4) publish itself refuses an edge that can never land ----------------------------
 
-    def test_c4_pdca_publish_refuses_a_brief_with_an_edge_before_any_git_step(self):
+    def test_c4_pdca_publish_refuses_an_edge_that_can_never_land_before_any_git_step(self):
         # (i) The texts are written and pass a real T4 row, so publish's texts/T4 steps run
         # (no publisher leaf) and the refusal comes after them, before any git or gh step.
-        self._build(self._plan("P"))
+        self._build(self._plan("P", target="org/repo @ rel"))
         self.cfg.gates_checks = [_T4_TEXTS]
         for n, field in enumerate(("Depends on", "Depends on (merged)", "Stacks on")):
             iid = f"E{n}"
@@ -736,8 +741,9 @@ class WaveModeNone(unittest.TestCase):
                 self.assertNotIn("no published branch yet", self.publish_err)
 
     def test_c4_an_onto_branch_brief_with_an_edge_is_refused_and_its_pr_left_alone(self):
-        # (ii) The refusal comes before the `Onto branch` hand-off: no commit onto the PR's
-        # branch, not even the `gh pr list` that looks the PR up.
+        # (ii) An edge on an `Onto branch` brief can never land: its work goes onto that PR's
+        # branch. The refusal comes before the `Onto branch` hand-off: no commit onto the
+        # PR's branch, not even the `gh pr list` that looks the PR up.
         old = self.fx._push_from_human({"feature.txt": "feature"}, to="feature/x")
         self._build(self._plan("P"))
         d = self._build(self._plan("OD", extra="- **Onto branch:** origin/feature/x\n"
@@ -752,35 +758,42 @@ class WaveModeNone(unittest.TestCase):
         self._assert_edge_refusal(why, "OD", "Depends on", "P")
         self.assertNotIn("it adds a commit to the open PR", why)
 
-    def test_c4_a_stacks_on_bundle_whose_parent_has_no_branch_is_held_with_the_refusal(self):
-        # The base a `Stacks on` bundle's PR belongs on is not known while no record of its
-        # parent names a branch. Under "none" publishing the parent would not help: publish
-        # refuses the edge first, so the hold gives that refusal and its way out.
+    def test_c4_a_stacks_on_bundle_whose_parent_has_no_branch_is_on_its_own_base(self):
+        # In stack mode the base a `Stacks on` bundle's PR belongs on is not known while no
+        # record of its parent names a branch. Under "none" no `Stacks on` chains (#844): its
+        # base is its own target, so the hold's step is to publish it, and publish opens its
+        # PR against that base.
         self._plan("Q")
         d = self._build(self._plan("S", extra="- **Stacks on:** Q\n"))
         why = flow._no_pr(self.cfg, d)
-        self.assertIn("no publish record of Q names a branch", why)
-        self._assert_edge_refusal(why, "S", "Stacks on", "Q")
-        self.assertEqual(self._publish("S"), 1, self.publish_err)
-        self._assert_edge_refusal(self.publish_err, "S", "Stacks on", "Q")
-        self.assertNotIn("no published branch yet", self.publish_err)
+        self.assertIn("`pdca publish S`", why)
+        for other in ("names a branch", " declares `", "`Stacks on`"):
+            self.assertNotIn(other, why)
         # In stack mode the hold keeps its own step, as before: publish the parent first.
         self.cfg.wave_mode = "stack"
         why = flow._no_pr(self.cfg, d)
         self.assertIn("Publish Q (or restore its publish.json), or drop that `Stacks on`", why)
         self.assertNotIn(" declares `", why)
+        self.cfg.wave_mode = "none"
+        self.assertEqual(self._publish("S"), 0, self.publish_err)
+        self.assertNotIn("no published branch yet", self.publish_err)
+        self.assertEqual(self._pr_bases("S"), ["main"], self.gh_calls)
+        self.assertEqual(flow._no_pr(self.cfg, d), "")
 
-    def test_c4_an_edge_added_mid_run_is_refused_at_publish_and_held_on_no_pr(self):
-        # (iii) B `Conflicts with` A. While B is driven its brief gains an edge (an
-        # iterate-plan the sweep applies at once, then a rebuild in the same wave), which the
-        # check before the run never saw. Publish refuses B, nothing of B reaches the host,
-        # and B is held on no PR with the refusal and its way out.
+    def test_c4_an_edge_added_mid_run_that_can_never_land_is_refused_at_publish(self):
+        # (iii) B `Conflicts with` A. While B is driven its brief gains an edge to R, whose
+        # brief targets another branch (an iterate-plan the sweep applies at once, then a
+        # rebuild in the same wave), which the check before the run never saw. Publish
+        # refuses B, nothing of B reaches the host, and B is held on no PR with the refusal
+        # and its way out. An edge to a prerequisite that could land is not refused at
+        # publish (#1026).
+        self._build(self._plan("R", target="org/repo @ rel"))
         self._plan("A")
         self._plan("B", extra="- **Conflicts with:** A\n")
 
         def gains_an_edge(d: Path) -> None:
             bp = d / "brief.md"
-            bp.write_text(bp.read_text(encoding="utf-8") + "- **Depends on:** A\n",
+            bp.write_text(bp.read_text(encoding="utf-8") + "- **Depends on:** R\n",
                           encoding="utf-8")
 
         self.on_build["B"] = gains_an_edge
@@ -793,11 +806,12 @@ class WaveModeNone(unittest.TestCase):
         self.assertEqual([p[-1] for p in self.pushes], [branches["A"]], self.pushes)
         self.assertEqual(set(self._origin()), {"main", branches["A"]}, self.err)
         first = self._hold_line("B")
-        self._assert_edge_refusal(first, "B", "Depends on", "A")
+        self._assert_edge_refusal(first, "B", "Depends on", "R")
         self.assertNotIn("Publish it with `pdca publish B`, then re-run", first)
         # The flow's own line for the publish that did not complete gives it too.
         self.assertIn(f"issue_B {_NOT_DONE} (rc 1) — NOT published; `pdca publish B` refuses "
-                      "it as it stands: issue_B declares `Depends on: A`: ", self.err)
+                      f"it as it stands: issue_B declares `Depends on: R`: {_OTHER_BASE}",
+                      self.err)
         refusal = first[first.index("issue_B declares"):]
         # (iv) The same command again: still held, with the same refusal, nothing written.
         rc = self._flow(["A", "B"])
@@ -865,19 +879,16 @@ class WaveModeNone(unittest.TestCase):
         with self.assertRaises(integrate.IntegrationError):
             integrate._member_cut_point(self.cfg, self.fx.primary, dl, dl, published, head)
 
-    def test_d_the_no_pr_check_reads_the_marker_only_through_the_recorded_part(self):
-        # (ii) A stack-mode run opened K2's PR against the real base. Under "none" it counts
-        # because a marker path exists; with part (2) replaced with "no" it stops counting, so
-        # the check reads the marker nowhere else.
+    def test_d_the_no_pr_check_judges_a_stacks_on_bundle_on_its_own_base_under_none(self):
+        # (ii) A stack-mode run opened K2's PR against the real base. Under "none" no `Stacks
+        # on` chains (#844), so that base is K2's own target: the PR counts, and still counts
+        # with part (2) of the marker decision replaced with "no" (no marker path).
         self._stacked_children()
         self.cfg.wave_mode = "none"
         d = self.cfg.bundle("K2")
         self.assertEqual(flow._no_pr(self.cfg, d), "")
         with mock.patch.object(publish, "stack_base_recorded", lambda d: False, create=True):
-            why = flow._no_pr(self.cfg, d)
-        parent = self._record("K1")["branch"]
-        self.assertIn(f"is for org/repo @ main, but its brief now targets org/repo @ {parent}",
-                      why)
+            self.assertEqual(flow._no_pr(self.cfg, d), "")
 
     def test_d_the_marker_decision_over_every_mode_and_marker_state(self):
         # (iii) The decision itself, and the readers that take it, over every mode and every
@@ -936,7 +947,9 @@ class WaveModeNone(unittest.TestCase):
                     if branch and not raises:
                         want_plain = ("origin", tip_cell if mode == "stack" and tip_cell
                                       else f"origin/{branch}")
-                    want_stacks = (("new-pr", "org/repo", "main") if branch and not raises
+                    # Under "none" no `Stacks on` chains (#844): its own base.
+                    want_stacks = (("new-pr", "org/repo", "main")
+                                   if mode == "none" or (branch and not raises)
                                    else ("stacked-pr", "org/repo", "fix/PA-fix"))
                     if raises:
                         for reader in (lambda: publish._stack_base_branch(self.cfg, plain),
@@ -949,16 +962,16 @@ class WaveModeNone(unittest.TestCase):
                                          branch or None)
                         self.assertEqual(publish.cut_base(self.cfg, plain), want_plain)
                         self.assertEqual(publish.pr_target(self.cfg, stacks), want_stacks)
-                    if mode == "none":     # the `Stacks on` fallback, unchanged (844's)
-                        self.assertEqual(publish._stack_base_branch(self.cfg, stacks),
-                                         "fix/PA-fix")
-                        self.assertEqual(self._readers(plain),
-                                         (PLAIN, ("UNSET", "UNSET", PLAIN), PLAIN))
+                    if mode == "none":     # no `Stacks on` fallback either (#844)
+                        self.assertIsNone(publish._stack_base_branch(self.cfg, stacks))
+                        for d in (plain, stacks):
+                            self.assertEqual(self._readers(d),
+                                             (PLAIN, ("UNSET", "UNSET", PLAIN), PLAIN))
                         self.assertEqual(self._verify_bases(ontob),
                                          ("origin/feature/x", "UNSET", "UNSET"))
                     # The no-PR check's second target, which never raises on the marker.
                     self.assertEqual(publish.pr_target(self.cfg, stacks, recorded=True),
-                                     ("new-pr", "org/repo", "main") if rec_cell
+                                     ("new-pr", "org/repo", "main") if rec_cell or mode == "none"
                                      else ("stacked-pr", "org/repo", "fix/PA-fix"))
                     # A reader the fold leaves unread is still unread: no raise in any cell.
                     self.assertEqual(publish.pr_target(self.cfg, plain),
@@ -1022,7 +1035,7 @@ class WaveModeNone(unittest.TestCase):
         # marker gives as publish applies it, as on the fold. With an empty marker that is the
         # parent's branch, so a record on the real base is held as on another target; with an
         # undecodable one the target cannot be read, so the bundle cannot be checked. Under
-        # "none" both markers let that record count (the second target, "none" only).
+        # "none" that record counts whatever the marker: no `Stacks on` chains there (#844).
         self.cfg.wave_mode = "stack"
         self._build(self._plan("P"))
         self.assertEqual(self._publish("P"), 0, self.publish_err)
@@ -1078,8 +1091,7 @@ class WaveModeNone(unittest.TestCase):
         # (iv) Re-run under "none", the run checks both finished children (#926). K2's PR
         # holds its accepted patch and is on the base an existing marker gives, so neither
         # is held, whatever that marker holds, and nothing is written to the host: a hold
-        # there would send the operator to a publish that moves that PR's branch and opens a
-        # second PR against K1's branch.
+        # there would send the operator to a publish that moves that PR's branch.
         rec = self._stacked_children()
         before = self._origin()
         d = self.cfg.bundle("K2")

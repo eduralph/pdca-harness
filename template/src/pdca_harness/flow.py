@@ -1083,10 +1083,11 @@ def _publish_bundle(cfg: Config, d: Path, *, by: str, today: str,
         texts_prevalidated=texts_prevalidated))
     if rc not in (0, None):  # None ⇒ _isolate already logged an exception
         iid = d.name.removeprefix("issue_")
-        # A bundle none mode refuses (#927: an edge on its brief, or a target base another
-        # bundle's record names) is refused again by a bare re-run, so the line gives the
-        # refusal itself, with its way out: publish printed nothing of it when an earlier step
-        # of publish (its texts) stopped it first. The run's no-PR hold repeats it.
+        # A bundle none mode refuses (an edge that can never land on its base, #844, or a
+        # target base another bundle's record names, #927) is refused again by a bare re-run,
+        # so the line gives the refusal itself, with its way out: publish printed nothing of it
+        # when an earlier step of publish (its texts) stopped it first. The run's no-PR hold
+        # repeats it.
         try:
             refusal = publish.none_base_refusal(cfg, d)
         except Exception:  # noqa: BLE001 — the line's wording never fails the run
@@ -1126,7 +1127,10 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
               merge_notes: Mapping[tuple[str, str, str], str] | None = None,
               merge_busy: Collection[tuple[str, str, str]] = frozenset(),
               noted: set[str] | None = None,
-              rerun: integrate.Rerun | None = None
+              rerun: integrate.Rerun | None = None,
+              unmerged_holds: dict[str, list[str]] | None = None,
+              accepted_now: Collection[str] = frozenset(),
+              pushed: Collection[str] = frozenset()
               ) -> list[Path]:
     """Drop a wave bundle whose declared prerequisite isn't ready to build on top of.
 
@@ -1235,8 +1239,21 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
     from the base as fetched, so the line is not read (#729): the base as this check
     fetches it, failing closed, must have the merge (:func:`_base_lacks_merge`), since Do
     and Check refresh it only best-effort. Else d is held, named on ONE stderr line. A
-    target with no line (or no recorded tip: a dry-run) is judged as before."""
+    target with no line (or no recorded tip: a dry-run) is judged as before.
+
+    Under ``[driver].wave_mode = "none"`` (#844) no line exists, and every prerequisite, in
+    the batch or out of it and whichever field names it, is judged by :func:`_none_prereqs`
+    instead of all of the above, once, before d is built: d is built only once each one's
+    accepted work has merged into d's own target base and the base as fetched has it, and each
+    prerequisite that stops it gets its own stderr line. ``unmerged_holds`` is the run's
+    ``"unmerged"`` holds (bundle name → the prerequisites it waits for): d joins it when every
+    cause that stops it is a wait for a merge, so the run exits 3, and an in-batch
+    prerequisite in it holds its own dependents the same way, down a chain. Any other cause
+    leaves d out of it, so the run exits 1. A prerequisite this run accepted
+    (``accepted_now``) is judged with ``pushed``, the bundles whose publish pushed this run,
+    as the no-PR check judges it at the end of the run (:func:`_no_pr`)."""
     asked = set(requested) if requested is not None else set(batch_names)
+    none_mode = cfg.wave_mode == "none"
     rerun = rerun if rerun is not None else integrate.Rerun(sorted(asked))
     in_merge_mode = merge_notes is not None
     unpushed_set = set(unpushed)
@@ -1274,7 +1291,16 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
         judged = False                           # … d is on a line now, and it was (#912)
         older: list[tuple[str, str]] = []  # … not those: their PR is another patch's (#865)
         busy: list[str] = []       # could not be claimed before wave 0, so not judged (#839)
-        for dep in deps:
+        # None mode (#844): every prerequisite is judged by `_none_prereqs`, not by this loop.
+        hold_lines: list[str] = []  # … a line each: a wait for a merge, d held "unmerged"
+        fail_lines: list[str] = []  # … a line each: a failure, d not built and not held
+        held_on: list[str] = []     # … the prerequisites the waits are for
+        if none_mode and deps:
+            hold_lines, fail_lines, unmet, held_on = _none_prereqs(
+                cfg, d, deps, merged_deps, repo, base, judge=hold_unmerged,
+                unmerged_holds=unmerged_holds or {}, views=views, lacks=lacks, noted=noted,
+                accepted_now=accepted_now, pushed=pushed)
+        for dep in ([] if none_mode else deps):
             p = cfg.find_bundle(dep)
             out_of_batch = p.name not in batch_names
             if state.state(p) != state.COMPLETE:  # archived prereq too (#171)
@@ -1464,6 +1490,8 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
                   f"{d.name} would be built from, {has} that merge; not built on a base "
                   f"missing them. To build it, make sure {repo}'s checkout can fetch "
                   f"{cfg.base_remote}, then re-run.", file=sys.stderr)
+        for msg in hold_lines + fail_lines:
+            print(msg, file=sys.stderr)
         if unmet:
             print(f"flow: {d.name} skipped — prerequisite(s) not ready "
                   f"({', '.join(unmet)}); not built on a base missing them.", file=sys.stderr)
@@ -1497,11 +1525,173 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
                   f"no line or base of this run holds that work; not built on a base missing "
                   f"it. To build it, wait until {p} is built, once what its hold line names is "
                   f"fixed, and its PR merges{into}, then re-run.", file=sys.stderr)
-        if (not unmet and not unmerged and not older and not busy and not squashed
-                and not off_line and not off_base and not partners and not clashed
-                and not unbuilt_partners):
+        others = (unmet or unmerged or older or busy or squashed or off_line or off_base
+                  or partners or clashed or unbuilt_partners or fail_lines)
+        if not others and not hold_lines:
             runnable.append(d)
+            if unmerged_holds:
+                unmerged_holds.pop(d.name, None)   # judged again, and released this time
+        elif hold_lines and not others and unmerged_holds is not None:
+            unmerged_holds[d.name] = held_on   # every cause is a wait for a merge (#844)
     return runnable
+
+
+def _none_prereqs(cfg: Config, d: Path, deps: list[str], merged_deps: Collection[str],
+                  repo: str, base: str, *, judge: bool,
+                  unmerged_holds: Mapping[str, list[str]], views: dict[str, Path | str],
+                  lacks: dict[tuple[str, str, str], tuple[str, bool] | None],
+                  noted: set[str] | None, accepted_now: Collection[str] = frozenset(),
+                  pushed: Collection[str] = frozenset()
+                  ) -> tuple[list[str], list[str], list[str], list[str]]:
+    """What stops bundle ``d`` from being built under ``[driver].wave_mode = "none"`` (#844),
+    one entry per prerequisite in ``deps``, whichever field names it (``merged_deps``: those
+    ``Depends on (merged)`` names) and whether the run builds it or not: ``(waits, fails,
+    unmet, waits_on)``. ``waits`` and ``fails`` are stderr lines, ``unmet`` the ids
+    :func:`_runnable` names "not ready", ``waits_on`` the prerequisites the waits are for.
+    Judged once, before ``d`` is built, from the briefs and records as they stand then. That
+    mode carries nothing between bundles: ``d`` is built from ``<base_remote>/<base>``
+    (``repo`` @ ``base``, its own target; ``("", "")``: none usable), and a prerequisite
+    releases it once that base holds its accepted work:
+
+    - it is COMPLETE and ships nothing (``merged.has_patch`` False, a close/no-fix), or its
+      brief names no usable target and the edge is not ``Depends on (merged)``: nothing of it
+      can reach the base;
+    - else its record passes the no-PR check (:func:`_no_pr`, #926, the one record test: a PR
+      on record for the patch it holds now, on the target its brief gives now, which the
+      run's refusal of an edge that can never land made ``d``'s base, ``waves.never_land``; a
+      record with no patch digest is trusted, with that check's one note); the PR it names
+      reads MERGED (``merged.pr_state``, so a PR that cannot be read is told apart from an
+      open one); and ``<base_remote>/<base>`` as fetched has its merge commit or its head
+      (:func:`_base_lacks_merge`), so a merge, squash or rebase merge all release.
+
+    A ``d`` with no usable target of its own (publish skips it) keeps the answer it has in
+    every mode (#186, #647): a plain ``Depends on`` or ``Stacks on`` prerequisite releases it
+    once COMPLETE, a ``Depends on (merged)`` one once its PR merged into any branch
+    (``merged.merged_into``), else it is not ready; no base is checked.
+
+    A wait (``d`` held ``"unmerged"`` when every cause is one): the PR is open; it is closed
+    (merge mode's way out, :func:`_merge_way_out`: reopen it and merge it, or land the work and
+    drop the edge); it merged but the fetched base is known not to have it; or the
+    prerequisite is in ``unmerged_holds`` itself, held so by this run, so a hold passes down a
+    chain. A failure (``d`` not built and not held, the run exits 1): no record of its
+    accepted work for that base, so publish it first, or record the PR it merged through, or
+    drop the edge; a ``patch.diff``, bundle or brief that cannot be read; a PR state that
+    cannot be read, or is none this knows; a base that could not be checked. A prerequisite
+    not COMPLETE for any other reason (its build failed, it was not accepted, the run stopped,
+    a failure cause left it PLANNED), or with no bundle, is ``unmet``. Fail-closed: no other
+    state releases ``d``. A prerequisite this run accepted (``accepted_now``) is judged with
+    ``pushed``, as :func:`_no_pr` judges it at the end of the run. ``judge`` False (a dry run
+    or ``--no-publish``) asks no host and holds nothing: a COMPLETE prerequisite is ready.
+    ``views`` and ``lacks`` are :func:`_runnable`'s caches; ``noted`` the run's no-digest
+    notes."""
+    waits: list[str] = []
+    fails: list[str] = []
+    unmet: list[str] = []
+    waits_on: list[str] = []
+    into = f"{base} ({repo})"
+    ref = f"{cfg.base_remote}/{base}"
+
+    def hold(p: Path, cause: str, todo: str) -> None:
+        waits_on.append(p.name)
+        waits.append(f"flow: {d.name} held — prerequisite {p.name}{cause}; not built on a base "
+                     f"missing it. To build it, {todo}, then re-run.")
+
+    def fail(p: Path, cause: str, todo: str = "Fix that") -> None:
+        fails.append(f"flow: {d.name} not built — prerequisite {p.name}{cause}; this is not a "
+                     f"hold. {todo}, then re-run.")
+
+    for dep in dict.fromkeys(deps):
+        p = cfg.find_bundle(dep)
+        iid = p.name.removeprefix("issue_")
+        try:
+            complete = state.state(p) == state.COMPLETE
+        except (OSError, ValueError) as exc:   # ValueError covers a bad decode
+            fail(p, f"'s bundle cannot be read ({type(exc).__name__}: {exc}), so whether it is "
+                    f"COMPLETE is not known")
+            continue
+        if not complete:
+            if p.name in unmerged_holds:     # held so this run: the hold passes down a chain
+                hold(p, f" is not built: this run held it until "
+                        f"{', '.join(unmerged_holds[p.name])} merges into its base (its line "
+                        f"above)", f"do what that line says, and once {p.name} is built and its "
+                        f"work has merged into {base}")
+            else:
+                unmet.append(dep)
+            continue
+        if not judge:
+            continue       # a dry run asks no host and holds nothing
+        if not (repo and base):    # no target of d's own: #186's answer, any merge counts
+            if dep in merged_deps and not merged.merged_into(cfg, dep, "", ""):
+                unmet.append(dep)
+            continue
+        ships = merged.has_patch(p)
+        if ships is False:
+            continue       # a close/no-fix merged nothing, and needs nothing merged
+        if ships is None:
+            fail(p, "'s patch.diff cannot be read, so whether it ships work is not known, and "
+                    "it is not taken as a close/no-fix", "Restore that file")
+            continue
+        own = _own_target(p)
+        if own is None:
+            fail(p, " has no brief.md that can be read, so the base its work lands on cannot be "
+                    "judged", "Restore it")
+            continue
+        if not all(own):
+            if dep in merged_deps:
+                fail(p, f" names no usable `Repo + branch target`, so publish opens it no PR and "
+                        f"it never merges into {into}",
+                     f"Give it that target, or drop the edge from {d.name}'s brief")
+            continue       # nothing of it can reach the base: ready
+        # The one record test (#926), on the target p's brief gives, which is d's (above).
+        why = _no_pr(cfg, p, pushed=pushed if p.name in accepted_now else None, noted=noted)
+        # The URL that "" judged, read again. With p COMPLETE, shipping and targeted, _no_pr
+        # returns "" only for a record that names a PR, so the check below fires only when the
+        # record changed between the two reads (#1026's case): a fail-closed backstop.
+        rec = publish._publish_record(p) if not why else None
+        url = rec.get("pr_url") if isinstance(rec, dict) else None
+        if not why and not (isinstance(url, str) and url):
+            why = f"its publish record names no PR. Publish it with `pdca publish {iid}`."
+        if why:
+            # The second way out edits the record by hand. A patch digest in it is of what an
+            # earlier publish pushed, not of the PR now named: one of another patch fails
+            # _no_pr's digest test (`merged.for_this_patch`) whatever the URL, so the step
+            # deletes it too, and a record with none is trusted with _no_pr's one note.
+            fail(p, f" has no PR on record that holds its accepted work for {into}, so publish "
+                    f"it first: {why} If that work already merged into {base} through a PR its "
+                    f"record does not name, put that PR's URL in {p / 'publish.json'}'s "
+                    f"`pr_url`, with `base` {base}, and delete any `{merged.PATCH_DIGEST}` or "
+                    f"`{merged.MARKED_PATCH}` it has: each is a digest of what an earlier publish "
+                    f"pushed, and one of another patch fails this check",
+                 f"Or drop the edge to {iid} from {d.name}'s brief once the work is on {base}")
+            continue
+        pr = merged.pr_state(str(url))
+        st = pr[0] if pr is not None else None
+        if st == "OPEN":
+            hold(p, f" is not merged into {into}: its PR ({url}) is open",
+                 f"merge that PR into {base}")
+        elif st == "CLOSED":
+            hold(p, f" is not merged into {into}: its PR ({url}) is closed",
+                 f"reopen it and merge it by hand, or get its work onto {base} and remove the "
+                 f"edge to {iid} from {d.name}'s brief")
+        elif st is None:
+            fail(p, f"'s PR ({url}) state could not be read (`gh pr view` failed, or gave output "
+                    f"that cannot be parsed), so whether it merged into {into} is not known")
+        elif st != "MERGED":
+            fail(p, f"'s PR ({url}) reads {st!r}, a state this run does not know, so whether it "
+                    f"merged into {into} is not known", "Wait until it reads MERGED")
+        else:
+            key = (p.name, repo, ref)
+            if key not in lacks:
+                lacks[key] = _base_lacks_merge(cfg, dep, repo, base, views)
+            lack = lacks[key]
+            if lack is not None and lack[1]:
+                hold(p, f"'s PR ({url}) merged into {into}, but {ref} as fetched here, which "
+                        f"{d.name} would be built from, does not have that merge ({lack[0]})",
+                     f"wait until {ref} has it")
+            elif lack is not None:
+                fail(p, f"'s PR ({url}) merged into {into}, but whether {ref}, which {d.name} "
+                        f"would be built from, has that merge could not be checked: {lack[0]}")
+    return waits, fails, unmet, waits_on
 
 
 def _released(cfg: Config, dep: str, repo: str, base: str, noted: set[str] | None) -> bool:
@@ -2918,6 +3108,12 @@ def _terminal_hint(d: Path, s: str, *, no_pr: bool = False) -> str:
 #: target (#926, :func:`_no_pr`). ``cli._results_rc`` reads it as a hold: exit 3.
 NO_PR_HOLD = "no-pr"
 
+#: The ``holds`` reason of a bundle held before it was built, under ``[driver].wave_mode =
+#: "none"``, because a prerequisite's accepted work has not merged into its base (#844,
+#: :func:`_none_prereqs`). ``cli._results_rc`` reads it as held before it was built, like
+#: ``"base"``: exit 3, not a failure, though the bundle is not COMPLETE.
+UNMERGED_HOLD = "unmerged"
+
 
 @dataclasses.dataclass
 class _NoPrCheck:
@@ -2938,17 +3134,17 @@ def _publish_cmd(cfg: Config, d: Path, target: tuple[str, str, str | None]) -> s
     what publish needs first where the files show it would refuse ``d`` as it stands, in the
     order publish refuses:
 
-    - none mode's refusals (#927, ``publish.none_base_refusal``), its text alone, with its way
-      out: a brief that declares a dependency edge, which publish refuses before any other
-      step, an ``Onto branch`` brief's included; else a target base that is a branch another
-      bundle's record names, which only a brief with no edge reaches, so one with no ``Stacks
-      on`` and no ``Onto branch`` either.
+    - none mode's refusals (``publish.none_base_refusal``), its text alone, with its way out:
+      a brief with an edge that can never land on its base (#844), which publish refuses
+      before any other step, an ``Onto branch`` brief's included; else a target base that is
+      a branch another bundle's record names (#927), which no ``Onto branch`` brief reaches.
     - a hand-declared ``Stacks on`` parent with no branch publish can chain onto
       (``publish._stack_base_branch``, the reader publish's refusal uses): one archived to
       ``completed/``, as publish reads an active parent only (``publish._stacks_on_branch``,
       as the scheduler takes no archived ``Stacks on`` parent, ``waves.check_dep_graph``),
       though the check judges ``d``'s PR against the branch that parent published
-      (``publish.pr_target``); or one whose record names no branch at all.
+      (``publish.pr_target``); or one whose record names no branch at all. Never under none
+      mode, where no ``Stacks on`` chains (``publish._stack_parents``, #844).
     - merge mode's base guard (#411, ``publish.merge_base_refusal``), which opens no PR
       against a branch another bundle produced: a ``Stacks on`` parent's, a recorded stack
       base, or a target base another bundle published.
@@ -2969,7 +3165,7 @@ def _publish_cmd(cfg: Config, d: Path, target: tuple[str, str, str | None]) -> s
             return (f"{cmd} (it adds a commit to the open PR whose head is "
                     f"{onto[1] if onto else base}, and refuses while none is: open that PR "
                     f"first, or drop the `Onto branch` from the brief for a PR of its own)")
-        parents = brief.stacks_on(d / "brief.md")
+        parents = publish._stack_parents(cfg, d)
         unchained = bool(parents) and not publish._stack_base_branch(cfg, d)
         archived = unchained and bool(publish._stacks_on_branch(cfg, d, archived=True))
         refusal = publish.merge_base_refusal(cfg, d)
@@ -3012,26 +3208,30 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
     when ``noted`` is the run's set (:class:`_NoPrCheck`). That is the one exception.
     Fail-closed: a brief, record or ``patch.diff`` that cannot be read is held, and so is a
     hand-declared ``Stacks on`` whose parent has no branch on record, since the base its PR
-    belongs on is then not known.
+    belongs on is then not known (never under ``[driver].wave_mode = "none"``, where no
+    ``Stacks on`` chains and the target is the brief's own base, #844).
 
     Under ``[driver].wave_mode = "none"`` only (#927), a record is also on target when it is
     for the target an existing ``stack-base`` marker path gives (``publish.pr_target``'s
-    ``recorded``, the check's one read of the marker in that mode): no marker moves a base
-    there, yet a PR an earlier stack-mode run opened against the real base for a bundle it
-    stacked holds its patch. In stack and merge mode the one target is the marker's as publish
-    applies it. The record is parsed once a call, and every part of the check (the PR, both
-    targets, the patch digest) judges that one snapshot.
+    ``recorded``, the check's one read of the marker in that mode); since #844 that is the
+    same target, the brief's own base. In stack and merge mode the one target is the marker's
+    as publish applies it. The record is parsed once a call, and every part of the check (the
+    PR, both targets, the patch digest) judges that one snapshot. Under none mode this is also
+    the record test a dependent's prerequisite must pass before the dependent is built
+    (:func:`_none_prereqs`).
 
     The step a hold gives is ``pdca publish <id>``, with what publish needs first where the
     files show it would refuse ``d`` as it stands (:func:`_publish_cmd`), or none, for a
-    parent with no branch, which publish refuses (under none mode, the edge refusal publish
-    gives first). A record that names no PR may still be on
+    parent with no branch, which publish refuses. A record that names no PR may still be on
     one this check cannot see (it never asks the host): a PR opened by hand, or an earlier
     attempt's PR still open on the same branch, for which ``gh pr create`` opens no second
     one. Its line says so, and that the step then is to put that PR's URL in the record's
-    ``pr_url``. A refusal only the host, the target checkout or a gate can show (T4, host
-    CI, a line tip a later run replaced, a patch that no longer applies) is publish's own
-    line to name."""
+    ``pr_url``. Under none mode a PR a stack-mode publish chained onto a ``Stacks on`` parent's
+    branch is on no target (none chains, #844): its line warns that the step moves that PR's
+    branch and opens a second PR while it is open, and says to close or retarget it first
+    (``publish.stacked_pr_warning``, which :func:`publish.publish` prints too). A refusal only
+    the host, the target checkout or a gate can show (T4, host CI, a line tip a later run
+    replaced, a patch that no longer applies) is publish's own line to name."""
     iid = d.name.removeprefix("issue_")
     try:
         if state.state(d) != state.COMPLETE:
@@ -3043,11 +3243,11 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
         # The record, parsed once (#927): every part of the check below judges this one
         # snapshot, so a record replaced while the check runs cannot answer two parts apart.
         rec = publish._publish_record(d)
-        # Under "none" alone, the target an existing marker path gives (#927): no marker moves
-        # a base there, so a `Stacks on` bundle's PR belongs on its parent's branch, yet the
-        # one an earlier stack-mode run opened against the real base (#593) holds its patch as
-        # well. A record on that target is judged against it. Stack and merge mode take the one
-        # target, the marker's as publish applies it.
+        # Under "none" alone, the target an existing marker path gives (#927), and a record on
+        # it is judged against it. Since #844 that is the brief's own base, the same as the
+        # target above (no `Stacks on` chains there), so this block changes nothing in that
+        # mode; it stays as #927 wrote it. Stack and merge mode take the one target, the
+        # marker's as publish applies it.
         if cfg.wave_mode == "none" and isinstance(rec, dict):
             other = publish.pr_target(cfg, d, recorded=True)
             if other is not None and other != target and publish.on_pr_target(rec, other):
@@ -3067,8 +3267,6 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
     if base is None:
         lost = (f"its brief stacks it on {parent} (`Stacks on`), but no publish record of "
                 f"{parent} names a branch, so the base its PR belongs on is not known")
-        if cfg.wave_mode == "none":   # publish refuses the edge first (#927), its way out
-            return f"{lost}. {step()}"
         return (f"{lost}, and publish refuses it. Publish {parent} (or restore its "
                 f"publish.json), or drop that `Stacks on` from the brief, then re-run.")
     if pushed is not None and d.name not in pushed:
@@ -3096,9 +3294,12 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
     if not publish.on_pr_target(rec, target):
         where = {"stacked": " (its `Onto branch`)",
                  "stacked-pr": " (the branch its `Stacks on` parent published)"}.get(kind, "")
+        # Under "none", a PR stack mode chained onto a `Stacks on` parent's branch: what the step
+        # does to it while it is open, from this one snapshot of the record (#844).
+        moved = publish.stacked_pr_warning(cfg, d, rec)
         return (f"its PR ({url}) is for {rec.get('repo', repo) or '?'} @ "
                 f"{rec.get('base') or '?'}, but its brief now targets {repo} @ {base}{where}. "
-                f"{step()}")
+                f"{step()}" + (f" {moved}" if moved else ""))
     fits = merged.for_this_patch(d, rec)
     if fits is False:
         if kind == "stacked":
@@ -4191,9 +4392,11 @@ def _drive_and_act(
     merges (the harness never merges). Act runs **once** across the batch at the end.
     In ``none`` mode (#927) nothing is folded, merged or carried, and no bundle's
     ``stack-base`` marker is written or removed: each accepted bundle gets a draft PR against
-    its own target base, the waves only order the builds (``Conflicts with``), and a bundle
-    the run builds may declare no dependency edge (``waves.none_edges``: refused up front,
-    held at an adoption).
+    its own target base, and the waves only order the builds. A dependent is built only once
+    its prerequisite's accepted work has merged into its own base, judged before each wave
+    (:func:`_runnable`, #844): until then it is held, and the human merges, then re-runs. An
+    edge that can never land on its base is refused up front (``waves.never_land``), held at
+    an adoption.
 
     The drive set is no longer frozen (#469): a bundle that reaches
     ``close-disposition = split`` while this run is driving it hands its children back to
@@ -4246,7 +4449,11 @@ def _drive_and_act(
     that refusal, or a branch changed after its accept.
     ``"base"`` (#738) for one held before it was built, because its own base could not be
     built (:func:`_bundle_bases`): not driven this run — PLANNED in the map, for one not
-    built yet — and named on stderr with the cause and the fix.
+    built yet — and named on stderr with the cause and the fix. ``"unmerged"`` (#844,
+    :data:`UNMERGED_HOLD`), in none mode only, for one held before it was built because a
+    prerequisite's accepted work has not merged into its base, every cause a wait for a merge
+    (:func:`_runnable`): not driven this run, left as it was, and named on stderr, one line
+    per prerequisite, with the merge to make.
     ``"no-pr"`` (#926, :func:`_no_pr`) for an accepted bundle whose accepted patch is on no
     PR against its target, judged at the end of the run for each bundle it accepted (with
     the run's ``pushed`` set), in any wave mode, and for each COMPLETE split child an
@@ -4428,6 +4635,12 @@ def _drive_and_act(
     # base refused as rewritten is judged there too (#695 wins: still carried at the end of
     # the run, it fails the run). Only a broken shared worktree stops the loop at a base.
     held_base: set[str] = set()
+    # None mode (#844): each bundle `_runnable` held before it was built because a
+    # prerequisite's accepted work has not merged into its base, every cause a wait for that
+    # merge → the prerequisites it waits for. Read again by each later wave's `_runnable`, so a
+    # bundle whose in-batch prerequisite is held here is held too, down a chain. None in the
+    # other modes, which judge no prerequisite this way.
+    unmerged_holds: dict[str, list[str]] | None = {} if cfg.wave_mode == "none" else None
     for k, wave in enumerate(wave_list):
         # What each bundle of the wave is built on (#727), asked once: `_bundle_bases` points
         # it there below, and `_runnable` judges a merged prerequisite on the run's line for
@@ -4455,7 +4668,9 @@ def _drive_and_act(
                              # and the bundles cut from it (#729).
                              lines={tgt: (branch, folded_tips.get(tgt))
                                     for tgt, branch in integ.items()},
-                             on_line=on_line, unbuilt=held_base, noted=noted, rerun=rerun)
+                             on_line=on_line, unbuilt=held_base, noted=noted, rerun=rerun,
+                             unmerged_holds=unmerged_holds,
+                             accepted_now={d.name for d in accepted}, pushed=pushed)
         if not runnable:
             continue
         # The pool, read off the schedule as it stands NOW — so a splice below has already
@@ -4739,6 +4954,8 @@ def _drive_and_act(
         _no_pr_holds(holds, no_pr)
         holds.update({n.replace("issue_", ""): "conflict" for n in held_conflict})
         holds.update({n.replace("issue_", ""): "base" for n in sorted(held_base)})
+        holds.update({n.replace("issue_", ""): UNMERGED_HOLD
+                      for n in sorted(unmerged_holds or {})})
         holds.update({n.replace("issue_", ""): why for n, why in late.items()})
     return results
 
@@ -4906,8 +5123,9 @@ def flow_batch(
             for name in held:
                 claims.release(cfg.bundle_root / name)
         if not bundles:
-            # None mode holds a bundle for a declared dependency edge alone (#927).
-            why = ('is held for a dependency edge, which wave_mode = "none" refuses'
+            # None mode resolves no edge to a bundle outside the batch (#844): it holds an edge
+            # that can never land on its dependent's base, a cycle, or a dependent of either.
+            why = ("is held on an edge that can never land on its base, or a cycle"
                    if cfg.wave_mode == "none" else
                    "is held on an unresolved dependency or a cycle")
             print(f"flow: nothing schedulable — every in-flight bundle {why}.", file=sys.stderr)
