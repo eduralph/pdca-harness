@@ -1229,12 +1229,17 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
     names the bundles built on that line — those a seam keeps there (#727, the answer
     :func:`_base_plans` gives) — and ``None`` is every bundle, as where none gets a base of
     its own. Such a d is cut from the line, not from the freshly fetched base (#655), and
-    the line does not follow the base. So for it an out-of-batch prerequisite judged merged
-    into d's base above counts only when the line has its work: the commit its PR merge put
-    on the base, or the PR's head, which the carry may have put on the line
+    within a run the line does not follow the base: only a re-run's carry merges the base
+    into a line it continues, before wave 0 (#893). So for it an out-of-batch prerequisite
+    judged merged into d's base above counts only when the line has its work: the commit its
+    PR merge put on the base, or the PR's head, which the carry may have put on the line
     (:func:`_line_lacks_merge`). Else d is held, named on ONE stderr line with the line's
-    tip and the way out — once the run ends, delete the line on origin, then re-run: a
-    re-run whose carry finds the line continues it, and holds d again. Any other d — on a
+    tip and the way out. Where the line is known to lack it: a re-run with the same ids,
+    which brings the line up to date with the base before wave 0 and builds d once the line
+    has the merge, or, where that run reports the refresh dropped, the step its warning
+    gives (or deleting the line on origin). Where it is not known to: once the run ends,
+    delete the line on origin, then re-run, since a re-run whose carry finds the line
+    continues it and may hold d again. Any other d — on a
     base of its own (:func:`integrate.build_bundle_base`) or on the real base — is built
     from the base as fetched, so the line is not read (#729): the base as this check
     fetches it, failing closed, must have the merge (:func:`_base_lacks_merge`), since Do
@@ -1422,8 +1427,10 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
             drop = f"drop {', '.join(n for n, _oid in squashed)} from {d.name}'s brief"
             step = f"{drop}, then re-run"
             after = (f"and with the edge gone nothing checks that. A re-run that finds the line "
-                     f"on origin may continue it and build {d.name} without that merge, and one "
-                     f"that does not starts from {base}, which has the merge commit")
+                     f"on origin continues it and merges {base} into it before wave 0; only if "
+                     f"it reports that refresh dropped does it build {d.name} there without "
+                     f"that merge; one that does not find it starts from {base}, which has the "
+                     f"merge commit")
             # The lines of the re-run the run's advice prescribes (#912) that may build d with
             # nothing checking for that merge: each one that re-run may put d on — d is on a
             # line now, or held for something else with no line judged, or has an edge to a
@@ -1473,14 +1480,19 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
             branch, tip = (lines or {})[(repo, base)]  # off_line: only when d has one
             has = ("does not have" if all(known for _n, _w, known in off_line)
                    else "is not known to have")
+            # Known to lack it: a re-run's carry merges the base into the line (#893).
+            way = (f"re-run with the same ids once this run ends: that run brings {branch} up "
+                   f"to date with {base} before wave 0 and builds {d.name} once the line has "
+                   f"the merge. If it reports the refresh dropped, its warning gives the step "
+                   f"(or delete {branch} on origin, then re-run)" if has == "does not have" else
+                   f"once this run ends delete {branch} on origin, then re-run: a re-run that "
+                   f"finds the line on origin may continue it and hold {d.name} again, and one "
+                   f"that does not starts from {base}, which has the merge")
             print(f"flow: {d.name} held — prerequisite(s) "
                   f"{', '.join(f'{n} ({why})' for n, why, _k in off_line)}: their PR merged "
                   f"into {base} ({repo}), but the line {d.name} would build on, {branch} at "
                   f"{(tip or '')[:12]}, {has} that merge; not built on a base missing them. "
-                  f"To build it, once this run ends delete {branch} on origin, then re-run: "
-                  f"a re-run that finds the line on origin may continue it and hold "
-                  f"{d.name} again, and one that does not starts from {base}, which has the "
-                  f"merge.", file=sys.stderr)
+                  f"To build it, {way}.", file=sys.stderr)
         if off_base:
             has = ("does not have" if all(known for _n, _w, known in off_base)
                    else "is not known to have")
@@ -2187,6 +2199,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                 line_prs: integrate.LinePrs | None = None,
                 finished_heads: Mapping[str, str] | None = None,
                 rerun: integrate.Rerun | None = None,
+                refresh: set[tuple[str, str]] | None = None,
                 ) -> tuple[dict[tuple[str, str], tuple[str, Path | None]],
                            dict[tuple[str, str], str | None], tuple[str, str] | None]:
     """ONE :func:`integrate.fold` of ``bundles`` and, with ``[driver].regate_between_waves``,
@@ -2217,6 +2230,9 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
     too. ``rerun`` (#912): the re-run the run's advice prescribes, which a stop on a squash or
     rebase merge records its bundle in and names the lines of (:class:`integrate.Rerun`); the
     in-run folds pass the run's, whose stop always reaches the operator, the carry a copy.
+    ``refresh`` (#893): the carry passes a set, so a line its fold continues takes the base in
+    as its last merge, and gets back each target whose pushed line now has the base where
+    the line it continued did not; the in-run folds pass none, so they never take it in.
 
     Returns ``(folded, tips, red)``: the fold's result, each folded target's pushed tip
     (None in a dry-run, which pushes nothing), and the first target whose re-gate is red
@@ -2228,7 +2244,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                                 carried=carried, held_out=held_out, wave=wave,
                                 pr_heads=pr_heads, holds=holds, clashes=clashes,
                                 bases=bases, line_prs=line_prs, finished_heads=finished_heads,
-                                rerun=rerun, moved=moved)
+                                rerun=rerun, moved=moved, refresh=refresh)
         tips = {tgt: integrate.pushed_tip(wt) if wt is not None else None
                 for tgt, (_branch, wt) in folded.items()}
         # hold_lock=False: the locks stack already holds each tree's lock (re-acquiring
@@ -2721,7 +2737,12 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
     clean (:func:`_finished_head`), origin's line holding nothing else it cannot account for
     (:func:`integrate.foreign_commit`), merged without error, re-gate not red — it is folded
     by ONE fold per target (:func:`_fold_lines`), which continues origin's line from the
-    tip checked here (no force; refused if it moved) or starts it when absent. The target
+    tip checked here (no force; refused if it moved) or starts it when absent. A line it
+    continues then takes the base in, as that fold's last merge (#893,
+    :func:`integrate.fold`'s ``refresh``), unless the merge conflicts or would remove work
+    on the line: then the line is pushed without it and one stderr line says why, with the
+    step. A red re-gate of a line the fold put the base on says so on each carried id's
+    line, with the ``line`` hint: the base itself may be red. The target
     is then seeded into ``integ`` / ``folded_tips``: wave 0 is pointed at the line and every
     later fold continues it. Any other finished id goes into ``held``, so its plain
     ``Depends on`` dependents wait (:func:`_runnable`), named with its reason on ONE stderr
@@ -2809,7 +2830,7 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         if cfg.publisher.mode == "stub":    # dry-run: ask no host, hold nothing
             print(f"flow: dry-run — before wave 0, carry {', '.join(d.name for d in ids)} "
                   f"(finished in an earlier run) onto {line} if clean:", file=sys.stderr)
-            integrate.fold(cfg, ids, dry_run=True, batch=batch)
+            integrate.fold(cfg, ids, dry_run=True, batch=batch, refresh=set())   # #893
             continue
         why: dict[str, tuple[str, str]] = {}    # not clean: name → (reason, hint)
         heads: dict[str, str] = {}              # state-clean: name → its PR head
@@ -2867,12 +2888,13 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         put: dict[str, str] = {}        # carried → the head the fold put on the line (#747)
         moved: dict[str, str] = {}      # skipped: its tip moved past its judged head (#653)
         stops = rerun.copy()            # what a stop of this fold records (#912)
+        based: set[tuple[str, str]] = set()   # the base put on the line by this fold (#893)
         try:
             folded, tips, red = _fold_lines(cfg, clean, dry=False, batch=batch,
                                             folded_this_run={tgt: tip} if tip else {},
                                             skipped=skipped, pr_heads=heads, holds=holds,
                                             clashes=clashes, carried=put, rerun=stops,
-                                            moved=moved)
+                                            moved=moved, refresh=based)
         except integrate.IntegrationError as exc:
             folded, tips, red = {}, {}, None
             skipped.update({d.name: str(exc) for d in clean})
@@ -2897,8 +2919,13 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
         why.update({name: (skipped[name], "built_on") for name in holds})
         causes.update(holds)
         if red:
-            why.update({name: (f"the re-gate of {line} carrying it is red", "open")
-                        for name in carried})
+            # A line this fold merged the base into (#893): the base may be what is red, and
+            # the line keeps that merge, so the step is the line's, not a PR's.
+            took_base = tgt in based
+            said = (f" (this run merged {base_ref} into {line} before the re-gate — {base_ref} "
+                    f"itself may be red)" if took_base else "")
+            why.update({name: (f"the re-gate of {line} carrying it is red{said}",
+                               "line" if took_base else "open") for name in carried})
         elif tgt in folded:
             integ[tgt], folded_tips[tgt] = folded[tgt][0], tips[tgt]
             if finished_heads is not None:

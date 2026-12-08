@@ -952,7 +952,10 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   that target onto the line, before wave 0, and points that target's bundles at
   it. It continues the line already on origin, without force, when every commit
   on it is accounted for by your base or a finished prerequisite's PR head, and
-  starts the line when origin has none. Only a clean prerequisite is carried:
+  starts the line when origin has none. A line it continues it also brings up
+  to date with your base: as the fold's last merge, after the prerequisites, it
+  merges your base into the line, unless the line has it already (see the
+  dependent's wait below). Only a clean prerequisite is carried:
   the no-PR check above did not hold it (a held one's branch may hold an
   earlier attempt, not the patch you accepted), its PR is open (or merged,
   with its head already on your base or the line), its branch is still at
@@ -989,8 +992,10 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   carry asks to re-issue without, on every target, and a later stop adds its
   own: a fold's, or one building a dependent's own base (that dependent's hold
   line). With the edge gone nothing checks
-  that line for the merge, so a re-run that finds it may build the dependent
-  there without that merge; one that does not starts from your base. Each line
+  that line for the merge. A re-run that finds it on origin continues it and
+  merges your base into it before wave 0; only if it reports that refresh
+  dropped does it build the dependent there without that merge; one that does
+  not find it starts from your base. Each line
   names that re-run as far as the run knows it when the line prints, so an
   earlier line may name a line a later one does not: delete every line any line
   of the run names, not one of them. A bundle still naming it, in that batch or
@@ -1105,10 +1110,11 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   later revert on the base: after one, dropping the edge builds the dependent
   without that change. With the edge gone nothing checks the line for that merge
   either. So when the dependent is cut from a line of the run that lacks it (say
-  a line older than the merge, continued from origin), or that cannot be checked
-  for it, the step also says to delete that line on origin once the run ends: a
-  re-run that still finds it builds the dependent there without the merge, and
-  one that does not starts from the base, which has the merge commit. Dropping
+  a line started before the merge), or that cannot be checked for it, the step
+  also says to delete that line on origin once the run ends: a re-run that still
+  finds it merges the base into it first, and builds the dependent there
+  without the merge only if it reports that refresh dropped; one that does not
+  find it starts from the base, which has the merge commit. Dropping
   the edge before the re-run, as the prerequisite's own line above asks, skips
   this check, which is why that line gives the delete step too. When the run did
   not check that line for the merge (it has no recorded tip, the carry or fold
@@ -1155,20 +1161,65 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   above, that nothing checked which patch that merge holds).
 
   Once the run has a line for the dependent's target (its first fold, or the
-  carry above), the dependent is cut from that line, not from the base, and the
-  line does not follow the base: a merge into the base after the line was
-  started may be missing from it. For either edge the dependent then also waits
-  until the line has the prerequisite's work: the commit its PR merge put on
-  the base (`gh pr view --json mergeCommit`; a merge, squash or rebase merge
-  all put one there), or the PR's head, which the carry puts on the line when
-  it carries that prerequisite. A merge commit that cannot be read, or a
-  checkout that cannot be fetched, holds it too. It is named on one line with
-  the line's tip, and the rest of the run goes on. Re-running alone may not
-  help, and that includes a re-run after waiting for a merge as above: a
-  re-run whose carry finds the line on origin continues it, and holds the
-  dependent this way. So once the run ends, delete that line on origin, then
-  re-run: with no line there, the re-run starts from the base, which has the
-  merge. A target with no line yet is judged as above.
+  carry above), the dependent is cut from that line, not from the base, and
+  within a run the line does not follow the base: a merge into the base after
+  the line was started may be missing from it. For either edge the dependent
+  then also waits until the line has the prerequisite's work: the commit its PR
+  merge put on the base (`gh pr view --json mergeCommit`; a merge, squash or
+  rebase merge all put one there), or the PR's head, which the carry puts on
+  the line when it carries that prerequisite. A merge commit that cannot be
+  read, or a checkout that cannot be fetched, holds it too. It is named on one
+  line with the line's tip, and the rest of the run goes on. When the line is
+  known to lack the merge, re-run with the same ids once the run ends. A
+  re-run whose carry continues the line on origin brings it up to date with
+  your base before wave 0, as the carry's fold's last merge: one signed-off
+  merge commit on top of the line, after the finished prerequisites, so the
+  push is still a fast-forward. The dependent is built once the line has the
+  merge. A re-run that finds no line starts from your base, which has the
+  merge. When the line could not be checked, delete it on origin once the run
+  ends, then re-run: a re-run that continues it may hold the dependent again.
+  A target with no line yet is judged as above.
+
+  The carry keeps that merge only when it is clean and takes no work off the
+  line. Otherwise it undoes the merge, pushes the line as it would without it,
+  and, once that push succeeded, prints one line starting
+  `integrate: refresh dropped — ` that names the line, your base, the cause and
+  what to do. The dependent is held again: follow that step, or delete the line
+  on origin, then re-run. For a conflict, the line names the paths: update the
+  PR branch that changed them from your base, resolving the conflict, then
+  re-run. When your base would take work off the line (it reverted work the
+  line carries), it names each path, with the bundle whose work it is where one
+  is known, and the line keeps that work: if your base removed it by mistake,
+  put it back on your base (revert the revert), then re-run; if the removal was
+  meant, re-issue without the bundle whose work it is. Deleting the line on
+  origin builds on your base without that work, and the line never calls that
+  safe: once a bundle's commit is on your base's own history, nothing tells
+  whose work a removed path is. For a git step that failed, it names the error:
+  check that checkout, then re-run. A push origin refuses is the stop above,
+  with no such line. A git step that leaves the integration worktree in an
+  unknown state stops the carry's fold instead, and every clean prerequisite is
+  held, as for any failed fold.
+
+  With `[driver].regate_between_waves`, a red re-gate of a line the carry
+  merged your base into holds each carried prerequisite with a line that says
+  so and that your base itself may be red, and tells you to delete the line on
+  origin unless this run's own fold already replaced it. Only the carry merges
+  your base in: a fold between waves, merge mode and `wave_mode = "none"`
+  never do.
+
+  Known limits: a kept merge cannot be undone, since it is pushed before the
+  re-gate, so until your base is fixed or the line is deleted, every carry of
+  that line is red. The check for work taken off the line judges each path from
+  where the line leaves your base, so it misses a revert of a bundle's lines in
+  a file your base also changed. That point never moves past a kept merge, so
+  once your base deletes, renames or reverts one of its own changes made after
+  the line was started, every later carry of that line drops its merge as
+  taking work off the line, and a bundle's branch can be refused the same way:
+  too much is refused, but no work is lost. A prerequisite your base merged and
+  then reverted that was never on the line arrives through the merge with its
+  work absent, as on a fresh line. A refused push is not retried. A path on
+  your base that is not valid UTF-8 can still stop the check with an error, as
+  when a fold takes your base in for a branch that is gone.
 - **`"merge"`** (own-repo / continuous-delivery only) — actually `gh pr merge`s
   each non-final wave's PRs, so the next wave builds on a genuinely merged base.
   Needs merge rights on the base remote and relaxes STOP discipline for the
