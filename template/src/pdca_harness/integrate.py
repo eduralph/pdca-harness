@@ -34,7 +34,9 @@ later fold continues from the tip this run pushed, pushed without force, and ref
 line another run moved (``folded_this_run``, #591). The one exception is a line the flow's
 pre-wave carry puts to use (#646): a re-issued run that carries finished prerequisites
 onto its batch's line continues origin's line from its tip — only when every commit on it
-is accounted for (:func:`foreign_commit`) — and stays append-only from there.
+is accounted for (:func:`foreign_commit`) — and stays append-only from there. That fold
+merges the base in as its last merge, so a continued line catches up with the base (#893),
+unless the merge conflicts or would remove work the line carries (:func:`_refresh`).
 
 Commits pushed straight onto a stack PR branch after a fold carried it reach the line only
 when they extend it (a fast-forward; GitHub's merge-style "Update branch" is one): the next
@@ -389,6 +391,7 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
          finished_heads: Mapping[str, str] | None = None,
          rerun: Rerun | None = None,
          moved: dict[str, str] | None = None,
+         refresh: set[tuple[str, str]] | None = None,
          ) -> dict[tuple[str, str], tuple[str, Path | None]]:
     """Fold the cumulative accepted bundles' published branches onto a per-target
     integration branch.
@@ -547,6 +550,20 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
     carry judged on its own, earlier fetch) is not merged: it is skipped as a failed merge
     is, and ``moved[name]`` is that judged head. A push that lands after this fold's own
     fetch is still merged. ``None`` checks nothing.
+
+    ``refresh`` (#893, the flow's pre-wave carry): when given, a line the fold continues is
+    brought up to date with ``<base_remote>/<base>`` before its one push (:func:`_refresh`),
+    as the fold's LAST merge: after every pass, ``holds`` and ``clashes`` above, so each of
+    them judges the line as found, and after the check that a target's every bundle was
+    skipped, so such a target still pushes nothing. A fresh line is cut from that base
+    already. The base is merged in with one signed-off merge commit, kept when the merge is
+    clean and removes no work from the line (judged as :func:`_take_in_base` judges it), so
+    the push is still a fast-forward. Otherwise it is undone and the fold pushes what it
+    would without it, and once that push succeeds one stderr line starting ``integrate:
+    refresh dropped — `` names the line, the base, the cause and the step. Filled in place
+    with each target whose pushed line has the base where the line it continued did not:
+    the refresh's merge, or a base merge of the passes (:func:`_take_in_base`). A dry-run
+    plans the merge as a conditional step. ``None`` (every other caller): no refresh.
     """
     candidates = _fold_candidates(accepted)
     if not candidates:
@@ -605,6 +622,10 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
             print(f"  git worktree → {_integ_worktree(repo, base)}; {plan}")
             for d in bundles:
                 print(f"  git merge --no-ff --signoff {refs[d.name][1]}   ({d.name})")
+            if refresh is not None and start != "fresh":   # the carry's refresh (#893)
+                print(f"  git merge --no-ff --signoff {base_remote}/{base}   (last, if origin "
+                      f"has {branch} and it lacks {base_remote}/{base}; dropped, with a "
+                      f"warning, if it conflicts or would remove work on the line)")
             print({"fresh": f"  git push --force origin {branch}",
                    "continue": f"  git push origin {branch}",
                    "auto": f"  git push origin {branch}   (--force only if it started "
@@ -775,6 +796,11 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
                                          list(took.items()), off, under))
             if skipped is not None and all(d.name in skipped for d in bundles):
                 continue   # nothing of this target merged: push nothing, report nothing
+            # The carry's refresh (#893): the base as the line's last merge, once every bundle
+            # above was judged on the line as found; a fresh line is cut from the base.
+            put, warn = (_refresh(cfg, wt, branch, f"{base_remote}/{base}", start_ref,
+                                  tuple(owners.values()))
+                         if refresh is not None and not fresh else (False, ""))
             # Fresh: the run's first fold of this target replaces an earlier run of the same
             # batch's line (the name is batch-scoped, #591), so it is forced. Continuing: a
             # fast-forward of this run's own tip, pushed WITHOUT force, so it lands on an
@@ -790,6 +816,10 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
                 raise IntegrationError(
                     f"could not push {branch} to origin{why} — the next wave cannot stack "
                     f"on it")
+            if warn:
+                print(warn, file=sys.stderr)   # pushed without the base: said once (#893)
+            if put and refresh is not None:
+                refresh.add((repo_spec, base))
             if carried is not None:
                 carried.update(took)   # pushed: the line now holds these heads (#633)
         result[(repo_spec, base)] = (branch, wt)
@@ -2142,6 +2172,78 @@ def _take_in_base(cfg: Config, wt: Path, d: Path, ref: str, branch: str, base_re
     print(f"integrate: {d.name}'s branch {ref} is gone and its PR merged at {head[:12]}, "
           f"which {branch} did not have — the merged work reaches {branch} through "
           f"{base_ref}.", file=sys.stderr)
+
+
+def _refresh(cfg: Config, wt: Path, branch: str, base_ref: str, start: str,
+             owners: Sequence[Path]) -> tuple[bool, str]:
+    """The pre-wave carry's refresh of a line it continues (#893, :func:`fold`'s
+    ``refresh``): merge ``base_ref`` onto the line checked out in ``wt``, which the fold's
+    passes built on ``start``, the tip it continued, as :func:`_take_in_base` merges it. The
+    base is read once, so every step judges the one commit. Returns ``(put, warning)``:
+    whether the line now has the base where ``start`` did not, and, when a merge is not
+    kept, the one line :func:`fold` prints once its push succeeded ("" otherwise).
+
+    A line that has the base needs nothing. The merge is kept when it is clean and removes
+    no work from the line (:func:`_undone_paths`). Otherwise the line goes back to the tip
+    the passes built (:func:`_reset_line`; also after a conflict, which :func:`_merge`
+    undid already) and the warning names the cause and its step: the conflicting paths;
+    the work the merge would remove, named by :func:`_removed`; or a failed git step, a
+    plain :class:`IntegrationError`. A removal gets one step whether or not a bundle is
+    named: once a bundle's commit is on the base's own first-parent chain, nothing tells
+    whose work a removed path is, so deleting the line is never called safe.
+    :class:`IntegrationTreeError` and :class:`_LineBroken` stop the fold.
+
+    Known limits: the removal check judges each path from the line's cut point
+    (:func:`_cut_point`), so it misses a revert of a bundle's lines in a file the base also
+    changed (#673); that point never moves past a kept merge, so a base that later undoes one
+    of its own post-cut changes drops every later refresh of the line (too much is refused,
+    no work is lost; #894)."""
+    drop = f"integrate: refresh dropped — {branch} stays without {base_ref}: "
+    try:
+        base = _rev(wt, base_ref)
+        if base is None:
+            raise IntegrationError(f"{base_ref} does not resolve in {wt}")
+        if _in_line(wt, base, base_ref, branch, of=start):
+            return False, ""
+        if _in_line(wt, base, base_ref, branch):
+            return True, ""          # a base merge of the passes put it there (#623)
+        before = _rev(wt, "HEAD")
+        if before is None:
+            raise IntegrationTreeError(f"could not read the tip of {branch} in {wt} — check "
+                                       f"that checkout, then re-run")
+        rc, conflicts = _merge(wt, base, f"pdca-integrate: {base_ref} (brings {branch} up "
+                                         f"to date before wave 0)")
+        undone: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
+        if rc == 0:
+            try:
+                undone = _undone_paths(cfg, wt, before, base, branch, owners)
+            except IntegrationError:
+                _reset_line(wt, before, branch, base_ref)
+                raise
+            if not undone:
+                return True, ""
+        _reset_line(wt, before, branch, base_ref)
+    except (IntegrationTreeError, _LineBroken):
+        raise
+    except IntegrationError as exc:
+        return False, (f"{drop}a git step failed ({' '.join(exc.cause.split())}); check that "
+                       f"checkout, then re-run.")
+    if undone:
+        work, paths = _removed(undone, branch)
+        return False, (f"{drop}taking it in would remove {work} from {branch}: {paths} would "
+                       f"go back to how {base_ref} had it before the line changed it (a "
+                       f"revert on {base_ref}?). The line keeps that work. If {base_ref} "
+                       f"removed it by mistake, put it back on {base_ref} (revert the revert), "
+                       f"then re-run. If the removal was meant, re-issue without the bundle "
+                       f"whose work it is; deleting {branch} on origin builds on {base_ref} "
+                       f"without that work.")
+    if conflicts:
+        files = ", ".join(conflicts)
+        return False, (f"{drop}it does not merge onto {branch} (conflicts in {files}); update "
+                       f"the PR branch that changed {files} from {base_ref} (resolving the "
+                       f"conflict), then re-run.")
+    return False, (f"{drop}a git step failed (`git merge` exited {rc} with no conflicting "
+                   f"path in {wt}); check that checkout, then re-run.")
 
 
 def _removed(undone: Sequence[tuple[str, list[str], str, list[tuple[str, ...]]]],
