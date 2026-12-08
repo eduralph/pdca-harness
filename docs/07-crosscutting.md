@@ -605,7 +605,12 @@ verbs (`pdca run`, `signoff`, `publish`) take no claim either.
 Each cycle's Do+Check runs in a dedicated git worktree off the target's base
 (`[driver].worktree`, default `true`) so the primary checkout is never mutated
 in place — exposed as `$PDCA_WORKTREE`, and gate commands should target that,
-not the primary checkout. `[driver].overflow` (default `0`) caps a pool of
+not the primary checkout. A builder writes its lane, the lane's own git dir and the
+shared object store, so none of that is trusted. Every reset the driver runs there, and
+the sweep, detaches the lane's `HEAD` first and checks the tree out by plumbing. Every
+tree a gate, `pdca try` or publish reads is hashed against its base (commit, tree objects
+and files; not what lies in a submodule's directory), and the read refuses on a mismatch
+([04](04-do.md#isolated-in-a-worktree-issue-94), #1052). `[driver].overflow` (default `0`) caps a pool of
 throwaway worktrees for the exceptional case: an out-of-cadence gate re-read
 against a lane another bundle currently owns spins up a fresh throwaway tree
 instead of clobbering that lane.
@@ -680,6 +685,16 @@ fans out concurrently, so they are the usual place to spend a smaller cap), and
 `[[leaves.builder_variant]]` / `[[leaves.builder_escalation]]` /
 `[[leaves.sizer_escalation]]` **inherit** the leaf they are a variant of unless
 they set their own.
+
+Under a bound the process spawned is the wrapper, which starts whether the leaf's own
+command can be executed or not: a command that is not there shows as the wrapper exiting 1.
+Do's builder has the wrapper run its command through a probe that executes it as an
+unwrapped spawn would and says over a pipe whether that succeeded. So a builder that is not
+installed, or a script whose `#!` line names an interpreter that is not there (the one the
+kernel executes), fails the Do as it does unbounded, and so does a wrapper that exits before
+it runs the probe, interactive or not. A script whose `#!/usr/bin/env` line names a command
+the builder's `PATH` lacks is looked for before either spawn, since `env` itself would
+start. In each case a reused lane goes back on the branch it held ([04](04-do.md), #1052).
 
 ### Waves in execution
 
@@ -1425,11 +1440,28 @@ pdca sweep --remove     # remove lane worktrees too, not just their build state
 ```
 
 `[driver].sweep_worktrees` sets the automatic behaviour: `"clean"` (default —
-strip build state via `git clean -fdxq` + `reset --hard`, keep the checkouts
-warm; remove integration/overflow trees and leftover publisher copies outright
-since they never get reused anyway), `"remove"` (lane worktrees go too — Do /
-`pdca try` recreate on demand), or `"off"` (never sweep automatically; `pdca
-sweep` still works explicitly). This exists because it's a real failure mode,
+strip build state by detaching the lane's `HEAD` where it is and checking it out again,
+then `git clean -ffdxq`; keep the checkouts warm; remove integration/overflow trees and
+leftover publisher copies outright since they never get reused anyway), `"remove"`
+(lane worktrees go too — Do / `pdca try` recreate on demand), or `"off"` (never sweep
+automatically; `pdca sweep` still works explicitly). The sweep's checkout is the same
+plumbing as every driver reset in a lane ([04](04-do.md#isolated-in-a-worktree-issue-94),
+#1052): it moves no ref, and reads none of the index, sparse patterns, `ORIG_HEAD` or
+rebase state a builder may have left in the lane's git dir. It removes them. A `HEAD`
+that names a branch (a builder's `git symbolic-ref HEAD refs/heads/main`) is detached at
+that branch's commit first, the branch unmoved, and the sweep's line names it: no later
+git in the lane, and no put-back, takes that branch up. What it leaves is then hashed
+against `HEAD`'s tree, and a file that is not what its id says is named, with the path.
+A lane whose `.git` or `commondir` leads anywhere but its own git dir, whose `HEAD` is no
+plain file, whose `reftable` (in a reftable repository) is no directory, whose
+`config.worktree` sets more than sparse checkout's own keys (what `git worktree add`
+copied there from the main checkout's own included), or whose `HEAD` names no commit, is
+left as it is and named. One whose checkout or clean fails part-way (an `index.lock` left
+in its git dir) is changed all the same, its `HEAD` detached and its index gone: its line
+says so, never "left as is", and its owner stamp goes. A lane the sweep removes takes its
+launch record (`<lane>.launch`, [04](04-do.md)) with it, once the lane is gone; a removal
+that leaves the lane keeps the record. This exists
+because it's a real failure mode,
 not a hypothetical one: a long-running instance let its lane build dirs
 (`target/`, `node_modules/`, …) accumulate past 200 GB, and *gating* gates
 started false-redding with `Disk quota exceeded` — an environment fault that

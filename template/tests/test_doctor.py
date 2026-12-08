@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +33,17 @@ def _load(tmp: Path, extra: str = "") -> Config:
     finally:
         if saved is not None:
             os.environ["PDCA_LEAVES_MODE"] = saved
+
+
+class _PlatformSys:
+    """The real `sys` with `platform` overridden: what the doctor module reads as `sys` while a
+    cell pins its platform (#1053). Every other attribute is the real one's."""
+
+    def __init__(self, platform: str) -> None:
+        self.platform = platform
+
+    def __getattr__(self, name: str):
+        return getattr(sys, name)
 
 
 class Doctor(unittest.TestCase):
@@ -270,7 +282,8 @@ class SandboxDeps(unittest.TestCase):
     advisory and plan advisory, judged as the run spawns the leaf: a sandbox weaker than the
     harness's own is a REQUIRED failure unless `[leaves.sandbox] posture_reason` records why.
     These tests assert on row NAMES (`bwrap (`, `socat (`, `reviewer sandbox posture (`), never
-    on the bare words "leaf sandbox".
+    on the bare words "leaf sandbox". The per-platform cells (#1053) also read the section under
+    `== leaf sandbox ==`, found by that whole header line: on macOS it must hold no row at all.
     """
 
     # A confined claude leaf is REFUSED while either is set (`leaves._REFUSED_ENV`), so the
@@ -299,18 +312,27 @@ class SandboxDeps(unittest.TestCase):
         (cdir / "settings.json").write_text(payload, encoding="utf-8")
 
     @staticmethod
-    def _deps(present: bool):
+    @contextlib.contextmanager
+    def _deps(present: bool, platform: str = "linux"):
         """Control ONLY the sandbox probes; every other tool answers truthfully.
 
         A blanket `_have -> True` would tell the doctor that `gh` exists on a host without it,
         and the `gh` row then shells out to `gh auth status` → FileNotFoundError, so the test
         died before reaching its own assertions (PR #290 review — hit in a clean container).
         Patch what the test is about, and nothing else.
+
+        `platform` pins `doctor.sys.platform`, "linux" unless a cell says otherwise: macOS gets
+        no bwrap / socat rows (#1053), so a cell that asserts them must not depend on the host
+        it runs on. Only the doctor's own `sys` is swapped, for a `_PlatformSys`: setting the
+        real `sys.platform` to "win32" would send `shutil.which`, which the real `_have` still
+        runs for every other tool, down its Windows branch, and that crashes on a POSIX host.
         """
         real = doctor._have
-        return mock.patch.object(
-            doctor, "_have",
-            side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd))
+        with mock.patch.object(
+                doctor, "_have",
+                side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd)), \
+                mock.patch.object(doctor, "sys", _PlatformSys(platform)):
+            yield
 
     def _cfg(self, reviewer: str = 'mode = "stub"\n', extra: str = "") -> Config:
         """A config whose REVIEWER we control — it is the sandboxed leaf that decides whether a
@@ -842,6 +864,121 @@ class SandboxDeps(unittest.TestCase):
                 self.assertIn("config: [leaves.sandbox] posture_reason", err.getvalue())
                 self.assertEqual(self._status(out), doctor.MISSING, out)
                 self.assertEqual(rc, 1)
+
+    # --- the bwrap / socat rows per platform (#1053) -----------------------------------------
+
+    _CLAUDE_PLAN_ADVISORY = ('[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                             'family = "claude"\nargv = ["claude", "-p"]\n')
+    _LEAF_SANDBOX = "== leaf sandbox =="
+    _BWRAP = "bwrap (bubblewrap — the leaf sandbox's jail)"
+    _SOCAT = "socat (the leaf sandbox's network proxy)"
+    _USERNS = "nested user namespaces (bwrap)"
+
+    @staticmethod
+    def _is_header(line: str) -> bool:
+        """A section header as `doctor.run` prints one, `== <name> ==`. A row line opens with
+        its status word, never with `==`."""
+        return line.startswith("== ") and line.endswith(" ==")
+
+    def _plan_reviewer_run(self, platform: str, present: bool = False):
+        """Run doctor on ``platform`` for a claude plan reviewer, which expects the sandbox, with
+        `bwrap` and `socat` both ``present`` or both absent. Returns ``(rc, out, rows, probed)``:
+
+        * ``rows`` is every `_Report.row` call of the run, as ``(header, status, check, hint,
+          required)``, where ``header`` is the last `== … ==` line printed before it.
+          `required` is never printed, so only the call shows it;
+        * ``probed`` says whether the nested-userns probe ran. It is faked as passing, so it
+          never reaches the host."""
+        cfg = self._cfg('mode = "stub"\n', self._CLAUDE_PLAN_ADVISORY)
+        out = io.StringIO()
+        rows: list[tuple[str, str, str, str, bool]] = []
+        real_row = doctor._Report.row
+
+        def spy(report, status, check, hint="", *, required=False):
+            headers = [ln for ln in out.getvalue().splitlines() if self._is_header(ln)]
+            rows.append((headers[-1] if headers else "", status, check, hint, required))
+            real_row(report, status, check, hint, required=required)
+
+        with self._deps(present, platform=platform), \
+                mock.patch.object(doctor._Report, "row", spy), \
+                mock.patch.object(doctor, "_nested_userns_probe",
+                                  return_value=(doctor.OK, "")) as probe, \
+                contextlib.redirect_stdout(out):
+            rc = doctor.run(cfg)
+        return rc, out.getvalue(), rows, probe.called
+
+    def _leaf_sandbox(self, out: str, rows) -> tuple[list[str], list]:
+        """What a run put under `== leaf sandbox ==`, which it must print exactly once: every
+        non-blank line printed up to the next header, and every row reported there, as
+        ``(status, check, hint, required)``."""
+        lines = out.splitlines()
+        self.assertEqual(lines.count(self._LEAF_SANDBOX), 1, out)
+        start = lines.index(self._LEAF_SANDBOX) + 1
+        end = next((i for i in range(start, len(lines)) if self._is_header(lines[i])),
+                   len(lines))
+        return ([ln for ln in lines[start:end] if ln.strip()],
+                [row[1:] for row in rows if row[0] == self._LEAF_SANDBOX])
+
+    @staticmethod
+    def _required_failures(rows) -> list[tuple[str, str, str]]:
+        """``(header, status, check)`` for each REQUIRED row a run did not pass: what doctor's
+        exit code is made of."""
+        return [(header, status, check) for header, status, check, _, required in rows
+                if required and status != doctor.OK]
+
+    def test_darwin_prints_the_leaf_sandbox_header_alone(self) -> None:
+        # Claude Code's macOS sandbox uses neither bwrap nor socat, so their rows were two false
+        # REQUIRED failures there. The header is not gated (`_leaf_sandbox` requires it once),
+        # and no row of any name or status takes their place: the section is empty.
+        rc, out, rows, probed = self._plan_reviewer_run("darwin")
+        body, reported = self._leaf_sandbox(out, rows)
+        self.assertEqual(body, [], out)                   # nothing printed under the header…
+        self.assertEqual(reported, [], out)               # …and no row reported there
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertFalse(probed)
+        # Doctor's verdict, isolated from the host: the rows this cell is not about (`make`,
+        # `git`, …) answer for the host, so the run is held against the same run with both tools
+        # installed, not against a fixed exit code. Their absence fails nothing on macOS: the
+        # same REQUIRED rows fail, under any header, and doctor exits the same way.
+        rc_installed, _, rows_installed, _ = self._plan_reviewer_run("darwin", present=True)
+        self.assertEqual((rc, self._required_failures(rows)),
+                         (rc_installed, self._required_failures(rows_installed)), out)
+
+    def _assert_both_rows_required_missing(self, platform: str) -> None:
+        """The section as it is before #1053, with neither tool installed: the two rows, each
+        REQUIRED and MISSING with its apt hint, and nothing else. No `bwrap`, so no probe. The
+        two rows fail the run on their own, whatever else the host has."""
+        rc, out, rows, probed = self._plan_reviewer_run(platform)
+        body, reported = self._leaf_sandbox(out, rows)
+        self.assertEqual([(status, check, required) for status, check, _, required in reported],
+                         [(doctor.MISSING, self._BWRAP, True),
+                          (doctor.MISSING, self._SOCAT, True)], out)
+        self.assertTrue(reported[0][2].startswith("sudo apt install bubblewrap — "), out)
+        self.assertTrue(reported[1][2].startswith("sudo apt install socat — "), out)
+        self.assertEqual(len(body), 2, out)
+        self.assertFalse(probed)
+        self.assertEqual(rc, 1, out)
+
+    def test_linux_keeps_both_rows_required_missing(self) -> None:
+        self._assert_both_rows_required_missing("linux")
+
+    def test_native_windows_keeps_both_rows_required_missing(self) -> None:
+        # No sandbox starts on native Windows (docs 05). Without the rows, doctor would pass while
+        # every claude leaf refuses to start.
+        self._assert_both_rows_required_missing("win32")
+
+    def test_the_userns_row_stays_linux_only_with_a_bwrap_present(self) -> None:
+        cases = (("linux", [self._BWRAP, self._SOCAT, self._USERNS]),
+                 ("darwin", []),
+                 ("win32", [self._BWRAP, self._SOCAT]))
+        for platform, checks in cases:
+            with self.subTest(platform=platform):
+                _, out, rows, probed = self._plan_reviewer_run(platform, present=True)
+                body, reported = self._leaf_sandbox(out, rows)
+                self.assertEqual([check for _, check, _, _ in reported], checks, out)
+                self.assertEqual(len(body), len(checks), out)
+                self.assertEqual(probed, platform == "linux", out)
 
 
 if __name__ == "__main__":

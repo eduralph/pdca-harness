@@ -16,7 +16,9 @@ after a run's waves complete, when nothing reuses the trees) and on demand via
 ``pdca sweep``. What it does per target checkout is set by ``[driver].sweep_worktrees``:
 
 * ``"clean"`` (default) — lane worktrees are kept as warm checkouts but stripped of
-  build state (``git clean -fdxq`` + ``reset --hard``, the bulk of the footprint);
+  build state (the lane's HEAD detached where it is and checked out again by plumbing,
+  then ``git clean -ffdxq``: the bulk of the footprint; what is left is hashed against
+  HEAD's tree, #1052);
   integration and overflow trees are removed outright (each fold resets its tree to a
   freshly fetched ref — the base, or the run's pushed tip — so their reuse value is nil),
   and so are orphaned publisher copies (nothing ever reuses one).
@@ -33,6 +35,7 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import os
 import re
 import shutil
 import subprocess
@@ -48,7 +51,7 @@ MODES = ("clean", "remove", "off")
 def _git(repo: Path, *args: str) -> int:
     """Run ``git -C repo args`` quietly, through ``worktree._git``: with no hook, no
     fsmonitor and ``repo`` as the work tree (#1029). A lane is the tree a builder wrote, and
-    its ``clean`` / ``reset --hard`` would otherwise run what the builder planted under a
+    its ``clean`` and checkout would otherwise run what the builder planted under a
     relative ``core.hooksPath`` or ``core.fsmonitor``, as the driver, or clean whatever
     directory a planted ``core.worktree`` names. Returns the exit code (no raise)."""
     return worktree._git(repo, *args)
@@ -237,6 +240,12 @@ def _remove_tree(primary: Path, wt: Path) -> bool:
         shutil.rmtree(wt, ignore_errors=True)
         _git(primary, "worktree", "prune")
     worktree._owner_file(wt).unlink(missing_ok=True)
+    # A lane's launch record goes with the lane it describes (#1052) — once it is gone: a
+    # removal that left part of the lane keeps it, so no later Do takes a branch the lane
+    # names for one it held.
+    if not os.path.lexists(wt):
+        with contextlib.suppress(OSError):
+            worktree.settle_launch(wt)
     return True
 
 
@@ -331,7 +340,7 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
                     _remove_tree(primary, integ)
             for lane_wt in _lane_dirs(primary):
                 # The registration guard applies to CLEAN too (#297 review round 3):
-                # `clean` + `reset --hard` are just as destructive as removal, and an
+                # `clean` + checking HEAD out again are as destructive as removal, and an
                 # unrelated clone/symlink squatting on the exact lane path must never
                 # have its work stripped by them.
                 if not _registered_worktree(primary, lane_wt):
@@ -361,18 +370,32 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
                     else:
                         lines.append(f"sweep: clean lane worktree {lane_wt.name} "
                                      "(build artifacts dropped, checkout kept)")
-                        # ``-ff``: a single -f preserves untracked NESTED
-                        # REPOSITORIES (git-clean(1)) — vendor checkouts would
-                        # survive every sweep and keep the disk (#297 review r5).
-                        if (_git(lane_wt, "clean", "-ffdxq") != 0
-                                or _git(lane_wt, "reset", "--hard") != 0):
-                            lines.append(f"sweep: {lane_wt.name}: clean/reset "
-                                         "failed (left as is)")
-                        else:
-                            # The reset stripped the bundle's patch, so the owner
-                            # stamp no longer describes the tree's CONTENT — a
-                            # later gate read trusting it would false-green
-                            # against the unpatched base (#297 review round 2).
+                        # HEAD is detached where it is and checked out again by
+                        # plumbing, from no index, as every driver reset in a lane is
+                        # (#1052): `reset --hard` would read the lane's index and sparse
+                        # patterns, which a builder writes, and write the old HEAD
+                        # through an ORIG_HEAD it pointed at a branch, moving that
+                        # branch; and a HEAD left naming a branch would have a later
+                        # porcelain git, or a put-back, take that branch up. A lane whose
+                        # `.git` or `commondir` leads to another repository gets no git
+                        # at all. It moves no ref. Then `clean -ffdxq` (``-ff``: a single
+                        # -f preserves untracked NESTED REPOSITORIES, git-clean(1) —
+                        # vendor checkouts would survive every sweep and keep the disk,
+                        # #297 review r5), and what is left is hashed against HEAD's tree:
+                        # a builder writes the object store the checkout read. A lane
+                        # that does not match is named, with what to do; so is one the
+                        # checkout or the clean left part-way, which is not "as is".
+                        changed, why = worktree.sweep_lane(lane_wt)
+                        if why:
+                            lines.append(f"sweep: {lane_wt.name}: {why}"
+                                         + ("" if changed else " (left as is)"))
+                        if changed:
+                            # The checkout stripped the bundle's patch — wholly, or
+                            # part-way when it failed — so the owner stamp no longer
+                            # describes the tree's CONTENT: a later gate read trusting
+                            # it would false-green against the unpatched base (#297
+                            # review round 2), and it would steer that read to an
+                            # overflow tree as if the lane still held a build (#1052).
                             worktree._owner_file(lane_wt).unlink(missing_ok=True)
             if not dry_run:
                 _git(primary, "worktree", "prune")

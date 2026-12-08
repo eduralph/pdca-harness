@@ -296,9 +296,11 @@ class ReviewerTargetAccess(unittest.TestCase):
     def test_prefers_worktree_over_sibling(self) -> None:
         # When a per-cycle worktree exists it is the grounding target — pinned to the gate
         # base + patch applied — never the human's (possibly stale) sibling checkout (#120).
+        # Its files must check out as a lane's (#1052): the driver runs `git archive` there.
         wt = self.tmp / "checkout.pdca-wt"
         wt.mkdir()
-        with mock.patch.object(leaves.worktree, "path", return_value=wt):
+        with mock.patch.object(leaves.worktree, "path", return_value=wt), \
+                mock.patch.object(leaves.worktree, "_lane_git_dir", return_value=str(wt)):
             self.assertEqual(leaves._reviewer_target(self.d, self.cfg), wt)
 
     def test_sibling_fallback_fetches_without_touching_working_tree(self) -> None:
