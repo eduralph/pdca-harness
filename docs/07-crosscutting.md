@@ -702,7 +702,7 @@ start. In each case a reused lane goes back on the branch it held ([04](04-do.md
 shape — `Depends on` / `Conflicts with` on the brief. This is what the driver
 does with that declaration once a batch actually runs: bundles in the same wave
 build in parallel; each wave's *accepted* result then becomes the base the next
-wave builds on, via `[driver].wave_mode`:
+wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
 
 - **`"stack"`** (default, fork-safe) — merges each wave's accepted, published PR
   branches onto a run-scoped integration branch the next wave builds on, and
@@ -874,7 +874,7 @@ wave builds on, via `[driver].wave_mode`:
 
   An accepted bundle whose accepted patch is on no PR against its target is
   held too, as `no-pr`, and the run exits **3**. At its end the run checks each
-  bundle it accepted, in any wave (the last included) and in either wave mode:
+  bundle it accepted, in any wave (the last included) and in any wave mode:
   its publish pushed a branch but `gh pr create` failed; it pushed nothing this
   run (its texts failed T4), whatever an earlier attempt's `publish.json` says;
   or its `publish.json` names no PR, was written for another `patch.diff` than
@@ -886,12 +886,17 @@ wave builds on, via `[driver].wave_mode`:
   `patch_digest`, which `Onto branch` records carry too, and the
   `merge_eligible_patch` merge mode writes beside its marker. The target comes
   from the brief: its `Repo + branch target`, or for an `Onto branch` brief
-  that PR's branch. An own-repo brief that hand-declares `Stacks on` (with no
-  wave's `stack-base` marker) targets the branch its parent published, read
-  from the parent's `publish.json`, also once the parent is archived to
-  `completed/`. When no record of the parent names a branch, that base is not
-  known: the bundle is held, saying so, and the step is to publish the parent
-  first. Switching `[driver].wave_mode` later does not change a target. A
+  that PR's branch. An own-repo brief that hand-declares `Stacks on` targets
+  the branch its parent published, read from the parent's `publish.json`, also
+  once the parent is archived to `completed/`, unless a wave's `stack-base`
+  marker applies to it: in stack or merge mode one recorded in the bundle puts
+  its PR on the real base. Under `"none"` no marker applies, and the check also
+  takes a PR on the real base when the bundle has a `stack-base` marker at all,
+  whatever it holds (a branch, nothing, bytes that cannot be read, a directory),
+  so the PR a stack-mode run opened before the switch still counts. When no
+  record of the parent names a branch, that base is not known: the bundle is
+  held, saying so, and the step is to publish the parent first (under
+  `"none"`, the edge refusal publish gives first, with its way out). A
   bundle the fold already held for pushing no branch keeps that one hold and
   its one line. The hold line names the cause and the step, most often
   `pdca publish <id>`, with what publish needs first where the files show it
@@ -899,7 +904,11 @@ wave builds on, via `[driver].wave_mode`:
   back out of `completed/` (publish chains a PR only onto an active parent's
   branch); in merge mode, which opens no PR against another bundle's branch,
   stack mode or no `Stacks on` (or, for a target base another bundle
-  published, the shared base); for an `Onto branch`, an open PR on that branch.
+  published, the shared base); in none mode, for a brief that declares a
+  dependency edge, `"stack"` or `"merge"` and a rebuild there, or dropping the
+  edge, and for a target base that is a branch another bundle's record names,
+  the shared base, or `Depends on` that bundle and stack mode; for an `Onto
+  branch`, an open PR on that branch.
   The check never asks the host, so a record that names no PR may still be on
   an open PR: one opened by hand, or an earlier attempt's PR still open on the
   same branch, for which `gh pr create` opens no second one. The line says so,
@@ -1279,6 +1288,42 @@ wave builds on, via `[driver].wave_mode`:
   remain, both in issue #778: a group declared only in the brief of a bundle
   outside the run is not seen, and a split does not carry `Merges with` to its
   children. Declare it on every member.
+- **`"none"`** — carries nothing from one wave to the next. Each accepted
+  bundle is built on its own target base and gets a draft PR against it, as in
+  a single-bundle run. No integration line is created or pushed, nothing is
+  folded, readied or merged, no bundle gets a base of its own, and the pre-wave
+  carry of finished ids does not run. The waves only order the builds: of a
+  `Conflicts with` pair the later one is built in a later wave, on the plain
+  base, and is not held when its partner pushes no branch, since it never builds
+  on that partner's work. A `stack-base` file an earlier stack-mode run left in
+  a bundle moves no base and raises nothing, whatever it holds: the Do worktree,
+  the verifier's `$PDCA_VERIFY_BASE` (the brief's base is exported instead),
+  drift and publish all use `<base_remote>/<base>` (or a hand-declared `Stacks
+  on` parent's branch), and the run neither rewrites nor removes the file.
+  Because nothing puts a prerequisite's unmerged work under its dependent, a
+  bundle the run would build may declare no `Depends on`, `Depends on (merged)`
+  or `Stacks on`, whatever the edge names: a bundle of the batch, a finished or
+  archived one, a split child the run would adopt, one that does not exist, or
+  one in a cycle. `pdca flow <ids>` exits 2 before building anything, naming the
+  bundle, the edge and the ways out (use `"stack"` or `"merge"` for that batch,
+  or drop the edge once the prerequisite has merged); this refusal comes before
+  the checks for an unresolvable edge or a cycle, so its ways out are the ones
+  shown. A named id the run does not build, one already finished or with no
+  brief, is skipped as in any mode, its edges unread. The `--from-csv` sweep
+  and split adoption hold such a bundle with the same reason alone, and
+  `pdca waves` prints it after `unschedulable:` and exits 1. Publish itself
+  refuses a brief that declares such an edge, through `pdca publish <id>` and
+  the flow alike, before any git step and before the `Onto branch` hand-off, so
+  an edge that reaches publish anyway (an iterate-plan applied mid-run, whose
+  bundle is rebuilt in the same wave, or a bundle published by hand) puts
+  nothing on the host. An accepted bundle whose PR was not opened (its texts
+  failed, its publish failed or was refused, or opening the PR failed) is held
+  on no PR (exit 3) until `pdca publish <id>` opens it; for one publish
+  refuses, the hold line gives the refusal and its way out. An `Onto branch`
+  bundle with no edge adds its commit to the named PR as in any mode, and a
+  `Merges with` group is ignored, as under `"stack"`. With `[records].mode =
+  "pr"` the records branch and its draft PR go to the instance repo, as in a
+  single-bundle run.
 
 In merge mode the merge is unattended, so **publish refuses to open a PR against
 any branch this run produced** — the work must land on a base that exists
@@ -1296,6 +1341,17 @@ batch produced stops the run, and a PR on any other base is retargeted to its
 bundle's target base before it is readied and merged. That is the one retarget
 the harness makes: of a PR it is about to merge in merge mode, to the target its
 brief names. It never changes a brief's target.
+
+In none mode publish refuses the second shape too, through `pdca publish <id>`
+and the flow alike: a brief whose `Repo + branch target` names a branch another
+bundle's `publish.json` records builds on that bundle's work without declaring
+it, and none mode puts no bundle's work under another. Nothing is pushed, and
+the message names the branch, the bundle that published it and the ways out:
+point the target at the shared base, or declare `Depends on` that bundle and use
+`"stack"`. The branch is matched by its name alone: a PR branch name carries its
+issue id, so a same-named branch of another repository is all but impossible.
+An `Onto branch` record does not count (its branch is the head of a PR you
+chose), nor does a `publish.json` that cannot be read.
 
 `[driver].regate_between_waves` (default `false`) optionally re-runs your
 repo-scoped gates over each folded integration tip before the next wave builds

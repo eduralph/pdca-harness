@@ -1082,8 +1082,20 @@ def _publish_bundle(cfg: Config, d: Path, *, by: str, today: str,
         dry_run=cfg.publisher.mode == "stub", by=by, today=today, skip_if_no_target=True,
         texts_prevalidated=texts_prevalidated))
     if rc not in (0, None):  # None ⇒ _isolate already logged an exception
+        iid = d.name.removeprefix("issue_")
+        # A bundle none mode refuses (#927: an edge on its brief, or a target base another
+        # bundle's record names) is refused again by a bare re-run, so the line gives the
+        # refusal itself, with its way out: publish printed nothing of it when an earlier step
+        # of publish (its texts) stopped it first. The run's no-PR hold repeats it.
+        try:
+            refusal = publish.none_base_refusal(cfg, d)
+        except Exception:  # noqa: BLE001 — the line's wording never fails the run
+            refusal = ""
+        step = (f"`pdca publish {iid}` refuses it as it stands: "
+                f"{refusal.removeprefix('publish: ').rstrip('.')}" if refusal
+                else f"run `pdca publish {iid}`")
         print(f"flow: {d.name} is COMPLETE but publish did not complete (rc {rc}) — NOT "
-              f"published; run `pdca publish {d.name.removeprefix('issue_')}`.", file=sys.stderr)
+              f"published; {step}.", file=sys.stderr)
     after = _record_mtime(d)
     return rc is not None and after is not None and after != before
 
@@ -2926,6 +2938,11 @@ def _publish_cmd(cfg: Config, d: Path, target: tuple[str, str, str | None]) -> s
     what publish needs first where the files show it would refuse ``d`` as it stands, in the
     order publish refuses:
 
+    - none mode's refusals (#927, ``publish.none_base_refusal``), its text alone, with its way
+      out: a brief that declares a dependency edge, which publish refuses before any other
+      step, an ``Onto branch`` brief's included; else a target base that is a branch another
+      bundle's record names, which only a brief with no edge reaches, so one with no ``Stacks
+      on`` and no ``Onto branch`` either.
     - a hand-declared ``Stacks on`` parent with no branch publish can chain onto
       (``publish._stack_base_branch``, the reader publish's refusal uses): one archived to
       ``completed/``, as publish reads an active parent only (``publish._stacks_on_branch``,
@@ -2943,6 +2960,10 @@ def _publish_cmd(cfg: Config, d: Path, target: tuple[str, str, str | None]) -> s
     cmd = f"`pdca publish {d.name.removeprefix('issue_')}`"
     kind, _repo, base = target
     try:
+        none_refusal = publish.none_base_refusal(cfg, d)   # "" outside none mode
+        if none_refusal:
+            return (f"{cmd} (publish refuses it as it stands: "
+                    f"{none_refusal.removeprefix('publish: ').rstrip('.')})")
         if kind == "stacked":
             onto = brief.onto_branch(d / "brief.md")
             return (f"{cmd} (it adds a commit to the open PR whose head is "
@@ -2993,9 +3014,18 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
     hand-declared ``Stacks on`` whose parent has no branch on record, since the base its PR
     belongs on is then not known.
 
+    Under ``[driver].wave_mode = "none"`` only (#927), a record is also on target when it is
+    for the target an existing ``stack-base`` marker path gives (``publish.pr_target``'s
+    ``recorded``, the check's one read of the marker in that mode): no marker moves a base
+    there, yet a PR an earlier stack-mode run opened against the real base for a bundle it
+    stacked holds its patch. In stack and merge mode the one target is the marker's as publish
+    applies it. The record is parsed once a call, and every part of the check (the PR, both
+    targets, the patch digest) judges that one snapshot.
+
     The step a hold gives is ``pdca publish <id>``, with what publish needs first where the
     files show it would refuse ``d`` as it stands (:func:`_publish_cmd`), or none, for a
-    parent with no branch, which publish refuses. A record that names no PR may still be on
+    parent with no branch, which publish refuses (under none mode, the edge refusal publish
+    gives first). A record that names no PR may still be on
     one this check cannot see (it never asks the host): a PR opened by hand, or an earlier
     attempt's PR still open on the same branch, for which ``gh pr create`` opens no second
     one. Its line says so, and that the step then is to put that PR's URL in the record's
@@ -3010,6 +3040,18 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
         target = publish.pr_target(cfg, d) if shipped is not False else None
         if target is None:
             return ""
+        # The record, parsed once (#927): every part of the check below judges this one
+        # snapshot, so a record replaced while the check runs cannot answer two parts apart.
+        rec = publish._publish_record(d)
+        # Under "none" alone, the target an existing marker path gives (#927): no marker moves
+        # a base there, so a `Stacks on` bundle's PR belongs on its parent's branch, yet the
+        # one an earlier stack-mode run opened against the real base (#593) holds its patch as
+        # well. A record on that target is judged against it. Stack and merge mode take the one
+        # target, the marker's as publish applies it.
+        if cfg.wave_mode == "none" and isinstance(rec, dict):
+            other = publish.pr_target(cfg, d, recorded=True)
+            if other is not None and other != target and publish.on_pr_target(rec, other):
+                target = other
         kind, repo, base = target
         parent = brief.stacks_on(d / "brief.md")[0] if kind == "stacked-pr" else ""
     except Exception as exc:  # noqa: BLE001 — a bundle that cannot be read is not clean
@@ -3018,21 +3060,22 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
     if shipped is None:
         return ("its patch.diff cannot be read, so no PR is known to hold it. Restore that "
                 "file, then re-run.")
-    if base is None:
-        return (f"its brief stacks it on {parent} (`Stacks on`), but no publish record of "
-                f"{parent} names a branch, so the base its PR belongs on is not known, and "
-                f"publish refuses it. Publish {parent} (or restore its publish.json), or drop "
-                f"that `Stacks on` from the brief, then re-run.")
 
     def step() -> str:
         return f"Publish it with {_publish_cmd(cfg, d, target)}, then re-run."
 
+    if base is None:
+        lost = (f"its brief stacks it on {parent} (`Stacks on`), but no publish record of "
+                f"{parent} names a branch, so the base its PR belongs on is not known")
+        if cfg.wave_mode == "none":   # publish refuses the edge first (#927), its way out
+            return f"{lost}. {step()}"
+        return (f"{lost}, and publish refuses it. Publish {parent} (or restore its "
+                f"publish.json), or drop that `Stacks on` from the brief, then re-run.")
     if pushed is not None and d.name not in pushed:
         return f"this run accepted it, but no publish of it completed this run. {step()}"
-    if not (d / "publish.json").exists():
-        return f"it has no publish record (publish.json). {step()}"
-    rec = publish._publish_record(d)
     if not isinstance(rec, dict):
+        if rec is None and not (d / "publish.json").exists():
+            return f"it has no publish record (publish.json). {step()}"
         return f"its publish record (publish.json) cannot be read. {step()}"
     url = rec.get("pr_url")
     if not isinstance(url, str) or not url:
@@ -4146,6 +4189,11 @@ def _drive_and_act(
     (:func:`integrate.fold`) the **next** wave builds on. So a dependent builds on its
     prerequisite's accepted result within one run, as a reviewable PR stack the human
     merges (the harness never merges). Act runs **once** across the batch at the end.
+    In ``none`` mode (#927) nothing is folded, merged or carried, and no bundle's
+    ``stack-base`` marker is written or removed: each accepted bundle gets a draft PR against
+    its own target base, the waves only order the builds (``Conflicts with``), and a bundle
+    the run builds may declare no dependency edge (``waves.none_edges``: refused up front,
+    held at an adoption).
 
     The drive set is no longer frozen (#469): a bundle that reaches
     ``close-disposition = split`` while this run is driving it hands its children back to
@@ -4321,8 +4369,9 @@ def _drive_and_act(
             return {}
     # A re-issued run's finished named ids (#646): carried onto the line before wave 0 when
     # clean, else named in `held_finished`, which holds only their plain `Depends on`
-    # dependents. Only where a fold would run: stack mode, publishing on. One the no-PR check
-    # held (#926) is not clean: no PR holds its accepted patch, so its branch is no base.
+    # dependents. Only where a fold would run: stack mode, publishing on — never in merge or
+    # none mode (#927), which push no line. One the no-PR check held (#926) is not clean: no
+    # PR holds its accepted patch, so its branch is no base.
     held_finished: set[str] = set()
     # Each finished id the carry put on the line → the head it put there (#747): an in-run
     # fold may pin a bundle's conflict on one, as on a bundle it took itself.
@@ -4333,7 +4382,7 @@ def _drive_and_act(
     # every target.
     rerun = integrate.Rerun(run_batch)
     finished = _finished_named(cfg, batch, batch_names)
-    if do_publish and cfg.wave_mode != "merge":
+    if do_publish and cfg.wave_mode == "stack":
         _carry_finished(cfg, bundles, finished,
                         batch=run_batch, integ=integ, folded_tips=folded_tips,
                         held=held_finished, finished_heads=finished_heads, rerun=rerun,
@@ -4352,8 +4401,9 @@ def _drive_and_act(
     merge_mode = cfg.wave_mode == "merge"
     hold_unmerged = do_publish and cfg.publisher.mode != "stub"
     # Where a bundle can get a base of its own (#727): where the line folds for real — the
-    # same conditions, in stack mode only. Elsewhere every bundle is pointed as before.
-    own_bases = hold_unmerged and not merge_mode
+    # same conditions, in stack mode only. Elsewhere every bundle is pointed as before, and in
+    # none mode (#927) not at all: no marker is written or removed there.
+    own_bases = hold_unmerged and cfg.wave_mode == "stack"
     # Merge mode's pre-wave step (#839), not in `_runnable`, which runs for every wave and
     # only reads state: a merge can wait `merge_wait_secs` and changes the host.
     merge_notes: dict[tuple[str, str, str], str] | None = None
@@ -4454,7 +4504,10 @@ def _drive_and_act(
         # with the cause and the fix, and the rest of the wave goes on (#738), as an
         # unpushed bundle is held (#593). A broken shared worktree — the tree, or the branch
         # checked out in it, not put back — is no one bundle's: it stops the run, as a failed
-        # fold does (#631, #623), after naming each bundle held before it.
+        # fold does (#631, #623), after naming each bundle held before it. In none mode
+        # (#927) no bundle is pointed anywhere: the marker is never written or removed there,
+        # so one an earlier run left stays as it is, and the marker decision applies none
+        # (`publish.applied_stack_base`).
         if own_bases:
             failed: dict[str, tuple[str, integrate.IntegrationError]] = {}
             try:
@@ -4477,7 +4530,7 @@ def _drive_and_act(
                                  fold_next=bool(runnable) and k < len(wave_list) - 1)
             if not runnable:   # nothing of this wave left to build, publish or fold
                 continue
-        else:
+        elif cfg.wave_mode != "none":
             _point_at_integration(integ, runnable, folded_tips)
         # This wave's allowance is its own cap AND what is left of the run's pool, whichever
         # is smaller — the second term is the admission rule again, applied to the wave that
@@ -4490,10 +4543,10 @@ def _drive_and_act(
         # without a PR for that reason. The check merges onto the line as that fold will
         # find it: `folded_tips` (the carry's, or an earlier wave's fold), else the base.
         # The fold keeps its own hold (#674) for an override, or a branch that changed after
-        # its accept.
+        # its accept. Never in merge or none mode (#927): no fold runs there.
         same_wave = (_SameWave(wave=tuple(runnable), k=k, folded_tips=dict(folded_tips),
                                batch=tuple(run_batch))
-                     if (k < len(wave_list) - 1 and do_publish and not merge_mode
+                     if (k < len(wave_list) - 1 and do_publish and cfg.wave_mode == "stack"
                          and cfg.publisher.mode != "stub") else None)
         spent += _drive_wave(cfg, runnable, by=by, today=today,
                              max_passes=min(allowance, budget - spent), same_wave=same_wave)
@@ -4552,7 +4605,9 @@ def _drive_and_act(
         # wave, and by --no-publish). Default "stack": fold onto a run-scoped integration
         # branch the next wave builds on (fork-safe, no merge). Opt-in "merge": gh-merge the
         # wave's PRs so the next wave builds on the genuinely-merged base. Dry-run (stubbed
-        # publisher: offline rehearse / CI) prints the plan and changes nothing.
+        # publisher: offline rehearse / CI) prints the plan and changes nothing. "none"
+        # (#927): nothing — no fold, no merge, no "unpushed" hold; each bundle's PR is its
+        # own, and one that reached none is the no-PR check's at the end of the run.
         if k < len(wave_list) - 1 and do_publish:
             dry = cfg.publisher.mode == "stub"
             if cfg.wave_mode == "merge":
@@ -4582,7 +4637,7 @@ def _drive_and_act(
                     print(f"flow: wave {k} did not merge; STOPPING — later waves not run.",
                           file=sys.stderr)
                     break
-            else:  # default: stack — fold onto a per-target integration branch
+            elif cfg.wave_mode == "stack":  # default — fold onto a per-target integration branch
                 # An accepted, patched, targeted bundle whose branch was not pushed this run
                 # (texts failed draft/T4, or publish failed before or at its push — an
                 # earlier attempt's publish.json may still name the old, rejected branch)
@@ -4851,8 +4906,11 @@ def flow_batch(
             for name in held:
                 claims.release(cfg.bundle_root / name)
         if not bundles:
-            print("flow: nothing schedulable — every in-flight bundle is held on an "
-                  "unresolved dependency or a cycle.", file=sys.stderr)
+            # None mode holds a bundle for a declared dependency edge alone (#927).
+            why = ('is held for a dependency edge, which wave_mode = "none" refuses'
+                   if cfg.wave_mode == "none" else
+                   "is held on an unresolved dependency or a cycle")
+            print(f"flow: nothing schedulable — every in-flight bundle {why}.", file=sys.stderr)
             return {}
         return _drive_and_act(cfg, bundles, do_publish=do_publish, do_act=do_act, by=by,
                               today=today, max_passes=max_passes, claims=claims,

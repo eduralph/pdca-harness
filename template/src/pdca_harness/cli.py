@@ -1073,7 +1073,8 @@ def _status(cfg: Config, issue_id: str | None) -> int:
 def _waves(cfg: Config, ids: list[str]) -> int:
     """Print the computed dependency-wave plan for a batch — deterministic, no build
     (#wave-model). With no ids, schedules every in-flight briefed bundle. An unschedulable
-    graph (cycle / unresolved dep) is reported, not run."""
+    graph (cycle / unresolved dep, or under ``wave_mode = "none"`` any dependency edge on a
+    bundle it would schedule, #927) is reported, not run."""
     if ids:
         # The explicit-id branch applies the SAME terminal filter as the no-id scan
         # (#302 review rounds 3/9): `pdca flow <id>` skips a terminal bundle, so the
@@ -1109,8 +1110,10 @@ def _waves(cfg: Config, ids: list[str]) -> int:
     except ValueError as exc:
         print(f"unschedulable: {exc}", file=sys.stderr)
         return 1
-    print(f"{len(bundles)} bundle(s) → {len(plan)} wave(s) ({cfg.wave_mode} mode; "
-          f"each wave builds on the prior's accepted work):")
+    # None mode (#927) carries nothing between waves: they only order the builds.
+    how = ("each bundle builds on its own target base; waves only order the builds"
+           if cfg.wave_mode == "none" else "each wave builds on the prior's accepted work")
+    print(f"{len(bundles)} bundle(s) → {len(plan)} wave(s) ({cfg.wave_mode} mode; {how}):")
     for k, wave in enumerate(plan):
         print(f"  wave {k}: " + ", ".join(d.name.removeprefix("issue_") for d in wave))
     return 0
