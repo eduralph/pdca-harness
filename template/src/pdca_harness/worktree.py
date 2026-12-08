@@ -7,27 +7,43 @@ dedicated git **worktree** off the target's base branch, so the primary checkout
 never touched. The worktree path is exposed to the builder and gate commands as
 ``$PDCA_WORKTREE``.
 
-On by default (``[driver].worktree``); **best-effort** — a target that is missing,
-not a git checkout, or whose base can't be resolved silently falls back to in-place
-(returns ``None``), so enabling it never breaks a cycle. The worktree is **reset and
-reused** per cycle (reset to the base before each Do), keyed by lane slot so concurrent
-lanes get private worktrees (never ``cp`` a worktree — its ``.git`` is an absolute
-pointer; each is created in place by ``git worktree add``).
+On by default (``[driver].worktree``). A target that is missing or not a git checkout
+gets no worktree (returns ``None``): Do then edits the target checkout in place, never the
+harness instance, and refuses a target it cannot edit there (#1029). A git checkout whose
+base can't be resolved raises (#235); one whose lane cannot be reset or added returns
+``None`` too, and Do refuses it rather than edit the primary checkout. The worktree is
+**reset and reused** per cycle (reset to the base before each Do), keyed by lane slot so
+concurrent lanes get private worktrees (never ``cp`` a worktree — its ``.git`` is an
+absolute pointer; each is created in place by ``git worktree add``).
 
 The lane is a warm *checkout* cache, never a trusted *content* cache: a gating read
 (:func:`for_gate`) always reconstructs ``base + patch.diff`` rather than trust what Do
 left behind, and fails closed on any mismatch (issue #296).
+
+Nor is the lane's git state trusted (#1052). A builder writes its lane: the tree, the lane's
+own git dir (``HEAD``, ``index``, ``ORIG_HEAD``, a rebase or merge under way,
+``info/sparse-checkout``, ``logs/``, its ``commondir`` and ``gitdir``), the lane's ``.git``
+file, and the object store every lane shares. So every git the driver runs in a lane is
+plumbing on state it checked: the lane's ``.git`` must lead to its own git dir and back
+(:func:`_lane_git_dir`); a reset, the sweep and a put-back detach ``HEAD`` first
+(:func:`detach_at`), then check the tree out from no index or in-progress state the
+builder wrote (:func:`_checkout`); a tree a gate, ``pdca try``, a publish or the sweep reads
+is hashed against its commit, tree objects and files alike (:func:`_not_base`); and
+``patch.diff`` goes on reading no object from that store (:func:`_apply`).
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -67,10 +83,664 @@ class WorktreeError(Exception):
     """
 
 
+#: What every git :func:`_git` runs is told (#1029): run no hook and no fsmonitor command.
+#: A relative ``core.hooksPath`` (husky's ``.husky/_``) or ``core.fsmonitor`` resolves in the
+#: worktree git runs in, and a lane worktree is the tree a builder writes: a reset there
+#: would run the ``post-index-change`` it planted, with the driver's rights and outside
+#: any sandbox. A lane shares the primary checkout's common dir and config, so the primary is
+#: told the same (``fetch``, ``worktree add``): an exemption for it would reopen the channel.
+#: Nothing this does needs a hook — it fetches, resets, cleans, applies a patch and adds or
+#: removes worktrees, and the sweep (``sweep._git``) cleans and resets lanes through it. Git
+#: LFS content still arrives (its smudge is ``filter.lfs.*``, no hook); only LFS's
+#: ``post-checkout`` read-only bit on lockable files is lost. ``/dev/null`` holds no hook and
+#: no one can make one; an EMPTY ``core.fsmonitor`` is "off" to every git (2.36+ reads it as
+#: boolean false; older git takes it as "no hook"), where ``false`` would make an older git
+#: run a command named ``false``. A command set in the repository's config itself (a
+#: ``filter.<driver>.smudge``, a ``core.sshCommand``) is not stopped here: docs/04-do.md
+#: lists that residual.
+_NO_HOOKS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=")
+
+
 def _git(repo: Path, *args: str) -> int:
-    """Run ``git -C repo args``, quietly; return the exit code (no raise)."""
-    return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True).returncode
+    """Run ``git -C repo args`` with no hook and no fsmonitor (:data:`_NO_HOOKS`), quietly;
+    return the exit code (no raise).
+
+    Git is also told that ``repo`` is the work tree (``--work-tree``, #1029). A
+    ``core.worktree`` in the shared ``<common>/config`` (with ``extensions.worktreeConfig``
+    on) or in a worktree's ``config.worktree`` would otherwise send git elsewhere: a lane's
+    checkout (``read-tree -u``) / ``clean -ffdxq`` would then wipe whatever directory a
+    builder named there, no hook involved. ``--work-tree`` overrides any ``core.worktree``.
+    Every caller hands in the top of a checkout (a lane, an overflow or pinned tree, the
+    primary), so for the primary's ``fetch`` and ``worktree add`` it names the tree they
+    already run in."""
+    return _git_out(repo, *args)[0]
+
+
+def _git_out(repo: Path, *args: str, stdin: bytes | None = None, objects: str | None = None,
+             index: str | None = None) -> tuple[int, bytes]:
+    """The git :func:`_git` runs, with what it wrote to its standard output, as bytes.
+    ``objects``: an object directory of the driver's own, which git reads and writes objects
+    in instead of the store every lane shares, with no alternate and no fetch of an object it
+    lacks (#1052). ``index``: an index file of the driver's own, read and written in place of
+    the work tree's."""
+    env = None if objects is None and index is None else dict(os.environ)
+    if objects is not None:
+        env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
+        env.update(GIT_OBJECT_DIRECTORY=objects, GIT_NO_LAZY_FETCH="1")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = index
+    run = subprocess.run(["git", *_NO_HOOKS, "-C", str(repo), "--work-tree",
+                          os.path.abspath(repo), *args], input=stdin, capture_output=True,
+                         env=env)
+    return run.returncode, run.stdout
+
+
+def _commit_id(repo: Path, ref: str) -> str | None:
+    """The id of the commit ``ref`` names in ``repo`` (peeled), or None."""
+    rc, out = _git_out(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    oid = out.decode("ascii", "replace").strip()
+    return oid if rc == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) else None
+
+
+#: The most the driver reads of a lane's ``.git``, ``commondir`` or ``gitdir``: git writes one
+#: path on one line there.
+_LINK_MAX = 4096
+
+
+def _small_file(p, cap: int = _LINK_MAX) -> bytes | str | None:
+    """What ``p`` reads as: its bytes, ``None`` when absent, or ``"?"`` when it is no regular
+    file (git follows a link; nothing git writes there is one), is larger than ``cap``, or
+    cannot be read. From ONE descriptor opened without following a link, read no further
+    than ``cap``, and without waiting for a writer, so a FIFO there does not hold the driver.
+    A host with no ``O_NOFOLLOW`` (Windows) gets the same guarantee another way: the path is
+    looked at first without following a link, and the descriptor must then be that same
+    regular file, so a link put there in between reads ``"?"`` too. The one reader of what a
+    builder may have written on the way git finds a repository: #1029's checks
+    (``leaves._link_state``) and the lane's own (:func:`_lane_git_paths`, #1052). Never
+    raises."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        seen = None if nofollow else os.lstat(p)
+        if seen is not None and not stat.S_ISREG(seen.st_mode):
+            return "?"
+        fd = os.open(p, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001 — a link (ELOOP), a NUL in a path: not git's file
+        return "?"
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_size > cap
+                or (seen is not None
+                    and (st.st_dev, st.st_ino) != (seen.st_dev, seen.st_ino))):
+            return "?"
+        data = os.read(fd, cap + 1)
+        return data if len(data) <= cap else "?"
+    except Exception:  # noqa: BLE001 — never raises
+        return "?"
+    finally:
+        os.close(fd)
+
+
+def _line(p: str) -> bytes | None:
+    """The line regular file ``p`` holds (:func:`_small_file`), its line end taken off as git
+    takes it off; None for anything else."""
+    data = _small_file(p)
+    return data.rstrip(b"\r\n") if isinstance(data, bytes) else None
+
+
+def _lane_git_paths(wt: Path) -> tuple[str, str] | None:
+    """``(git dir, common dir)`` of lane ``wt`` as the files alone say it, no git run in the
+    lane (#1052); None unless the lane's ``.git`` leads into ``worktrees/`` of the git dir of
+    the checkout the lane was made beside (:func:`_wt_dir`; asked of that checkout, never of
+    the lane), that git dir's ``commondir`` leads back to it, and its ``gitdir`` names this
+    lane's ``.git``. Both are real paths: a link on the way leads elsewhere, and fails."""
+    name, suffix, slot = wt.name.rpartition(WT_SUFFIX)
+    if not (name and suffix and re.fullmatch(r"(-l[0-9]+)?", slot)):
+        return None
+    primary = wt.parent / name
+    try:
+        rc, top = _git_out(primary, "rev-parse", "--git-common-dir")
+        if rc != 0 or not top.strip():
+            return None
+        common = os.path.realpath(os.path.join(primary, os.fsdecode(top.strip())))
+        dotgit = _line(os.path.join(wt, ".git"))
+        if dotgit is None or not dotgit.startswith(b"gitdir: "):
+            return None
+        gitdir = os.path.realpath(os.path.join(wt, os.fsdecode(dotgit[len(b"gitdir: "):])))
+        commondir = _line(os.path.join(gitdir, "commondir"))
+        back = _line(os.path.join(gitdir, "gitdir"))
+        if (os.path.dirname(gitdir) != os.path.join(common, "worktrees")
+                or commondir is None or back is None
+                or os.path.realpath(os.path.join(gitdir, os.fsdecode(commondir))) != common
+                or os.path.realpath(os.path.join(gitdir, os.fsdecode(back.strip())))
+                != os.path.realpath(os.path.join(wt, ".git"))):
+            return None
+        return gitdir, common
+    except (OSError, ValueError):
+        return None
+
+
+def _lane_settings_ok(gitdir: str) -> bool:
+    """Whether the ``config.worktree`` in a lane's git dir ``gitdir`` sets nothing beyond the
+    keys ``git sparse-checkout`` writes (#1052; #1029's parser, ``leaves._settings``). With
+    ``extensions.worktreeConfig`` on, git applies that file to every git run in the lane, and
+    a builder writes it: a ``filter.<driver>.smudge``, or a ``core.attributesFile`` naming a
+    file of its own, has the driver's next reset, gate read or sweep run what it names as the
+    driver, outside every sandbox. #1029 puts the file back once the builder stops, but a
+    driver killed while the builder ran does not, so it is read here, before any git runs in
+    the lane. Any other setting fails, whoever wrote it — what ``git worktree add`` copied
+    there from the main checkout's own ``config.worktree`` included, for the driver cannot
+    tell the two apart. A file that cannot be read as plain settings, or over the cap,
+    fails."""
+    from . import leaves  # lazy: leaves imports worktree (as `_target` imports publish)
+    return leaves._settings(_small_file(os.path.join(gitdir, "config.worktree"),
+                                        leaves._CONFIG_READ_MAX)) == ()
+
+
+def _added_refused(wt: Path) -> str:
+    """Why the driver runs no git in lane ``wt``, which ``git worktree add`` has just made, or
+    ``""`` when :func:`_lane_git_dir` accepts it (#1052). Git copies the main checkout's own
+    ``config.worktree`` into every worktree it adds, so a setting there beyond sparse
+    checkout's own keys (a ``user.name``, say) is in the new lane's, and refuses it as one a
+    builder wrote there would (:func:`_lane_settings_ok`): this names that file, and where the
+    setting came from."""
+    if _lane_git_dir(wt) is not None:
+        return ""
+    found = _lane_git_paths(wt)
+    if found is not None and not _lane_settings_ok(found[0]):
+        return (f"its git dir's `config.worktree` ({os.path.join(found[0], 'config.worktree')}), "
+                "which `git worktree add` copies from the main checkout's own, sets more than "
+                "sparse checkout's own keys, and the driver runs no git in such a lane. Take "
+                "those settings out of the main checkout's `config.worktree` (`git config "
+                "--worktree --list` there lists them), then remove the lane (`git worktree "
+                "remove --force <lane>`, from the main checkout)")
+    return ("its `.git` and its git dir do not lead to each other, or git cannot read its "
+            "HEAD; remove the lane (`git worktree remove --force <lane>`, from the main "
+            "checkout)")
+
+
+def _lane_git_dir(wt: Path) -> str | None:
+    """Lane ``wt``'s own git dir, or None unless its files lead there and back
+    (:func:`_lane_git_paths`), its ``HEAD`` is a regular file, a ``reftable`` there is a
+    directory, its ``config.worktree`` sets nothing beyond sparse checkout's own keys
+    (:func:`_lane_settings_ok`), and git, asked only then, finds the same git dir and common
+    dir (#1052).
+
+    A builder writes the lane's ``.git`` and its git dir, and may make a repository wherever
+    it writes. Git sent there would run what that repository's config names (a
+    ``filter.<driver>.smudge`` as files are checked out) as the driver, outside every sandbox;
+    sent to the main checkout's git dir or another lane's, it would write that ``HEAD`` and
+    index. The lane's own ``config.worktree`` can name such a filter too. Every git opens
+    ``HEAD`` to tell a git dir is one, and waits for ever on a FIFO there. Where refs lie in
+    a reftable, the lane's own refs — its ``HEAD`` among them — are what its ``reftable/``
+    holds, and git reads and writes them wherever that leads: a link there to the main
+    checkout's ``reftable/`` has the lane read that checkout's ``HEAD`` and an ``update-ref``
+    in the lane write it. So the driver looks at those files itself first, running no git in
+    the lane."""
+    found = _lane_git_paths(wt)
+    if found is None:
+        return None
+    gitdir, common = found
+    try:
+        if not stat.S_ISREG(os.lstat(os.path.join(gitdir, "HEAD")).st_mode):
+            return None
+        reftable = os.path.join(gitdir, "reftable")
+        if os.path.lexists(reftable) and not stat.S_ISDIR(os.lstat(reftable).st_mode):
+            return None
+        if not _lane_settings_ok(gitdir):
+            return None
+        rc, out = _git_out(wt, "rev-parse", "--absolute-git-dir", "--git-common-dir")
+        seen = [os.fsdecode(line) for line in out.splitlines()]
+        if (rc != 0 or len(seen) != 2 or os.path.realpath(seen[0]) != gitdir
+                or os.path.realpath(os.path.join(wt, seen[1])) != common):
+            return None
+        return gitdir
+    except (OSError, ValueError):
+        return None
+
+
+def _clear_head_log(gitdir: str) -> bool:
+    """Take out what a builder put at lane git dir ``gitdir``'s ``logs`` in place of a
+    directory, or at ``logs/HEAD`` in place of a file of its own: a link, a FIFO, a second
+    name of another file (#1052). Git appends a line there each time it writes HEAD, through a
+    link or a hard link — making or growing a file wherever it leads, outside every sandbox —
+    and onto a FIFO it waits for ever. The entry itself goes, never what it leads to; git
+    makes the log again. True when nothing else is left there; False when it could not be
+    taken out (a directory at ``logs/HEAD``)."""
+    logs = os.path.join(gitdir, "logs")
+    try:
+        for path, kind in ((logs, stat.S_ISDIR), (os.path.join(logs, "HEAD"), stat.S_ISREG)):
+            try:
+                st = os.lstat(path)
+                if kind(st.st_mode) and (kind is stat.S_ISDIR or st.st_nlink == 1):
+                    continue
+            except FileNotFoundError:
+                return True
+            os.unlink(path)
+            return True
+    except OSError:
+        return False
+    return True
+
+
+def detach_at(wt: Path, base: str, *, gitdir: str | None = None) -> bool:
+    """Point lane ``wt``'s HEAD straight at the commit ``base`` names, whatever HEAD names now:
+    ``update-ref --no-deref`` writes HEAD itself and moves no ref (#1052), and logs it in the
+    lane's own ``logs/HEAD`` alone (:func:`_clear_head_log`). ``gitdir``: the lane's git dir,
+    when the caller has just checked it (:func:`_lane_git_dir`). True when done."""
+    gitdir = gitdir or _lane_git_dir(wt)
+    return (gitdir is not None and _clear_head_log(gitdir)
+            and _git(wt, "update-ref", "--no-deref", "HEAD", base) == 0)
+
+
+#: Given to the git that adds a worktree for the driver (#1052); a lane's reset is told so by
+#: :func:`_checkout`: every file of the commit is checked out, whatever sparse checkout the
+#: repository is set to. A lane's patterns (``info/sparse-checkout``) lie in its own git dir,
+#: which a builder writes, so a file they leave out may be one a builder left out, and no
+#: check of the files there could tell the two apart.
+_FULL = ("-c", "core.sparseCheckout=false")
+
+#: What a lane's own git dir holds of an operation under way — a reset, merge, rebase or
+#: ``git am``, cherry-pick, revert, bisect or notes merge — files and directories alike, which
+#: porcelain git reads and acts on (#1052). A builder writes that git dir. An ``ORIG_HEAD``
+#: naming a branch (``ref: refs/heads/main``) has the next ``git reset`` move that branch to
+#: the lane's HEAD; a ``MERGE_AUTOSTASH`` naming a commit has the next ``reset`` or
+#: ``checkout`` store it as a stash entry; a ``rebase-merge/`` whose ``head-name`` names
+#: ``main`` has the ``git rebase --abort`` that ``git status`` then suggests move ``main`` to
+#: the ``orig-head`` the builder wrote; a ``BISECT_START`` naming a branch has ``git bisect
+#: reset`` put the lane on it. So the driver runs no porcelain git in a lane, and
+#: :func:`_checkout` removes them all, for whoever runs git there next.
+_LANE_STATE = ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR",
+               "MERGE_AUTOSTASH", "AUTO_MERGE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+               "REBASE_HEAD", "SQUASH_MSG", "rebase-merge", "rebase-apply", "sequencer",
+               "BISECT_START", "BISECT_LOG", "BISECT_NAMES", "BISECT_TERMS",
+               "BISECT_EXPECTED_REV", "BISECT_ANCESTORS_OK", "BISECT_RUN", "BISECT_HEAD",
+               "BISECT_FIRST_PARENT", "NOTES_MERGE_PARTIAL", "NOTES_MERGE_REF",
+               "NOTES_MERGE_WORKTREE")
+
+#: Of :data:`_LANE_STATE`, the names git keeps as refs (#1052). Where a repository's refs lie
+#: in a reftable (``--ref-format=reftable``) they are not files: they live in the lane's own
+#: ``reftable/``, so taking out a file of that name removes nothing, and an ``ORIG_HEAD`` there
+#: naming ``main`` has a person's next ``git reset`` move ``main``. So :func:`_checkout` also
+#: deletes each one as a ref (``update-ref --no-deref``: the name itself, never a branch it
+#: names), which works with either ref store. ``FETCH_HEAD`` and ``MERGE_HEAD`` are files with
+#: either store; git refuses to write them as refs.
+_LANE_REFS = ("ORIG_HEAD", "MERGE_AUTOSTASH", "AUTO_MERGE", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+              "REBASE_HEAD", "BISECT_HEAD", "BISECT_EXPECTED_REV", "NOTES_MERGE_PARTIAL",
+              "NOTES_MERGE_REF")
+
+
+def _take_out(path: str) -> None:
+    """Remove ``path``: a directory with all it holds, anything else (a link, a FIFO, a file)
+    as the entry itself, never what it leads to. Absent is done; raises ``OSError`` when it
+    could not be removed (``shutil.rmtree`` refuses a link put there meanwhile)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def _tree_paths(wt: Path, rev: str) -> set[bytes] | None:
+    """Every path the tree of commit ``rev`` holds, as ``ls-tree`` lists it in ``wt``; None
+    when git cannot list it."""
+    rc, out = _git_out(wt, "ls-tree", "-r", "-z", "--full-tree", "--name-only", rev)
+    return set(filter(None, out.split(b"\0"))) if rc == 0 else None
+
+
+def _head_paths(wt: Path) -> set[bytes] | None:
+    """The paths of the tree lane ``wt``'s HEAD commit holds, read before a reset or a put-back
+    moves HEAD (#1052): what the new tree lacks of them goes, as ``reset --hard`` took out a
+    tracked file the new tree lacks. Read from that commit's tree, never from the lane's
+    index, which a builder writes: an index that leaves a file out keeps none. Empty when
+    HEAD names no commit; None when it names one whose tree git cannot list."""
+    head = _commit_id(wt, "HEAD")
+    return set() if head is None else _tree_paths(wt, head)
+
+
+def _remove_gone(wt: Path, had: set[bytes], now: set[bytes]) -> bool:
+    """Remove from lane ``wt`` each file the previous HEAD's tree ``had`` and the tree just
+    checked out (``now``) lacks, ignored or not (#1052). Nothing is removed through a link or
+    outside the lane: a path with a directory on it that is a link, or that is a directory
+    itself, or that names ``..`` or ``.git``, is left; so is one that is the very file a path
+    of ``now`` names (a name that differs only by letter case, on a file system that ignores
+    case). False when a file could not be removed."""
+    folded: dict[bytes, list[bytes]] = {}
+    for path in now:
+        folded.setdefault(path.lower(), []).append(path)
+    for path in sorted(had - now):
+        parts = path.split(b"/")
+        if any(p in (b"", b".", b"..") or p.lower() == b".git" for p in parts):
+            continue
+        at = Path(wt)
+        try:
+            for part in parts[:-1]:
+                at = at / os.fsdecode(part)
+                if not stat.S_ISDIR(os.lstat(at).st_mode):
+                    break
+            else:
+                at = at / os.fsdecode(parts[-1])
+                st = os.lstat(at)
+                if stat.S_ISDIR(st.st_mode) or any(
+                        os.path.lexists(wt / os.fsdecode(kept))
+                        and os.path.samestat(st, os.lstat(wt / os.fsdecode(kept)))
+                        for kept in folded.get(path.lower(), ())):
+                    continue
+                os.unlink(at)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
+def _checkout(wt: Path, oid: str, had: set[bytes] | None = None, *, gitdir: str) -> bool:
+    """Make lane ``wt``'s index and files the tree of commit ``oid`` (a full id), every file of
+    it, writing no ref (#1052); True when done. ``gitdir``: the lane's own git dir, just
+    checked (:func:`_lane_git_dir`). A builder writes that git dir, so the lane's index is
+    removed first, and with it any skip-worktree flag, stat data or link to another file the
+    builder put there: git writes a new index through a link at ``index``, into the bundle or
+    over another lane's index. What :data:`_LANE_STATE` names goes too: as files, and those of
+    them git keeps as refs as refs as well (:data:`_LANE_REFS`), in one transaction that must
+    succeed. Then plumbing alone (``read-tree --reset -u``, sparse checkout off, its patterns
+    unread) checks the tree out. ``had``: the paths of the tree checked out before
+    (:func:`_head_paths`); each one ``oid`` lacks is removed (:func:`_remove_gone`). Any other
+    file the old index tracked and ``oid`` lacks is left untracked, for the caller's
+    ``clean``."""
+    try:
+        for name in ("index", *_LANE_STATE):
+            _take_out(os.path.join(gitdir, name))
+    except OSError:
+        return False
+    if _git_out(wt, "update-ref", "--no-deref", "--stdin",
+                stdin=b"".join(b"delete %s\n" % name.encode() for name in _LANE_REFS))[0] != 0:
+        return False
+    if _git(wt, "read-tree", "--reset", "-u", "--no-sparse-checkout", oid) != 0:
+        return False
+    if not had:
+        return True
+    now = _tree_paths(wt, oid)
+    return now is not None and _remove_gone(wt, had, now)
+
+
+def _reset(wt: Path, base: str, *clean: str, record: dict | None = None) -> bool:
+    """Reset lane ``wt`` to the commit ``base`` (a full id) and clean it (``clean`` its flags),
+    HEAD detached there first (#1052). A builder writes its lane's own git dir, HEAD included.
+    Had it pointed HEAD at ``main``, another lane's branch or a new name, ``reset --hard``
+    would move or make that branch, outside every sandbox. Detached first (:func:`detach_at`)
+    and checked out by :func:`_checkout`, the reset writes no ref but the lane's HEAD, through
+    no link the builder left there, and removes what the previous HEAD's tree held and
+    ``base`` lacks (:func:`_head_paths`). A lane whose HEAD cannot be detached is left as it
+    was: nothing is checked out before HEAD is. ``record``, when given, gets ``base`` as
+    ``record["base"]`` the moment HEAD is detached there, and not before: from then on the
+    lane is no longer as it was found."""
+    gitdir = _lane_git_dir(wt)
+    if gitdir is None:
+        return False
+    had = _head_paths(wt)
+    if had is None or not detach_at(wt, base, gitdir=gitdir):
+        return False
+    if record is not None:
+        record["base"] = base
+    return _checkout(wt, base, had, gitdir=gitdir) and _git(wt, "clean", *clean) == 0
+
+
+def _apply(tree: Path, patch: Path) -> int:
+    """``git apply`` of ``patch`` in ``tree``, reading no object from the store every lane
+    shares (#1052); its exit code. A builder writes that store. A ``GIT binary patch`` hunk
+    with a full ``index`` line has ``git apply`` take the postimage from the store, unhashed,
+    whenever an object with that id is there — so a builder that stored other bytes under the
+    id its own patch names would have them gated. Run with an empty object directory of the
+    driver's own instead, ``git apply`` finds no such object, applies the hunk's own data and
+    checks the result against that id; a text hunk reads no object at all."""
+    with tempfile.TemporaryDirectory(prefix="pdca-objects-") as empty:
+        return _git_out(tree, "apply", str(patch.resolve()), objects=empty)[0]
+
+
+#: The hash of each object format git writes (``extensions.objectFormat``), by the length of
+#: the ids it gives.
+_OBJECT_HASHES = {40: hashlib.sha1, 64: hashlib.sha256}
+
+
+def _object_id(new, kind: bytes, body: bytes) -> str:
+    """The id git gives an object of ``kind`` holding ``body``, ``new`` the format's hash."""
+    return new(kind + b" %d\0" % len(body) + body).hexdigest()
+
+
+#: What to do about an object in the store every lane shares that does not hold what its id
+#: says (#1052): the end of every reason :func:`_not_base` gives for one.
+_STORE = ("a builder can write the object store every lane shares (docs 04): `git fsck` in "
+          "the main checkout names the object whose content is not its id; remove that object "
+          "and fetch it again, then retry")
+
+#: Why :func:`_not_base` refuses a file a checkout filter rewrites when checking its cleaned
+#: content out again does not give back its bytes (#1052). The store may hold other content
+#: under its id, or the base may commit it in a form the filter does not give back as it is;
+#: which of the two cannot be told without the store, and `git fsck` finds nothing in the
+#: second, so it is not sent there.
+_FILTERED = ("is a file a checkout filter rewrites (an `ident`, `text`, `eol` or `filter` "
+             "attribute), and its bytes cannot be verified without the object store: checking "
+             "out again, from an object directory of the driver's own, the content it cleans "
+             "to does not give back its bytes. Either the store holds other content under its "
+             "id, or the base commits it in a form the filter does not give back unchanged (an "
+             "`$Id$` already expanded, for one), which the driver does not support: commit it "
+             "on the base as `git add --renormalize` writes it, then retry")
+
+
+def _canon_mode(mode: bytes) -> bytes:
+    """The mode of a tree entry stored as ``mode`` once git reads it (git's ``canon_mode``),
+    which is what ``read-tree`` writes into the index; ``40000`` for a subtree (#1052). A tree
+    written long ago or by another tool may store ``100664`` (read as ``100644``) or a
+    zero-padded ``040000``, and git takes both. Raises ``ValueError`` on anything but octal
+    digits, which git refuses to read too."""
+    if not re.fullmatch(rb"[0-7]+", mode):
+        raise ValueError(f"a tree entry's mode {mode!r} is no octal number")
+    m = int(mode, 8)
+    kind = m & 0o170000
+    if kind == 0o100000:
+        return b"100755" if m & 0o100 else b"100644"
+    if kind == 0o120000:
+        return b"120000"
+    if kind == 0o040000:
+        return b"40000"
+    return b"160000"
+
+
+def _stored_tree(wt: Path, new, root: str) -> tuple[list[tuple[bytes, bytes, bytes]], str]:
+    """What the tree ``root`` holds, read from its tree objects as they are stored, each hashed
+    against its id from the root down (#1052): ``(entries, "")`` — ``(mode, id, path)`` of
+    every entry but a subtree, each mode as git reads it (:func:`_canon_mode`) — or ``([],
+    why)`` for the first tree that could not be read or is not its id. A tree is hashed as it
+    is stored, so one whose bytes git would no longer write (an old mode) is still its id.
+    One ``cat-file --batch`` per level of directories, however many trees a level holds."""
+    size = len(root) // 2
+    entries: list[tuple[bytes, bytes, bytes]] = []
+    level = [(root, b"")]
+    while level:
+        rc, out = _git_out(wt, "cat-file", "--batch",
+                           stdin=b"".join(oid.encode() + b"\n" for oid, _prefix in level))
+        if rc != 0:
+            return [], "git could not read the trees it checked out"
+        at, below = 0, []
+        for oid, prefix in level:
+            end = out.index(b"\n", at)
+            head, at = out[at:end].split(b" "), end + 1
+            where = repr(os.fsdecode(prefix)) if prefix else "at the top"
+            if len(head) != 3 or head[0] != oid.encode() or head[1] != b"tree":
+                return [], f"git could not read the tree {where} ({oid[:12]})"
+            body = out[at:at + int(head[2])]
+            at += len(body) + 1
+            if _object_id(new, b"tree", body) != oid:
+                return [], (f"the object stored for the tree {where} ({oid[:12]}) does not "
+                            f"hash to that id: {_STORE}")
+            i = 0
+            while i < len(body):
+                space = body.index(b" ", i)
+                nul = body.index(b"\0", space)
+                mode, name = _canon_mode(body[i:space]), body[space + 1:nul]
+                child, i = body[nul + 1:nul + 1 + size].hex(), nul + 1 + size
+                if mode == b"40000":
+                    below.append((child, prefix + name + b"/"))
+                else:
+                    entries.append((mode, child.encode(), prefix + name))
+        level = below
+    return entries, ""
+
+
+def _c_quoted(path: bytes) -> bytes:
+    """``path`` as one C-quoted line, which ``hash-object --stdin-paths`` reads back exactly."""
+    return b'"' + b"".join(bytes([c]) if 0x20 <= c < 0x7F and c not in b'"\\' else b"\\%03o" % c
+                           for c in path) + b'"'
+
+
+def _hashes(wt: Path, paths: list[bytes], *, objects: str | None = None) -> list[bytes] | None:
+    """The id of each file ``paths`` names in ``wt``, as ``hash-object`` gives it: of its bytes
+    as they are or, with ``objects``, through the repository's own filters and end-of-line
+    conversion, as ``git add`` would store them, each written into ``objects`` (an object
+    directory of the driver's own). None when git could not hash every one."""
+    how = ("-w",) if objects is not None else ("--no-filters",)
+    rc, out = _git_out(wt, "hash-object", *how, "--stdin-paths",
+                       stdin=b"".join(_c_quoted(p) + b"\n" for p in paths), objects=objects)
+    got = out.split()
+    return got if rc == 0 and len(got) == len(paths) else None
+
+
+def _same_bytes(a: Path, b: Path) -> bool:
+    """Whether files ``a`` and ``b`` hold the same bytes, read a block at a time; False when
+    either cannot be read."""
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                x, y = fa.read(1 << 16), fb.read(1 << 16)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def _not_as_checked_out(wt: Path, files: list[tuple[bytes, bytes, bytes, bytes]]
+                        ) -> list[tuple[bytes, bool]] | None:
+    """Of ``files`` — ``(mode, id, path, raw)`` of files in ``wt`` whose bytes as they are hash
+    to ``raw``, not to their entry's id — those a checkout of that id would not write as they
+    are, each as ``(path, filtered)``: whether a checkout filter rewrites that file (#1052).
+    None when git could not tell.
+
+    A file a filter rewrites as it is checked out (``ident``'s ``$Id$``, ``eol=crlf``, an LFS
+    pointer) hashes to its id only through the repository's filters. But a filter maps many
+    contents to one, so content swapped in under that id can clean back to it too: a CRLF
+    ``gate.sh`` under ``*.sh text eol=lf`` cleans to the LF script, and an ``ident`` line the
+    filter collapses to ``$Id$`` can carry code. So the cleaned content is written into an
+    object directory of the driver's own — never the store every lane shares, which a builder
+    writes — and checked out again from there alone, through an index of the driver's own: a
+    file matches only when its cleaned content hashes to its id AND checking that content out
+    again gives back its bytes on disk. A file that cleans to its bytes as they are is one no
+    filter rewrites. One ``hash-object`` and one ``checkout-index`` check every such file,
+    however many there are."""
+    if not files:
+        return []
+    with tempfile.TemporaryDirectory(prefix="pdca-objects-") as private:
+        objects, index = os.path.join(private, "objects"), os.path.join(private, "index")
+        again = os.path.join(private, "again", "")
+        os.mkdir(objects)
+        got = _hashes(wt, [f[2] for f in files], objects=objects)
+        if got is None:
+            return None
+        same = [f[:3] for f, now in zip(files, got) if now == f[1]]
+        odd = [(f[2], now != f[3]) for f, now in zip(files, got) if now != f[1]]
+        if same:
+            if (_git_out(wt, *_FULL, "update-index", "-z", "--index-info",
+                         stdin=b"".join(b"%s %s\t%s\0" % f for f in same),
+                         objects=objects, index=index)[0] != 0
+                    or _git_out(wt, *_FULL, "checkout-index", "--all", "--force",
+                                f"--prefix={again}", objects=objects, index=index)[0] != 0):
+                return None
+            odd += [(path, True) for _mode, _oid, path in same
+                    if not _same_bytes(Path(again, os.fsdecode(path)), wt / os.fsdecode(path))]
+        return odd
+
+
+def _not_base(wt: Path, base: str) -> str:
+    """Why the files ``wt`` holds — just checked out at the commit ``base`` names (or added off
+    it) and cleaned — are not exactly that commit's tree, or ``""`` (#1052). A reason for an
+    object the store holds other content under ends with what to do (:data:`_STORE`), and so
+    does one for a file a filter rewrites (:data:`_FILTERED`).
+
+    A builder may write the object store all lanes and the primary checkout share, so an
+    object there is not taken for what its id says: a builder can put other content under an
+    id that is there, and git checks no object it checks out. So the commit is hashed against
+    its id, then each tree object from the root down (:func:`_stored_tree`) — a tree storing a
+    mode git reads otherwise (``100664``, a zero-padded ``040000``) is hashed as it is stored
+    — and the index the checkout wrote must list exactly what those trees hold, modes as git
+    reads them. Every file is hashed against its entry too: a file matches when its bytes
+    hash to that id (a CRLF file committed under ``text=auto`` is checked out byte for byte),
+    or — a file a filter rewrites as it is checked out — when its cleaned content does AND
+    checking that content out again, from an object directory of the driver's own, gives back
+    its bytes (:func:`_not_as_checked_out`). A symbolic link is hashed by its target. ``base``
+    comes from a ref, which no builder writes. An entry flagged skip-worktree is a mismatch:
+    the driver checks every file out (:data:`_FULL`, :func:`_checkout`), so a flag could only
+    mean a file was left out. Not read: anything in a submodule's directory (a gitlink, mode
+    ``160000``) — no checkout of the commit writes there, and a file a builder put there is
+    not seen (docs 04). A check that cannot finish is a mismatch too."""
+    try:
+        new = _OBJECT_HASHES.get(len(base))
+        rc, body = _git_out(wt, "cat-file", "commit", base)
+        if new is None or rc != 0:
+            return f"git could not read the commit {base}"
+        if _object_id(new, b"commit", body) != base:
+            return f"the object stored for the commit {base} does not hash to that id: {_STORE}"
+        tree = re.match(rb"tree ([0-9a-f]+)\n", body)
+        if tree is None:
+            return f"git could not read the tree the commit {base} names"
+        stored, why = _stored_tree(wt, new, tree.group(1).decode())
+        if why:
+            return why
+        rc, listing = _git_out(wt, "ls-files", "--stage", "-t", "-z")
+        if rc != 0:
+            return f"git could not list what was checked out at {base}"
+        entries = []
+        for item in filter(None, listing.split(b"\0")):
+            meta, path = item.split(b"\t", 1)
+            tag, mode, oid, stage = meta.split(b" ")
+            if stage != b"0":
+                return f"{os.fsdecode(path)!r} is unmerged after the reset"
+            if tag == b"S":
+                return (f"{os.fsdecode(path)!r} is flagged skip-worktree, so the file may not "
+                        "be there to check")
+            entries.append((mode, oid, path))
+        if sorted(entries) != sorted(stored):
+            off = min(set(entries) ^ set(stored), key=lambda e: e[2])
+            return (f"the index the checkout wrote does not list what the tree of {base[:12]} "
+                    f"holds, at {os.fsdecode(off[2])!r}")
+        files = [entry for entry in entries if entry[0] not in (b"160000", b"120000")]
+        got = _hashes(wt, [path for _mode, _oid, path in files])
+        if got is None:
+            return "git could not hash the files that were checked out"
+        odd = _not_as_checked_out(wt, [(*f, now) for f, now in zip(files, got) if now != f[1]])
+        if odd is None:
+            return ("git could not check out again, from an object directory of the driver's "
+                    "own, the files a filter rewrote as they were checked out")
+        for mode, oid, path in entries:
+            p = wt / os.fsdecode(path)
+            if mode == b"120000" and oid != _object_id(
+                    new, b"blob", os.fsencode(os.readlink(p)) if os.path.islink(p)
+                    else p.read_bytes()).encode():
+                odd.append((path, False))
+        if not odd:
+            return ""
+        path, filtered = min(odd)
+        if filtered:
+            return f"{os.fsdecode(path)!r} {_FILTERED}"
+        return (f"{os.fsdecode(path)!r} as checked out does not hash to its id in {base[:12]}, "
+                f"and no checkout filter rewrites it, so the object it was read from holds "
+                f"other content: {_STORE}")
+    except Exception as exc:  # noqa: BLE001 — a check that cannot finish is a mismatch
+        return f"the files could not be checked against {base} ({type(exc).__name__}: {exc})"
 
 
 def _target(d: Path, cfg: Config) -> tuple[Path, str] | None:
@@ -130,6 +800,55 @@ def owner_of(wt: Path) -> str | None:
     """
     f = _owner_file(wt)
     return (f.read_text(encoding="utf-8").strip() or None) if f.exists() else None
+
+
+def _launch_file(wt: Path) -> Path:
+    """Sidecar recording a builder launched in lane ``wt`` whose end the driver has not seen
+    (#1052): ``<name>.pdca-wt.launch``, beside the owner stamp and the lane lock, outside the
+    lane and its git dir, which a builder writes."""
+    return wt.with_name(wt.name + ".launch")
+
+
+def record_launch(wt: Path, commit: str, bundle: str) -> None:
+    """Record, before a builder is spawned in lane ``wt``, the commit the lane's HEAD is
+    detached at and the bundle's name, on disk (#1052). The check of the lane's HEAD once the
+    builder stops (``leaves._lane_head_kept``) settles it (:func:`settle_launch`). A driver
+    killed while the builder runs — SIGKILL, or a SIGTERM or SIGHUP no handler catches — runs
+    no check and leaves the record, so a branch the lane's HEAD names afterwards may be the
+    builder's, and the next Do does not take it for the branch the lane held
+    (:func:`launch_unsettled`). Written to a new file of its own and renamed over the
+    sidecar, never through a link put there. Raises ``OSError`` when it cannot be written."""
+    path = _launch_file(wt)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{os.urandom(4).hex()}")
+    try:
+        with open(tmp, "x", encoding="utf-8") as fh:
+            fh.write(f"{commit} {bundle}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def launch_unsettled(wt: Path) -> tuple[str, str] | None:
+    """``(commit, bundle)`` of the builder launch recorded for lane ``wt`` whose end the driver
+    never saw (:func:`record_launch`), or None when there is none (#1052). Whatever is at the
+    sidecar's path counts: one that does not read as a record is ``("", "")``."""
+    path = _launch_file(wt)
+    if not os.path.lexists(path):
+        return None
+    data = _small_file(path)
+    parts = data.decode("utf-8", "replace").split() if isinstance(data, bytes) else []
+    return (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+
+
+def settle_launch(wt: Path) -> None:
+    """Clear lane ``wt``'s launch record (:func:`record_launch`): the driver has checked the
+    lane's HEAD since its builder stopped, or knows no builder process started (#1052). Raises
+    ``OSError`` when it cannot be removed."""
+    _take_out(str(_launch_file(wt)))
 
 
 def path(d: Path, cfg: Config) -> Path | None:
@@ -223,10 +942,23 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
     then attested code that was not the patch under review. There is also no robust
     equality predicate to *verify* the tree against ``patch.diff`` (the builder authors
     the diff directly; context width / hunk order / whitespace legitimately differ from
-    ``git diff`` output). So the gate read does not verify — it RECONSTRUCTS: reset to
-    the base, clean (``-x`` — ignored build outputs too, issue #237), re-apply THIS
-    bundle's ``patch.diff``, re-stamp. By construction a green then attests exactly
-    ``base + patch.diff`` — the same artifact publish ships (issue #224 subsumed).
+    ``git diff`` output). So the gate read does not verify the patch — it RECONSTRUCTS:
+    reset to the base, clean (``-x`` — ignored build outputs too, issue #237), re-apply
+    THIS bundle's ``patch.diff``, re-stamp.
+
+    A reset to the base is not the base by itself, though (#1052). A builder writes its
+    lane's git dir and the object store every lane shares, so ``reset --hard`` there could
+    move the branch a planted HEAD or ``ORIG_HEAD`` names, leave out what a planted
+    skip-worktree flag or sparse pattern names, and check out other bytes under a base blob's
+    id. So the reset is plumbing on checked state (:func:`_reset`: HEAD detached at the base
+    first, no index or in-progress file of the builder's read, every file checked out), what
+    it checked out is then HASHED against the base (:func:`_not_base`: the commit, its tree
+    objects and every file against their ids), and ``patch.diff`` goes on reading no
+    object from that store (:func:`_apply`: a binary hunk's postimage is its own data,
+    checked against its id). A green then attests ``base + patch.diff`` — the same artifact
+    publish ships (issue #224 subsumed) — with one exception: what lies in a submodule's
+    directory (a gitlink) is neither checked out nor hashed, so a file a builder put there
+    is gated with the rest (docs 04 lists it).
 
     Fail CLOSED (issue #235 precedent): once the target is a real git checkout, any step
     that fails — reset, clean, a ``patch.diff`` that no longer applies — raises
@@ -245,23 +977,46 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
         return None
     primary, base_ref = tgt
     wt = _wt_dir(primary)
-    if not (wt / ".git").exists():
+    # The base is read once, from the primary checkout, so the reset (or the add) and the
+    # check below are of one commit (#1052).
+    if (wt / ".git").exists():
+        # ``-ff``: git-clean(1) preserves an untracked NESTED REPOSITORY under a single -f,
+        # so a stale lane carrying one would survive the sweep and the reconstructed tree
+        # would still hold files outside base + patch.diff (#296 review round 3).
+        base = _commit_id(primary, base_ref)
+        if base is None or not _reset(wt, base, "-ffdxq"):
+            _owner_file(wt).unlink(missing_ok=True)
+            raise WorktreeError(
+                f"{d.name}: could not reset {wt} to '{base_ref}' before the gate read. "
+                "Failing closed — the tree cannot be shown to match patch.diff. If the "
+                "lane's `.git` or its git dir no longer lead to each other, its HEAD "
+                "cannot be read, or its git dir's `config.worktree` sets more than sparse "
+                "checkout's own keys, remove the lane (`git worktree remove --force <lane>`, "
+                "from the main checkout); the next run makes it again.")
+    else:
         _git(primary, "fetch", cfg.base_remote)  # best-effort refresh of the base
         if base_ref.startswith("origin/") and cfg.base_remote != "origin":
             _git(primary, "fetch", "origin")  # a stacked base lives on origin (#123)
-        if _git(primary, "worktree", "add", "--force", str(wt), base_ref) != 0:
+        # Off the commit itself, detached: a lane made off a local branch (the
+        # default-branch fallback) holds none (#1052); every file is checked out (`_FULL`).
+        base = _commit_id(primary, base_ref)
+        if base is None or _git(primary, *_FULL, "worktree", "add", "--force", "--detach",
+                                str(wt), base) != 0:
             raise WorktreeError(
                 f"{d.name}: could not create worktree {wt} off '{base_ref}' for the gate "
                 "read. Failing closed — a gate must attest base + patch.diff, never the "
                 "primary checkout. Fix the brief's base (or fetch it), then retry.")
-    # ``-ff``: git-clean(1) preserves an untracked NESTED REPOSITORY under a single -f,
-    # so a stale lane carrying one would survive the sweep and the reconstructed tree
-    # would still hold files outside base + patch.diff (#296 review round 3).
-    if _git(wt, "reset", "--hard", base_ref) != 0 or _git(wt, "clean", "-ffdxq") != 0:
+        if why := _added_refused(wt):
+            _owner_file(wt).unlink(missing_ok=True)
+            raise WorktreeError(
+                f"{d.name}: {wt} was made off '{base_ref}' for the gate read, but {why}. "
+                "Failing closed — the tree cannot be shown to match patch.diff.")
+    if why := _not_base(wt, base):
         _owner_file(wt).unlink(missing_ok=True)
         raise WorktreeError(
-            f"{d.name}: could not reset {wt} to '{base_ref}' before the gate read. "
-            "Failing closed — the tree cannot be shown to match patch.diff.")
+            f"{d.name}: {wt}, reset to '{base_ref}' ({base[:12]}) before the gate read, is "
+            f"not that commit's tree: {why}. Failing closed — a green over it would attest "
+            "content that is not base + patch.diff (#296).")
     patch = d / "patch.diff"
     patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
     if patch_text.strip():
@@ -277,7 +1032,7 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
                 "this reconstruction cannot materialize — `git apply` would silently "
                 "skip it and a green would attest the wrong submodule revision (#296). "
                 "Gate this bundle against a checkout with the submodule updated by hand.")
-        if _git(wt, "apply", str(patch.resolve())) != 0:
+        if _apply(wt, patch) != 0:
             # The patch no longer applies to the base (drifted since Do, or corrupt): the
             # tree is clean base, NOT this bundle's build. Do NOT hand it to the gate (it
             # would test an unpatched tree and could pass) and do NOT claim ownership.
@@ -304,7 +1059,7 @@ def stage(d: Path, cfg: Config) -> Path | None:
     :func:`rebuild_for_gate` reconstruction (issues #224/#296), but stays best-effort — a
     human-paced ``pdca try`` can afford a "nothing to try" where a gating read cannot.
 
-    NB: like Do's :func:`ensure`, it hard-resets the shared per-lane worktree — so it must not
+    NB: like Do's :func:`ensure`, it resets the shared per-lane worktree — so it must not
     run while a lane's Do is mid-build on the same tree (``pdca try`` is a between-cycles,
     human-paced action; the normal batch-then-review flow has all Do already done).
     """
@@ -315,25 +1070,41 @@ def stage(d: Path, cfg: Config) -> Path | None:
         return None
     primary, base_ref = tgt
     wt = _wt_dir(primary)
-    if not (wt / ".git").exists():
-        _git(primary, "fetch", cfg.base_remote)  # best-effort refresh of the base
-        if base_ref.startswith("origin/") and cfg.base_remote != "origin":
-            _git(primary, "fetch", "origin")  # a stacked base lives on origin (#123)
-        if _git(primary, "worktree", "add", "--force", str(wt), base_ref) != 0:
-            print(f"worktree: could not create {wt} off {base_ref} for {d.name}; nothing to try",
-                  file=sys.stderr)
-            return None
     # Reconstruct THIS bundle's build: clean base, then its patch. ``-x`` also removes IGNORED
     # files, so another bundle's ignored build outputs (dist/, caches, generated assets) can't
     # survive and get launched alongside this bundle's source patch — which would defeat the
-    # owner check and let a reviewer sign off the wrong build (issue #237).
-    if _git(wt, "reset", "--hard", base_ref) != 0 or _git(wt, "clean", "-ffdxq") != 0:
-        print(f"worktree: could not reset {wt} to {base_ref} for {d.name}; nothing to try",
-              file=sys.stderr)
+    # owner check and let a reviewer sign off the wrong build (issue #237). Reset, or added off
+    # the commit itself, and checked against the base as the gate read is (#1052).
+    if (wt / ".git").exists():
+        base = _commit_id(primary, base_ref)
+        if base is None or not _reset(wt, base, "-ffdxq"):
+            print(f"worktree: could not reset {wt} to {base_ref} for {d.name}; nothing to try",
+                  file=sys.stderr)
+            _owner_file(wt).unlink(missing_ok=True)
+            return None
+    else:
+        _git(primary, "fetch", cfg.base_remote)  # best-effort refresh of the base
+        if base_ref.startswith("origin/") and cfg.base_remote != "origin":
+            _git(primary, "fetch", "origin")  # a stacked base lives on origin (#123)
+        base = _commit_id(primary, base_ref)
+        if base is None or _git(primary, *_FULL, "worktree", "add", "--force", "--detach",
+                                str(wt), base) != 0:
+            print(f"worktree: could not create {wt} off {base_ref} for {d.name}; nothing to try",
+                  file=sys.stderr)
+            return None
+        if why := _added_refused(wt):
+            print(f"worktree: {wt} was made off {base_ref} for {d.name}, but {why}; nothing to "
+                  "try", file=sys.stderr)
+            _owner_file(wt).unlink(missing_ok=True)
+            return None
+    if why := _not_base(wt, base):
+        print(f"worktree: {wt}, reset to {base_ref} for {d.name}, is not that commit's tree "
+              f"({why}); nothing to try", file=sys.stderr)
+        _owner_file(wt).unlink(missing_ok=True)
         return None
     patch = d / "patch.diff"
     if patch.is_file() and patch.read_text(encoding="utf-8").strip():
-        if _git(wt, "apply", str(patch.resolve())) != 0:
+        if _apply(wt, patch) != 0:
             print(f"worktree: {d.name}'s patch.diff did not apply onto {base_ref} in {wt}; "
                   "nothing to try", file=sys.stderr)
             _owner_file(wt).unlink(missing_ok=True)
@@ -342,16 +1113,27 @@ def stage(d: Path, cfg: Config) -> Path | None:
     return wt
 
 
-def ensure(d: Path, cfg: Config) -> Path | None:
+def ensure(d: Path, cfg: Config, *, record: dict | None = None) -> Path | None:
     """Create or reset the per-cycle worktree off the target base; return its path.
 
-    Reset-and-reused: an existing worktree is hard-reset to the base and cleaned; a new
-    one is added off the base. Best-effort for the cases where isolation legitimately can't
-    apply — disabled, unresolved / non-git target — which return None (the cycle then runs
-    in place, unchanged). But a real git checkout whose **base ref can't be resolved** is
-    NOT one of those: it raises :class:`WorktreeError` rather than fall back to in-place
-    (issue #235), because running Do/Check in the operator's primary checkout would violate
-    never-mutate. The primary checkout is never modified (worktrees are separate trees).
+    Reset-and-reused: an existing worktree is reset to the base and cleaned; a new
+    one is added off the base. Returns None where isolation legitimately can't apply —
+    disabled, unresolved / non-git target — and Do then edits the target checkout in place,
+    never the harness instance (#1029). A real git checkout whose **base ref can't be
+    resolved** raises :class:`WorktreeError` instead (issue #235), because running Do/Check
+    in the operator's primary checkout would violate never-mutate; one whose lane cannot be
+    reset or added returns None with a ``worktree:`` line, and Do refuses it for the same
+    reason (#1029). The primary checkout is never modified (worktrees are separate trees).
+
+    Either way the lane's HEAD is left detached at the base, every file of it checked out and
+    hashed against the base (:func:`_not_base`), and a reset moves no branch (:func:`_reset`,
+    #1052): a branch the lane held stays where it was, a commit the builder makes moves the
+    lane's own HEAD alone, and Do puts the lane back on that branch if it stops before its
+    builder is spawned (:func:`reattach`). A file the previous HEAD's tree held and the base
+    lacks is removed, ignored or not, as ``reset --hard`` took it out. ``record``, when given,
+    receives the commit a reused lane's HEAD was detached at, as ``record["base"]``, once it
+    is: what a put-back must undo, whatever the lane's HEAD names by then. With no
+    ``record["base"]``, the driver left a reused lane as it found it.
     """
     if not cfg.worktree:
         return None
@@ -367,8 +1149,10 @@ def ensure(d: Path, cfg: Config) -> Path | None:
         # Fail closed (#235): the target IS a git checkout, so if its intended base doesn't
         # resolve (a mis-parsed / nonexistent base), refuse — never silently run in place and
         # mutate the primary. A resolvable base that then fails to check out is a rarer infra
-        # hiccup left as best-effort below.
-        if _git(primary, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}") != 0:
+        # hiccup left as best-effort below. Read once, so the reset and the check below are
+        # of one commit (#1052).
+        base = _commit_id(primary, base_ref)
+        if base is None:
             raise WorktreeError(
                 f"{d.name}: base ref '{base_ref}' does not resolve in {primary}. Worktree "
                 "isolation refuses to run Do/Check in the operator's primary checkout "
@@ -376,25 +1160,133 @@ def ensure(d: Path, cfg: Config) -> Path | None:
                 "then retry.")
         if (wt / ".git").exists():
             # Reuse: drop the prior cycle's edits, return to a clean base.
-            if _git(wt, "reset", "--hard", base_ref) != 0 or _git(wt, "clean", "-ffdq") != 0:
-                print(f"worktree: could not reset {wt} to {base_ref}; running in place",
-                      file=sys.stderr)
+            if not _reset(wt, base, "-ffdq", record=record):
+                print(f"worktree: could not reset {wt} to {base_ref}; no worktree for "
+                      f"{d.name}. If the lane's `.git` or its git dir no longer lead to each "
+                      "other, its HEAD cannot be read, or its git dir's `config.worktree` "
+                      "sets more than sparse checkout's own keys, remove the lane (`git "
+                      "worktree remove --force <lane>`, from the main checkout); the next Do "
+                      "makes it again.", file=sys.stderr)
                 return None
-            _stamp_owner(wt, d)  # this bundle's Do now owns the reused tree
-            return wt
-        # Create off the base. --force tolerates the base branch being checked out elsewhere.
-        if _git(primary, "worktree", "add", "--force", str(wt), base_ref) != 0:
-            print(f"worktree: could not create {wt} off {base_ref}; running in place",
-                  file=sys.stderr)
+        # Create off the base. --force tolerates the base branch being checked out elsewhere;
+        # --detach keeps a lane made off a local branch (the default-branch fallback) off it,
+        # so a commit there moves no branch (#1052); every file is checked out (`_FULL`).
+        elif _git(primary, *_FULL, "worktree", "add", "--force", "--detach", str(wt),
+                  base) != 0:
+            print(f"worktree: could not create {wt} off {base_ref}; no worktree for "
+                  f"{d.name}", file=sys.stderr)
             return None
-        _stamp_owner(wt, d)
+        # Made, but git's copy of the main checkout's `config.worktree` may set what no lane
+        # may (#1052): then no git runs there, `_not_base`'s included.
+        elif why := _added_refused(wt):
+            print(f"worktree: {wt} was made off {base_ref}, but {why}. No worktree for "
+                  f"{d.name}.", file=sys.stderr)
+            _owner_file(wt).unlink(missing_ok=True)
+            return None
+        if why := _not_base(wt, base):
+            print(f"worktree: {wt}, reset to {base_ref} ({base[:12]}), is not that commit's "
+                  f"tree: {why}. No worktree for {d.name}.", file=sys.stderr)
+            _owner_file(wt).unlink(missing_ok=True)
+            return None
+        _stamp_owner(wt, d)  # this bundle's Do now owns the tree
         return wt
     except WorktreeError:
         raise  # fail closed (#235) — do NOT degrade an unresolvable base to in-place
     except Exception as exc:  # noqa: BLE001 — isolation is best-effort, never fatal
-        print(f"worktree: isolation unavailable for {d.name} ({exc}); running in place",
+        print(f"worktree: isolation unavailable for {d.name} ({exc}); no worktree",
               file=sys.stderr)
         return None
+
+
+def attached(wt: Path) -> str | None:
+    """The branch lane ``wt``'s HEAD names, as a full ref name (#1052); ``""`` when its HEAD is
+    detached; None when there is no lane there, its ``.git`` and git dir do not lead to each
+    other (:func:`_lane_git_dir`, so no git runs there), or git cannot read its HEAD."""
+    if not os.path.lexists(wt / ".git") or _lane_git_dir(wt) is None:
+        return None
+    rc, out = _git_out(wt, "symbolic-ref", "--quiet", "HEAD")
+    if rc == 0:
+        return os.fsdecode(out.strip()) or None
+    return "" if rc == 1 else None
+
+
+def head(wt: Path) -> str | None:
+    """The commit lane ``wt``'s HEAD is at, or None when git cannot say (or the lane's ``.git``
+    and git dir do not lead to each other)."""
+    return _commit_id(wt, "HEAD") if _lane_git_dir(wt) is not None else None
+
+
+def reattach(wt: Path, ref: str, *, was: str | None = None) -> bool:
+    """Put lane ``wt`` back on the branch ``ref`` it held before a Do that stopped before its
+    builder's process started (#1052): its HEAD names ``ref`` again, and its index and files
+    are that branch's tree (:func:`_checkout`) — with what the tree it was reset to holds and
+    that branch lacks removed, ignored or not (:func:`_head_paths`), and untracked files
+    cleaned — hashed against that tree (:func:`_not_base`). ``was``: the commit the lane was
+    reset to (``ensure``'s ``record``), whose tree is what is checked out even if something has
+    pointed HEAD elsewhere since; its paths count with HEAD's. No ref moves, and HEAD's log is
+    the lane's own (:func:`_clear_head_log`). True when done.
+
+    HEAD is detached at the branch's commit first, and the checkout, the clean and the hashing
+    run while it is; it names the branch again only as the last step, once they all held. So
+    a put-back that fails part-way leaves the lane detached — as Do's reset left it, the
+    branch unmoved — never on the branch with its index removed or its files unchecked, where
+    a ``git commit`` would record whatever the lane then holds on that branch."""
+    gitdir = _lane_git_dir(wt)
+    if gitdir is None:
+        return False
+    had = _head_paths(wt)
+    if had is not None and was is not None:
+        reset_to = _tree_paths(wt, was)
+        had = None if reset_to is None else had | reset_to
+    tip = _commit_id(wt, ref)
+    if had is None or tip is None or not detach_at(wt, tip, gitdir=gitdir):
+        return False
+    return (_checkout(wt, tip, had, gitdir=gitdir) and _git(wt, "clean", "-ffdq") == 0
+            and not _not_base(wt, tip) and _git(wt, "symbolic-ref", "HEAD", ref) == 0)
+
+
+def sweep_lane(wt: Path) -> tuple[bool, str]:
+    """The end-of-flow sweep's clean of lane ``wt`` (``sweep_worktrees = "clean"``, #297):
+    ``(changed, why)``. Its HEAD is detached where it is (:func:`detach_at`: a HEAD naming a
+    branch — a builder's ``git symbolic-ref HEAD refs/heads/main`` — no longer does, and that
+    branch does not move), its tree is checked out again by plumbing (:func:`_checkout`: no
+    index, sparse pattern or in-progress file of the builder's read, no ref written), then
+    every untracked and ignored file goes (``clean -ffdxq``), and what is left is hashed
+    against that tree (:func:`_not_base`, #1052). So no later porcelain git in the lane, and no
+    put-back, takes up a branch a builder left the lane on. ``changed`` says whether the sweep
+    got as far as changing the lane — from its HEAD detached on, its index then taken out and
+    its files checked out again — so that nothing the lane holds any longer is what a Do left
+    there; ``why`` is ``""`` when the lane was detached and is exactly HEAD's tree, else what to
+    know: the branch it was taken off, why it is not that tree, or that the checkout or the
+    clean failed part-way, leaving the lane changed but not clean (#1052: never "as is"). A
+    lane whose ``.git`` and git dir do not lead to each other, whose HEAD names no commit, or
+    whose HEAD could not be detached gets no checkout and is left as it is; so is one whose
+    git dir's ``config.worktree`` sets more than sparse checkout's own keys
+    (:func:`_lane_settings_ok`), where git would run what it names."""
+    gitdir = _lane_git_dir(wt)
+    if gitdir is None:
+        return False, ("its `.git` and its git dir do not lead to each other, git cannot "
+                       "read its HEAD, or its git dir's `config.worktree` sets more than "
+                       "sparse checkout's own keys, so it was not touched")
+    tip = _commit_id(wt, "HEAD")
+    if tip is None:
+        return False, "its HEAD names no commit git can read"
+    rc, branch = _git_out(wt, "symbolic-ref", "--quiet", "HEAD")
+    if not detach_at(wt, tip, gitdir=gitdir):
+        return False, "its HEAD could not be detached, so nothing was checked out there"
+    notes = [f"its HEAD named {os.fsdecode(branch.strip())}; it is detached there now, the "
+             "branch unmoved"] if rc == 0 else []
+    if not _checkout(wt, tip, gitdir=gitdir) or _git(wt, "clean", "-ffdxq") != 0:
+        notes.append(f"checking its HEAD ({tip[:12]}) out again, or the clean after, failed "
+                     "part-way, so it is left changed but not clean: its index may be gone and "
+                     "its files part-way. The next Do or gate read checks it out again; if "
+                     "that fails the same way (a `.lock` file left in its git dir, say), "
+                     "remove the lane (`git worktree remove --force <lane>`, from the main "
+                     "checkout)")
+        return True, "; ".join(notes)
+    if why := _not_base(wt, tip):
+        notes.append(f"cleaned, but it is not its HEAD's tree ({tip[:12]}): {why}")
+    return True, "; ".join(notes)
 
 
 def _stamp_owner(wt: Path, d: Path) -> None:
@@ -506,11 +1398,22 @@ def _overflow_create(d: Path, primary: Path, base_ref: str) -> Path | None:
     exceptional-read equivalent of :func:`rebuild_for_gate`, but on its own tree (never a
     shared lane). Best-effort: a git-add / patch-apply failure returns None (the caller
     falls through to the in-lane reconstruction, which fails closed) and cleans up any
-    partial tree. No fetch — the lane's Do already refreshed the base."""
+    partial tree. No fetch — the lane's Do already refreshed the base. What the add checked
+    out off the shared object store is checked against the base as the in-lane read checks
+    it (:func:`_not_base`, #1052), and the patch goes on reading no object from that store
+    (:func:`_apply`); a mismatch declines the overflow too, naming the path, and the in-lane
+    read then fails closed on it."""
     ovf = _overflow_path(primary)
     try:
         _git(primary, "worktree", "prune")  # drop admin entries for any vanished trees first
-        if _git(primary, "worktree", "add", "--force", str(ovf), base_ref) != 0:
+        base = _commit_id(primary, base_ref)
+        if base is None or _git(primary, *_FULL, "worktree", "add", "--force", "--detach",
+                                str(ovf), base) != 0:
+            return None
+        if why := _not_base(ovf, base):
+            print(f"worktree: {d.name}: the overflow tree off '{base_ref}' ({base[:12]}) is "
+                  f"not that commit's tree: {why}; declined", file=sys.stderr)
+            overflow_remove(primary, ovf)
             return None
         patch = d / "patch.diff"
         patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
@@ -523,7 +1426,7 @@ def _overflow_create(d: Path, primary: Path, base_ref: str) -> Path | None:
                 # WorktreeError → the fail-closed gating red.
                 overflow_remove(primary, ovf)
                 return None
-            if _git(ovf, "apply", str(patch.resolve())) != 0:
+            if _apply(ovf, patch) != 0:
                 overflow_remove(primary, ovf)  # patch didn't apply → not this bundle's build
                 return None
         return ovf
@@ -557,11 +1460,21 @@ def for_publish(d: Path, primary: Path, base_commit: str) -> Path:
             "tree the push would publish for the host-CI gate")
     ovf = _overflow_path(primary)
     _git(primary, "worktree", "prune")  # drop admin entries for any vanished trees first
-    if _git(primary, "worktree", "add", "--force", "--detach", str(ovf), base_commit) != 0:
+    if _git(primary, *_FULL, "worktree", "add", "--force", "--detach", str(ovf),
+            base_commit) != 0:
         raise WorktreeError(
             f"{d.name}: could not create a worktree at {base_commit[:12]} for the "
             "host-CI gate — the pinned base commit must be materializable")
     try:
+        # What the add checked out is checked as the gate read checks it, and the patch goes
+        # on reading no object from the shared store (#1052): a builder may have put other
+        # content under an id the base, or a binary hunk of the patch, names.
+        base = _commit_id(primary, base_commit)
+        if why := (_not_base(ovf, base) if base is not None
+                   else f"{base_commit} names no commit git can read"):
+            raise WorktreeError(
+                f"{d.name}: the tree at {base_commit[:12]} for the host-CI gate is not that "
+                f"commit's tree: {why}")
         patch = d / "patch.diff"
         patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
         if patch_text.strip():
@@ -574,7 +1487,7 @@ def for_publish(d: Path, primary: Path, base_commit: str) -> Path:
                     "which this reconstruction cannot materialize — `git apply` would "
                     "silently skip it and a green would certify the wrong submodule "
                     "revision (#296)")
-            if _git(ovf, "apply", str(patch.resolve())) != 0:
+            if _apply(ovf, patch) != 0:
                 raise WorktreeError(
                     f"{d.name}: patch.diff does not apply onto the fetched base "
                     f"{base_commit[:12]} — the base advanced past the fix; "

@@ -11,12 +11,15 @@ clone; no Claude, no network.
 
 from __future__ import annotations
 
+import io
 import shutil
 import subprocess as sp
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from pdca_harness import leaves
 from pdca_harness.config import Config, LeafConfig
@@ -81,41 +84,66 @@ class DoBuildConfinement(unittest.TestCase):
         self.assertEqual(probe.read_text(encoding="utf-8"), str(wt))  # cwd WAS the worktree
         self.assertFalse((cfg.root / "cwd-probe.txt").exists())       # not the harness root
 
-    def test_claude_family_keeps_root_cwd_for_agent_discovery(self) -> None:
-        # The claude builder must run from the harness root (cwd), not the worktree, so it
-        # can discover its `builder` subagent + builder_guard hook under .claude/; it is
-        # grounded in the worktree via --add-dir instead (Codex review, PR #143).
+    def test_claude_family_runs_in_its_output_directory_handed_its_seed(self) -> None:
+        # #1054 supersedes #143's "the claude builder runs from the harness root so it can
+        # discover its `builder` subagent + builder_guard hook under .claude/": it runs in its
+        # Do output directory, every setting source and every MCP server off, and the driver
+        # hands it its seed — the settings and the `builder` agent, the guard seeded beside
+        # them — by flag. It is granted the worktree and, of its git dirs, what a commit writes.
+        # Its argv names no agent and it has no `agent` key, so the driver selects the one it
+        # hands over (`--agent builder`): otherwise that agent, with any guard hook on it, would
+        # be only a subagent the session may never call.
         captured: dict = {}
 
         def fake_invoke(leaf, workdir, prompt, **kw):
             captured["workdir"] = workdir
             captured["extra_argv"] = kw.get("extra_argv")
+            captured["env"] = dict(kw.get("env") or {})
 
+        root = self.tmp / "instance"   # beside the checkout: the seed denies the instance root
+        (root / ".claude" / "agents").mkdir(parents=True)
+        (root / ".claude" / "agents" / "builder.md").write_text(
+            "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+            encoding="utf-8")
         builder = LeafConfig(mode="command", family="claude", argv=["claude", "-p"])
-        cfg = _cfg(self.tmp, builder)
+        cfg = _cfg(root, builder)
         cfg.repo_checkouts = {"org/repo": str(self.primary)}
         d = self._bundle(cfg)
         orig = leaves._invoke
         leaves._invoke = fake_invoke
         try:
-            leaves.do_build(d, cfg)
+            with redirect_stderr(io.StringIO()), \
+                    mock.patch.object(leaves, "_sandbox_host_problem", return_value=""):
+                leaves.do_build(d, cfg)        # "exited 0 but left no patch.diff"
         finally:
             leaves._invoke = orig
         wt = self.tmp / "checkout.pdca-wt"
-        self.assertEqual(captured["workdir"], cfg.root)                  # agent/hook discovery
-        self.assertEqual(captured["extra_argv"], ["--add-dir", str(wt)])  # grounded in the wt
+        out = captured["env"].get("PDCA_DO_OUTPUT", "")
+        self.assertTrue(out, "the claude builder was given no output directory")
+        self.assertEqual(captured["workdir"], Path(out))                 # never the root
+        lane, common = sp.run(["git", "-C", str(wt), "rev-parse", "--absolute-git-dir",
+                               "--git-common-dir"], capture_output=True, text=True,
+                              check=True).stdout.split()
+        common = str((wt / common).resolve())
+        self.assertEqual(captured["extra_argv"],
+                         ["--add-dir", str(wt), "--add-dir", str(Path(lane).resolve()),
+                          "--add-dir", f"{common}/objects", "--setting-sources", "",
+                          "--strict-mcp-config", "--settings", f"{out}/.claude/settings.json",
+                          "--agents", f"{out}/.claude/agents.json", "--agent", "builder"])
 
     def test_codex_family_gets_the_bundle_dir_as_a_writable_root(self) -> None:
         # #230: a sandboxing builder (codex `--sandbox workspace-write`) runs *in* the worktree
         # (cwd), but must also read brief.md + write patch.diff / build-notes.md / the test in
         # the BUNDLE dir, which is outside that cwd. do_build must grant the bundle dir as an
         # extra writable root via the family's grounding flag, else the Do beat can't produce
-        # its artifacts.
+        # its artifacts. #976: the builder now writes them into an output directory of its
+        # own, which is granted IN ADDITION (the bundle grant stays until #977).
         captured: dict = {}
 
         def fake_invoke(leaf, workdir, prompt, **kw):
             captured["workdir"] = workdir
             captured["extra_argv"] = kw.get("extra_argv")
+            captured["env"] = dict(kw.get("env") or {})
 
         builder = LeafConfig(mode="command", family="codex",
                              argv=["codex", "exec", "--sandbox", "workspace-write"])
@@ -125,12 +153,19 @@ class DoBuildConfinement(unittest.TestCase):
         orig = leaves._invoke
         leaves._invoke = fake_invoke
         try:
-            leaves.do_build(d, cfg)
+            with redirect_stderr(io.StringIO()):  # "exited 0 but left no patch.diff"
+                leaves.do_build(d, cfg)
         finally:
             leaves._invoke = orig
         wt = self.tmp / "checkout.pdca-wt"
         self.assertEqual(captured["workdir"], wt)                        # cwd confined (#136)
-        self.assertEqual(captured["extra_argv"], ["--add-dir", str(d)])  # bundle dir writable
+        extra = captured["extra_argv"]
+        self.assertEqual(extra[:2], ["--add-dir", str(d)])               # bundle dir writable
+        out = captured["env"].get("PDCA_DO_OUTPUT", "")                  # …and its output dir
+        self.assertTrue(out, "the codex builder was given no output directory")
+        self.assertEqual(extra[2:], ["--add-dir", out])
+        self.assertFalse(Path(out).resolve().is_relative_to(d.resolve()))
+        self.assertFalse(Path(out).resolve().is_relative_to(wt.resolve()))
 
 
 if __name__ == "__main__":

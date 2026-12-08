@@ -22,7 +22,8 @@ installed.
 - **Bare `pdca` is `pdca status`.** The dashboard is the default command.
 - **Exit codes** are a contract: **0** did what it says; **1** a bundle or a
   check did not pass, or the command refused to act; **2** bad input (config, an
-  unknown id, an unschedulable graph). `pdca flow` adds **3** — see below.
+  unknown id, an unschedulable graph). `pdca flow` adds **3**, a run that held a
+  bundle — see below.
 - **`<id>`** is a tracker issue id as it appears in `results/issue_<id>/`.
   Several commands take none and then act on every bundle that fits.
 
@@ -40,6 +41,7 @@ real answers.
 | `make install-check` | The same checks, installing nothing: one `OK\|MISSING\|INSTALLED\|FAILED\|WARN` row per tool. Exit non-zero only if a REQUIRED tool is missing — the CI preflight. | [01](01-render-and-integrate.md#make-install--provision-every-tool-flow-needs) |
 | `scripts/bootstrap-tools.sh [--check]` | What `make install` and `make install-check` call. Ships verbatim from the template; your toolchain goes in `scripts/bootstrap-tools.d/*.sh` and `[install].extra_bootstrap`. | [01](01-render-and-integrate.md#make-install--provision-every-tool-flow-needs) |
 | `pwsh -File scripts/install.ps1` | Windows: the equivalent of `make install` plus `make setup`, where GNU make is not standard. | [01](01-render-and-integrate.md#1d-install--doctor-verify-the-toolchain) |
+| `make sandbox-install` / `make sandbox-uninstall` | Opt-in, needs `sudo`: runs `scripts/install-leaf-sandbox.sh` (`--uninstall`), which lets Claude Code's leaf sandbox start on a host whose AppArmor restricts user namespaces (Ubuntu 24.04 and later). It installs a `bwrap` copy with an AppArmor `userns` grant for that one path; a failed run puts the host back as it was. `scripts/install-leaf-sandbox.sh --print` shows every file it would install, without root. `make install` never runs it. | [05](05-check.md#the-leaf-sandbox) |
 | `make setup` | One-time, Claude leaves only: writes the gitignored `.claude/settings.local.json` granting the interactive leaves read of the sibling workspace and `/tmp`, so they don't prompt per file. Permissions, not trust — the first interactive `pdca flow` still asks once to trust the project. | [01](01-render-and-integrate.md#make-setup--grant-the-interactive-claude-leaves-workspace-read) |
 | `pdca doctor [--strict]` | Reports every prerequisite — derived from `pdca.toml` plus your `[[doctor.checks]]` rows — and changes nothing. Run it after `make install` and whenever a red gate might be a missing tool. Full contract [below](#pdca-doctor--report-every-prerequisite-change-nothing). | [01](01-render-and-integrate.md#pdca-doctor--verify-prerequisites-change-nothing) |
 | `make check` | The fast offline self-test: the driver's unit tests (`python3 -m unittest discover -s tests`), about a second. | [02](02-rehearse-offline.md) |
@@ -88,9 +90,15 @@ Re-issuing the same command resumes a run that stopped.
 **Exit status**, from the tool's own help: **0** every bundle finished (with
 one id, a stop for sign-off counts too); **1** a bundle did not finish, or the
 run could not start; **2** bad input (a bad `pdca.toml`, no ids, an
-unschedulable dependency graph); **3** every bundle finished, but a fold held an
-accepted bundle out of the run's integration line (it pushed no branch, or it
-conflicts with a same-wave bundle), so that work is on no line of the run.
+unschedulable dependency graph); **3** every bundle finished, but the run held
+one: a fold held an accepted bundle out of the run's integration line (it pushed
+no branch, or it conflicts with a same-wave bundle), so that work is on no line
+of the run, or an accepted bundle's accepted patch is on no PR against its
+target, checked for each bundle the run accepted and each finished id it names,
+so the same command exits 3 again until that bundle is published
+([07](07-crosscutting.md#waves-in-execution)). That re-check belongs to
+`pdca flow <ids>`: a `--from-csv` sweep resumes in-flight bundles only and never
+sees a COMPLETE one.
 
 Covered in: [index](README.md#the-whole-cycle-in-one-command), [03](03-plan.md#how-to-use),
 [07](07-crosscutting.md#waves-in-execution).
@@ -396,9 +404,22 @@ config:
   and revert need it);
 - the bundle root writable, and free space where the harness cuts worktrees;
 - the tracker `notes_cmd`'s tool resolvable;
-- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a bounded
-  `[leaves.sandbox]` exemption will be seeded — REQUIRED, because a sandbox
-  that cannot start does not fail, it silently does not confine.
+- one `reviewer sandbox posture (<role>)` row per command-mode reviewer,
+  advisory and plan advisory, judged as the run will spawn it: `OK` when the
+  harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
+  naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
+  records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
+- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
+  a sandbox that must start (not on macOS, whose sandbox needs neither) —
+  every claude Check leaf the harness confines, a claude plan reviewer, a
+  bounded `[leaves.sandbox]` exemption — REQUIRED, because without them that
+  sandbox cannot start and the leaf refuses to run.
+  Both are looked up on the `PATH` a claude leaf gets, which puts the
+  `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
+  with a `bwrap` there, the same section adds `nested user namespaces
+  (bwrap)`, REQUIRED: whether the `bwrap` a claude leaf resolves on its `PATH`
+  can create the nested user namespace the sandbox needs. `MISSING` names
+  `make sandbox-install` ([05](05-check.md#the-leaf-sandbox)).
 
 **Rows you declare**, one `[[doctor.checks]]` table each:
 
@@ -445,12 +466,13 @@ or unauthenticated `gh` aborts before any write. Covered in:
 usage: pdca sweep [-h] [--remove] [--dry-run]
 ```
 
-Cleans the harness's own lane, integration and overflow worktrees — never
-bundle artifacts, never the primary checkout. Default: strip build state and
-keep the checkouts warm; `--remove` deletes the lane worktrees too (Do and
-`try` recreate them on demand); `--dry-run` reports only. Runs automatically at
-the publish/freeze boundary per `[driver].sweep_worktrees`; the manual command
-works even when that is `"off"`. Exit 0. Covered in:
+Cleans the harness's own lane, integration and overflow worktrees, and removes
+the publisher copies a killed driver, or a removal that stopped partway, left
+behind — never bundle artifacts, never the primary checkout. Default: strip
+build state and keep the checkouts warm; `--remove` deletes the lane worktrees
+too (Do and `try` recreate them on demand); `--dry-run` reports only. Runs
+automatically at the publish/freeze boundary per `[driver].sweep_worktrees`; the
+manual command works even when that is `"off"`. Exit 0. Covered in:
 [07](07-crosscutting.md#housekeeping-sweep--cleanup).
 
 ## Environment variables
@@ -474,6 +496,7 @@ scripts can read them.
 | The driver exports | To whom, meaning |
 |---|---|
 | `PDCA_WORKTREE` | Gates and leaves: the per-cycle worktree Do edited — the tree a bundle-scoped gate must test. |
+| `PDCA_DO_OUTPUT` | A command Do builder: its own output directory, where it writes `patch.diff`, the test and `build-notes.md`; the driver copies them into the bundle after it exits 0 ([04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)). |
 | `PDCA_TARGET` | The reviewer and advisory leaves: the read-only grounding checkout (the same worktree, patch applied). |
 | `PDCA_BUNDLE` | Gates, leaves, `notes_cmd` and plan sources: the bundle directory. |
 | `PDCA_LANE` | Gates, when lanes > 1: this worker's slot, `0..N-1`, for namespacing shared resources. Unset on the serial path. |

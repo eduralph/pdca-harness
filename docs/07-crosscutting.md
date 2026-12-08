@@ -605,7 +605,12 @@ verbs (`pdca run`, `signoff`, `publish`) take no claim either.
 Each cycle's Do+Check runs in a dedicated git worktree off the target's base
 (`[driver].worktree`, default `true`) so the primary checkout is never mutated
 in place — exposed as `$PDCA_WORKTREE`, and gate commands should target that,
-not the primary checkout. `[driver].overflow` (default `0`) caps a pool of
+not the primary checkout. A builder writes its lane, the lane's own git dir and the
+shared object store, so none of that is trusted. Every reset the driver runs there, and
+the sweep, detaches the lane's `HEAD` first and checks the tree out by plumbing. Every
+tree a gate, `pdca try` or publish reads is hashed against its base (commit, tree objects
+and files; not what lies in a submodule's directory), and the read refuses on a mismatch
+([04](04-do.md#isolated-in-a-worktree-issue-94), #1052). `[driver].overflow` (default `0`) caps a pool of
 throwaway worktrees for the exceptional case: an out-of-cadence gate re-read
 against a lane another bundle currently owns spins up a fresh throwaway tree
 instead of clobbering that lane.
@@ -680,6 +685,16 @@ fans out concurrently, so they are the usual place to spend a smaller cap), and
 `[[leaves.builder_variant]]` / `[[leaves.builder_escalation]]` /
 `[[leaves.sizer_escalation]]` **inherit** the leaf they are a variant of unless
 they set their own.
+
+Under a bound the process spawned is the wrapper, which starts whether the leaf's own
+command can be executed or not: a command that is not there shows as the wrapper exiting 1.
+Do's builder has the wrapper run its command through a probe that executes it as an
+unwrapped spawn would and says over a pipe whether that succeeded. So a builder that is not
+installed, or a script whose `#!` line names an interpreter that is not there (the one the
+kernel executes), fails the Do as it does unbounded, and so does a wrapper that exits before
+it runs the probe, interactive or not. A script whose `#!/usr/bin/env` line names a command
+the builder's `PATH` lacks is looked for before either spawn, since `env` itself would
+start. In each case a reused lane goes back on the branch it held ([04](04-do.md), #1052).
 
 ### Waves in execution
 
@@ -789,6 +804,57 @@ wave builds on, via `[driver].wave_mode`:
   so does one that conflicts only with a newer base the fold merged in during
   the wave (a PR of the wave merged and its branch was deleted meanwhile).
 
+  In a wave the fold runs after (not the last wave, publishing on, stack mode,
+  not a dry run), such a conflict is found at sign-off instead, before any PR
+  is opened. When you accept a bundle, the run checks it against the bundles of
+  its wave you already accepted for the same target, with the fold's own rule
+  and in the fold's order, on the commits publish would push, merged onto the
+  line as the fold will find it (the run's line for that target, or your base
+  when the run has none yet). If accepting it would make the fold hold one more
+  bundle of the wave, it is not accepted: it stays at `AWAITING_SIGNOFF` with an
+  open §6 row naming those bundles and the files, and no PR of it is opened.
+  To publish it anyway, tick that row and accept it again: it is published, and
+  the fold holds one of the two as above. Or declare `Conflicts with` in its
+  brief and iterate-plan it (`pdca signoff <id> --iterate-plan`, or in its
+  sign-off session); start that run once the other bundle's change is on your
+  base. The bundle accepted first is kept, whichever name sorts first, unless
+  an earlier override already has the fold holding a bundle of the wave: the
+  check counts the bundles the fold would hold, so once a ticked row has let
+  one through, an accept that only trades that hold for another goes through,
+  and the fold may then hold the bundle accepted first. A bundle of the wave you
+  accepted that publish cannot push is left out of the check, and stderr names
+  it: its patch no longer applies where publish would cut its branch (your base
+  moved since it was built), or publish cannot cut that branch at all (the
+  branch or commit it is cut from is gone, or a `Stacks on` prerequisite has no
+  published branch). The fold holds it as a bundle that pushed no branch, as
+  above. When the check cannot complete (a fetch fails, the commit publish
+  would push for the bundle you accept cannot be built, another step of
+  building those commits fails, or the shared integration worktree is left in
+  a state it cannot be put back to), the accept is refused too, with a row of
+  its own that names no cause (stderr does). A tick on that row only asks the
+  next accept to run the check again, never to accept without it: if the check
+  fails again, the row is opened again. A broken worktree does not stop the run
+  at sign-off, which would leave the bundles already accepted unpublished; the
+  fold after the wave stops on it, as above, if it is still broken. A refused
+  bundle is offered one more sign-off session; if that session records nothing
+  that settles it, the run offers it no more and names it at the end of the wave
+  with the conflict and the step, not with the pass budget. Each run offers it
+  one session again. An iterate-plan recorded for it while its row is open is
+  not applied in that run, where it would be rebuilt beside the same bundles:
+  the next `pdca flow` run that drives it archives and re-plans it before it
+  sets its waves, so a `Conflicts with` or `Depends on` the new brief declares
+  orders it in that run (`pdca flow <ids>` re-plans it in its Plan step with the
+  other ids; a `--from-csv` sweep, in a Plan session of its own after the
+  sweep's). If that archive fails, the bundle stays parked in that run too, and
+  the run after it tries again. An iterate-do is rebuilt in the same run, as
+  usual. The row lives only in SUMMARY §6, so a SUMMARY assembled again drops
+  it, and the next accept checks again. A conflict with work already on the line
+  — an earlier wave's, or a finished bundle the run carried onto it — is not a
+  conflict with the wave, so it is still found only at the fold, alone or
+  together with a bundle of the wave. The last wave, a run with one wave,
+  `--no-publish`, merge mode, a dry run and `pdca signoff --accept` do not
+  check.
+
   A held bundle is still COMPLETE, so the results `pdca flow` prints list it as
   COMPLETE. The exit code tells the two runs apart: a run in which every bundle
   finished, but a fold held one or more of them out of the line for either
@@ -798,9 +864,64 @@ wave builds on, via `[driver].wave_mode`:
   for sign-off still counts as finished. A bundle that did not finish still
   exits 1, which wins over 3 (a held bundle's dependent is left unbuilt, so a
   hold with a dependent in the run exits 1). So 0 means every bundle finished
-  and none was held out of a fold the run performed. An accepted bundle of the
-  last wave that pushed no branch is not covered: no fold runs after it, so the
-  run holds nothing.
+  and none was held, either out of a fold the run performed or for having no PR
+  (below). A bundle whose accept was refused at sign-off for a
+  conflict with its wave, or for a check that could not complete, is not
+  finished: it is `AWAITING_SIGNOFF`, so a run over several ids exits 1. In a
+  run over one id that adopts a split parent's children, `AWAITING_SIGNOFF`
+  counts as finished, so that run exits 0 or 3, and the §6 row and the stderr
+  line are the signal.
+
+  An accepted bundle whose accepted patch is on no PR against its target is
+  held too, as `no-pr`, and the run exits **3**. At its end the run checks each
+  bundle it accepted, in any wave (the last included) and in either wave mode:
+  its publish pushed a branch but `gh pr create` failed; it pushed nothing this
+  run (its texts failed T4), whatever an earlier attempt's `publish.json` says;
+  or its `publish.json` names no PR, was written for another `patch.diff` than
+  the accepted one (a rebuild that was never published, so its PR still holds
+  the earlier attempt), or names another repo or base than its brief targets
+  now (a record with no `repo` field, written before publish recorded one, is
+  this repo's). A `patch.diff` that cannot be read is held too: no record can be
+  said to hold it. The patch is matched by each digest the record carries: its
+  `patch_digest`, which `Onto branch` records carry too, and the
+  `merge_eligible_patch` merge mode writes beside its marker. The target comes
+  from the brief: its `Repo + branch target`, or for an `Onto branch` brief
+  that PR's branch. An own-repo brief that hand-declares `Stacks on` (with no
+  wave's `stack-base` marker) targets the branch its parent published, read
+  from the parent's `publish.json`, also once the parent is archived to
+  `completed/`. When no record of the parent names a branch, that base is not
+  known: the bundle is held, saying so, and the step is to publish the parent
+  first. Switching `[driver].wave_mode` later does not change a target. A
+  bundle the fold already held for pushing no branch keeps that one hold and
+  its one line. The hold line names the cause and the step, most often
+  `pdca publish <id>`, with what publish needs first where the files show it
+  would refuse the bundle as it stands: an archived `Stacks on` parent moved
+  back out of `completed/` (publish chains a PR only onto an active parent's
+  branch); in merge mode, which opens no PR against another bundle's branch,
+  stack mode or no `Stacks on` (or, for a target base another bundle
+  published, the shared base); for an `Onto branch`, an open PR on that branch.
+  The check never asks the host, so a record that names no PR may still be on
+  an open PR: one opened by hand, or an earlier attempt's PR still open on the
+  same branch, for which `gh pr create` opens no second one. The line says so,
+  and the step then is to put that PR's URL in `publish.json` as `pr_url`. In
+  merge mode, a bundle whose record names no PR, in a wave that is not the
+  last, still stops that wave's merge, and the run exits 1, as before.
+
+  The check is also what a re-run does with a finished id. The same
+  `pdca flow <ids>` checks each id it skips as COMPLETE in the same way (and
+  `pdca flow <split parent>` checks each COMPLETE child it reaches), so it exits
+  3 again, with the hold line in place of the `rm -rf` hint, until the bundle
+  is published. On a re-run, a record with no `patch_digest` (written before
+  publish recorded one) is trusted, with one `flow: note` line saying that its
+  contents cannot be confirmed, and what to do if the bundle was rebuilt after
+  that PR. That is one note a run, also when the same run counts that PR's
+  merge for a dependent, which notes such a record too. In the run that
+  accepted the bundle the record is not trusted, since that run pushed nothing
+  for it. A close or no-fix bundle (no patch) and one whose brief names no
+  target are never held. Nothing is checked with `--no-publish` or a stub
+  publisher, and the check reads only files, never the host. A `--from-csv`
+  sweep resumes in-flight bundles only, so it never sees a COMPLETE one: to
+  re-check one, name it (`pdca flow <id>`).
 
   To recover a run that stopped part-way (an integrity stop, the pass budget, a
   crash, Ctrl-C), re-issue the same `pdca flow <ids>`. The ids the earlier run
@@ -810,12 +931,18 @@ wave builds on, via `[driver].wave_mode`:
   it. It continues the line already on origin, without force, when every commit
   on it is accounted for by your base or a finished prerequisite's PR head, and
   starts the line when origin has none. Only a clean prerequisite is carried:
-  its PR is open (or merged, with its head already on your base or the line), it
-  merges onto the line without error, and, with `[driver].regate_between_waves`,
-  the carried line's re-gate is not red. A finished prerequisite that is not
+  the no-PR check above did not hold it (a held one's branch may hold an
+  earlier attempt, not the patch you accepted), its PR is open (or merged,
+  with its head already on your base or the line), its branch is still at
+  that PR head (any commit pushed onto it after the PR was read or merged,
+  even GitHub's "Update branch", is unreviewed: reset or delete the branch
+  to that head, or open a PR for the rest, and re-issue), it merges onto the
+  line without error, and, with `[driver].regate_between_waves`, the carried
+  line's re-gate is not red. A finished prerequisite that is not
   clean holds the bundles whose plain `Depends on` names it, and is named on one
   line with the reason and what to do; the rest of the run goes on. One judged
-  not clean before the fold, from its PR state and head, also holds the finished
+  not clean before the fold, by the no-PR check or from its PR state and head,
+  also holds the finished
   prerequisites built on it (their plain `Depends on` names it, directly or
   through others), since their branches carry its work: none of them is carried
   or accounts for a commit on the line, and the bundles that depend on them are
@@ -832,12 +959,20 @@ wave builds on, via `[driver].wave_mode`:
   counts as merged into your base, so for one of those its line, the line of each
   one held for it and the fold's stop add two steps: drop it from the brief of any
   bundle of the re-issued batch that names it as a prerequisite, and delete any
-  line on origin that batch would continue. They name that line for the batch
-  without the merged prerequisite, since any other batch has a line of its own.
-  With the edge gone nothing checks that line for the merge, so a re-run that
-  finds it may build the dependent there without that merge; one that does not
-  starts from your base. A bundle still naming it, in that batch or another, is
-  held when it runs and given the steps for its own line, as below. A
+  line on origin that batch would continue. The line they name is the line of
+  the one re-run the run's lines give: the batch without every prerequisite any
+  line of the run asks to re-issue without, on every target, naming every id any
+  line asks you to name (below). Any other batch has a line of its own. The
+  carry's lines, a stop of its own fold among them, know every prerequisite the
+  carry asks to re-issue without, on every target, and a later stop adds its
+  own: a fold's, or one building a dependent's own base (that dependent's hold
+  line). With the edge gone nothing checks
+  that line for the merge, so a re-run that finds it may build the dependent
+  there without that merge; one that does not starts from your base. Each line
+  names that re-run as far as the run knows it when the line prints, so an
+  earlier line may name a line a later one does not: delete every line any line
+  of the run names, not one of them. A bundle still naming it, in that batch or
+  another, is held when it runs and given the steps for its own line, as below. A
   prerequisite squash- or rebase-merged with its head already on the line (an
   earlier fold put it there) is clean, as above: the line has its work, so the
   run carries it and the ones built on it and names no merge, and their PRs keep
@@ -918,7 +1053,27 @@ wave builds on, via `[driver].wave_mode`:
   count. The dependent is named on one line with the prerequisite and what to
   do, and the rest of the run goes on: name the prerequisite in the same
   `pdca flow <ids>` command so the run carries it onto its line (as above), or
-  wait for the merge and re-run. In stack mode a PR that does not count for its
+  wait for the merge and re-run. A merge counts only for the `patch.diff` the
+  prerequisite holds now. Publish records a digest of the patch it pushed for a
+  PR (`"patch_digest"` in `publish.json`), so a PR whose record carries a digest
+  of another patch (the bundle was rebuilt and accepted, and never re-published)
+  is an older attempt, open, closed or merged. Its merge does not count, and
+  naming it in the command would carry that older head onto the line, so its line
+  says so and gives the step that can release the dependent instead: re-publish
+  it (`pdca publish <id>`, closing its PR first if it is still open), then re-run
+  once the new PR has merged. An older attempt that already merged stays on the
+  base, so the re-publish has to apply the accepted patch on top of it. That
+  patch was made on a base without the older attempt, so when the two change the
+  same lines, as a revised fix usually does, it no longer applies and publish
+  refuses it. Then rebuild the prerequisite on the base first
+  (`pdca signoff <id> --iterate-do`: its Do starts from the base as it is now),
+  accept and publish the rebuild, and re-run once its PR has merged; the hold
+  line says so too. A `patch.diff` that cannot be read holds the same way, since
+  nothing can show which patch the PR holds, and publish could not push it
+  either: restore the file and re-run, or, if it is lost, rebuild the
+  prerequisite the same way. A record with no digest, written before publish
+  recorded one, counts as before, and the run notes once per prerequisite that
+  it did not check it. In stack mode a PR that does not count for its
   record (an `Onto branch` commit, say), but whose merge commit the dependent's
   base has without its head, was squash- or rebase-merged there and will never
   count, so a wait cannot end that hold: its line says so and gives the step
@@ -933,18 +1088,49 @@ wave builds on, via `[driver].wave_mode`:
   re-run that still finds it builds the dependent there without the merge, and
   one that does not starts from the base, which has the merge commit. Dropping
   the edge before the re-run, as the prerequisite's own line above asks, skips
-  this check, which is why that line gives the delete step too. When no line was
-  judged for the dependent but a re-run may continue one, because it is held for
-  something else too (say the carry or fold that would give it a line failed),
-  the step says that line was not checked and to delete it if it is there. It says
-  the same of the line of a re-run naming another prerequisite the dependent is
-  told to name, which is another line. Nothing is held for a prerequisite with no
-  patch or no usable target, for a dependent with no usable target of its own,
-  with `--no-publish`, or in a dry-run. `Depends on (merged)` counts a merge the
+  this check, which is why that line gives the delete step too. When the run did
+  not check that line for the merge (it has no recorded tip, the carry or fold
+  failed, the line was not trusted, or a re-gate was red), the step says that line
+  was not checked and to delete it if it is there. It does so for a dependent that
+  is on the run's line, by any seam (a `Conflicts with` edge to a finished id the
+  run names is one), whether or not it is held for anything else, and for one kept
+  off the line only this run because a prerequisite it names was left unbuilt. The
+  lines it names are those of the re-run the run's lines give, as above: the batch
+  without every prerequisite a line asks to re-issue without, and that batch
+  naming every id a line of the run asks you to name, which is another line. It
+  names each one that re-run may build the dependent on: for a dependent on a
+  line now or kept off it as above, and for one with a `Depends on` or
+  `Conflicts with` edge, declared by either of the two, to another bundle of that
+  re-run's batch. That re-run may carry that bundle, or build it first, and so
+  put the dependent on its line: one built on a base of its own this run, say,
+  whose prerequisite the re-run carries, finished. Where the run checked the line
+  a dependent is on, that check stands for it, as above; but when a line of the
+  run asks to re-issue without an id, the re-run's line is another one, which
+  nothing checked, so the step names it too. Name all of those ids or none:
+  naming only some gives a batch whose line no line of the run names. A line that
+  asks you to name an id also names the line of the re-run naming it, and a stop
+  that asks you to re-issue without an id names the lines of the re-run without
+  it, on each base where a line of the run (a dependent's own hold among them)
+  asked an edge dropped, since nothing checks that line for the merge. Delete
+  every line any line of the run names, on its own origin: a line's name
+  comes from its base and its batch alone, so where two repos of a run have a
+  base of the same name, a line on the other repo's origin is named with that
+  repo. What the run
+  leaves to you: it covers the re-run its lines give and no other, so a re-run
+  you make some other way (an id re-issued on its own, out of the batch, as the
+  carry's line for one that conflicts with work it took back off the line
+  suggests, or naming only some of the ids) may continue a line no line named;
+  and nothing checks a line a re-run continues for the merge of a prerequisite
+  whose edge you dropped. Nothing is
+  held for a prerequisite with no patch or no usable target, for a dependent with
+  no usable target of its own, with `--no-publish`, or in a dry-run.
+  `Depends on (merged)` counts a merge the
   same way, with the same step for such a PR: a prerequisite the run does not
   drive must have merged into the
   dependent's base (a dependent with no usable target still takes a merge into
-  any branch).
+  any branch, an `Onto branch` commit's too, but not one of an older attempt;
+  publish records no digest for an `Onto branch` commit, so the run notes, as
+  above, that nothing checked which patch that merge holds).
 
   Once the run has a line for the dependent's target (its first fold, or the
   carry above), the dependent is cut from that line, not from the base, and the
@@ -964,8 +1150,16 @@ wave builds on, via `[driver].wave_mode`:
 - **`"merge"`** (own-repo / continuous-delivery only) — actually `gh pr merge`s
   each non-final wave's PRs, so the next wave builds on a genuinely merged base.
   Needs merge rights on the base remote and relaxes STOP discipline for the
-  batch; fails closed if a PR turns out non-mergeable. `[driver].merge_method`
+  batch; fails closed if a PR turns out non-mergeable. Before every ready-mark the
+  driver asks the host whether the PR's head is in the base repository
+  (`isCrossRepository`), and refuses a fork PR or an answer it cannot read, leaving
+  the PR as it found it. `[driver].merge_method`
   picks the merge strategy (`"merge"` / `"squash"` / `"rebase"`).
+  A member whose publish pushed no branch this run (its re-publish failed before
+  the push, its texts failed, or its brief names no target) is held, not
+  attempted: the wave boundary never readies or merges it, its PR is left as it
+  is, and the bundles that depend on it or are its `Conflicts with` partners are
+  held while the rest of the run goes on.
   A merge-mode run marks each PR it pushes and then tries to merge as a
   non-final wave (`"merge_eligible": true` in the bundle's `publish.json`, with a
   hash of its `patch.diff` in `"merge_eligible_patch"`, written before the first
@@ -986,13 +1180,21 @@ wave builds on, via `[driver].wave_mode`:
   reopen it and let a later run merge it); a marked PR the gates refuse (the
   `merge:` lines above the hold line give the reason and what clears it, which
   for a malformed `expected_checks` is `pdca.toml`, not the PR); a marked PR
-  whose own prerequisites are not merged into that base; a marked PR whose bundle
-  has since been rebuilt and not re-published, so its head may be an older attempt
-  (close it, re-publish, and merge the new PR by hand, or merge this PR by hand as
-  it stands); and a bundle
-  the run cannot merge for the dependent, because it has no `brief.md`, a brief
-  that names no target, or a `patch.diff` that cannot be read (merge its PR by
-  hand). A prerequisite that ships nothing (a close or no-fix, with no patch)
+  whose own prerequisites are not merged into that base; a PR, marked or not,
+  whose bundle has since been rebuilt and not re-published, so its head is an
+  older attempt (close it, re-publish, and merge the new PR by hand: a merge of
+  the old PR does not release the dependent, see below); a bundle the run cannot
+  merge for the dependent, because it has no `brief.md` or a brief that names no
+  target (merge its PR by hand); and a bundle whose `patch.diff` cannot be read.
+  For that last one a merge by hand releases the dependent only when its record
+  carries no patch digest to check (one written before publish recorded one, see
+  below) or one the file's bytes still match; that is the only case where its
+  line says to merge by hand. Otherwise nothing can show which patch its PR
+  holds, and publish could not push that file, so its line says to restore the
+  file and re-run, or, if it is lost, to close its PR if it is open, rebuild the
+  bundle on the base (`pdca signoff <id> --iterate-do`), accept and publish the
+  rebuild, and merge the new PR by hand. A prerequisite that ships nothing (a
+  close or no-fix, with no patch)
   holds nobody. The run claims each prerequisite before it reads it, so two runs
   never ready or merge one PR together. One it cannot claim (another live run
   holds it, or no claim can be recorded) is not judged or merged, even if its PR
@@ -1002,7 +1204,23 @@ wave builds on, via `[driver].wave_mode`:
   record says it is merged into the dependent's own target base. So an `Onto
   branch` commit, or a PR on record for another base, never releases it, even
   once merged: get that work onto the base and remove the edge from the
-  dependent's brief. A re-publish writes a fresh record without the mark. A
+  dependent's brief. It is released, in both modes, only by a merge of the PR
+  published for the `patch.diff` the prerequisite holds now: a record that
+  carries a digest of another patch (`"patch_digest"`, which publish writes for
+  every PR, or the mark's `"merge_eligible_patch"`) is an older attempt even once
+  merged, by a run or by hand, and so is one whose `patch.diff` cannot be read.
+  The dependent then stays held, named with the step: re-publish, then merge the
+  new PR. A merged older attempt stays on the base, and the re-publish has to
+  apply the accepted patch on top of it. When the two change the same lines, as
+  a revised fix usually does, the accepted patch no longer applies there and
+  publish refuses it. The step then is to rebuild the prerequisite on the base
+  first (`pdca signoff <id> --iterate-do`), accept and publish the rebuild, and
+  merge its PR; the hold line says so. For a `patch.diff` that cannot be read
+  the step is to restore that file, or, if it is lost, to rebuild the same way.
+  A record with no digest at all (written before publish recorded one) is
+  counted as before, with one note per prerequisite per run that nothing checked
+  which patch the merged PR holds. A re-publish writes a fresh record, with the
+  new digest and without the mark. A
   refused PR goes back to draft and keeps the mark, so a later run readies it
   again: to leave a marked PR alone, merge or close it by hand, or remove the key.
   Before each merge the driver reads that PR's **full check rollup** itself —
@@ -1098,8 +1316,9 @@ other is tracker sync — and neither should run mid-flow (both can race a live
 session):
 
 **`pdca sweep`** reclaims the harness's *own* worktree/build footprint — lane
-worktrees, integration worktrees, orphaned overflow trees — never bundle
-artifacts, never the primary checkout. It runs automatically at the
+worktrees, integration worktrees, orphaned overflow trees, and the publisher's
+copies left by a driver that was killed while it built one or while the publisher
+ran — never bundle artifacts, never the primary checkout. It runs automatically at the
 publish/freeze boundary (once a run's waves complete) and on demand:
 
 ```bash
@@ -1109,15 +1328,44 @@ pdca sweep --remove     # remove lane worktrees too, not just their build state
 ```
 
 `[driver].sweep_worktrees` sets the automatic behaviour: `"clean"` (default —
-strip build state via `git clean -fdxq` + `reset --hard`, keep the checkouts
-warm; remove integration/overflow trees outright since they never get reused
-anyway), `"remove"` (lane worktrees go too — Do / `pdca try` recreate on
-demand), or `"off"` (never sweep automatically; `pdca sweep` still works
-explicitly). This exists because it's a real failure mode, not a hypothetical
-one: a long-running instance let its lane build dirs (`target/`, `node_modules/`,
-…) accumulate past 200 GB, and *gating* gates started false-redding with `Disk
-quota exceeded` — an environment fault that read, at first, like a real
-regression in the patch.
+strip build state by detaching the lane's `HEAD` where it is and checking it out again,
+then `git clean -ffdxq`; keep the checkouts warm; remove integration/overflow trees and
+leftover publisher copies outright since they never get reused anyway), `"remove"`
+(lane worktrees go too — Do / `pdca try` recreate on demand), or `"off"` (never sweep
+automatically; `pdca sweep` still works explicitly). The sweep's checkout is the same
+plumbing as every driver reset in a lane ([04](04-do.md#isolated-in-a-worktree-issue-94),
+#1052): it moves no ref, and reads none of the index, sparse patterns, `ORIG_HEAD` or
+rebase state a builder may have left in the lane's git dir. It removes them. A `HEAD`
+that names a branch (a builder's `git symbolic-ref HEAD refs/heads/main`) is detached at
+that branch's commit first, the branch unmoved, and the sweep's line names it: no later
+git in the lane, and no put-back, takes that branch up. What it leaves is then hashed
+against `HEAD`'s tree, and a file that is not what its id says is named, with the path.
+A lane whose `.git` or `commondir` leads anywhere but its own git dir, whose `HEAD` is no
+plain file, whose `reftable` (in a reftable repository) is no directory, whose
+`config.worktree` sets more than sparse checkout's own keys (what `git worktree add`
+copied there from the main checkout's own included), or whose `HEAD` names no commit, is
+left as it is and named. One whose checkout or clean fails part-way (an `index.lock` left
+in its git dir) is changed all the same, its `HEAD` detached and its index gone: its line
+says so, never "left as is", and its owner stamp goes. A lane the sweep removes takes its
+launch record (`<lane>.launch`, [04](04-do.md)) with it, once the lane is gone; a removal
+that leaves the lane keeps the record. This exists
+because it's a real failure mode,
+not a hypothetical one: a long-running instance let its lane build dirs
+(`target/`, `node_modules/`, …) accumulate past 200 GB, and *gating* gates
+started false-redding with `Disk quota exceeded` — an environment fault that
+read, at first, like a real regression in the patch.
+
+A publisher copy (`<checkout>.pdca-publish-<pid>-*`, the directory holding the
+clone the publisher leaf reads, [03](03-plan.md#stop-discipline)) is removed by
+the run that made it, even on Ctrl-C. Only a driver killed outright leaves one
+behind, even halfway through the clone, or a removal that stops partway (a file
+another process holds open on Windows), which the driver reports on stderr. The
+sweep removes it once that driver's pid has exited, and only if it holds the
+marker file the driver writes there before it clones and removes last, or is
+empty (the driver died before it wrote the marker, so there is nothing to lose).
+A directory that merely has a matching name, or a symlink, is left alone, and so
+is one whose driver is still running. A sweep that can't remove all of one says
+so, and the next sweep tries again.
 
 **`pdca cleanup`** reconciles bundle state against the **issue tracker** instead
 — a different drift entirely: an issue closed by decision in-thread while its
@@ -1138,7 +1386,8 @@ pdca cleanup --apply    # execute the matched actions below
 | not `COMPLETE` | PR MERGED | **report only, always** — never auto-writes an accept past the C6 guard |
 | `COMPLETE` split parent (`close-disposition` = `split`) | issue OPEN | checked **first**, ahead of the PR rows: **report only** while any child issue is open or its state can't be read (or the lineage record's `children` list is missing, empty, or has an entry that is not an issue number — close it by hand); once every child issue is closed, comments (naming every child) + closes as `completed` if at least one child was completed, else `not planned` |
 | `COMPLETE` with a merged PR | issue OPEN | comments + closes the issue |
-| `COMPLETE` (close/no-fix) or `DISCONTINUED` | issue OPEN | comments + closes the issue |
+| `COMPLETE` (close/no-fix) duplicate (brief has `Duplicate of: #N`, or `close-disposition` = `duplicate`) | issue OPEN | comments (naming `#N`) + closes as `duplicate`, only once the brief's `Close when` holds: `now`, `PR #M merged`, or `#M closed` (closed as completed). **Report only** while it does not yet hold, and when the target or the condition is missing, unrecognized, unreadable, or can no longer be met (PR closed unmerged, issue closed not as completed), or names the issue itself |
+| `COMPLETE` (close/no-fix, not a duplicate) or `DISCONTINUED` | issue OPEN | comments + closes the issue as `not planned` |
 | `COMPLETE` with an unmerged PR | issue OPEN | **report only** — stays open until the PR actually merges |
 
 This is where the `RESOLVED` state from [step 00](00-introduction.md) actually

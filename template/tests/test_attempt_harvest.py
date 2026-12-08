@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import io
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -58,8 +59,8 @@ from pdca_harness import assemble, autoiterate, leaves, size_signal, state
 from pdca_harness.config import Config, LeafConfig
 
 # A claude-family leaf so the stream path engages (the only path that yields the "did a
-# session start" signal, i.e. transient-vs-substantive). argv is a python interpreter
-# running this inline script; `_invoke` appends --output-format/--verbose (ignored) and
+# session start" signal, i.e. transient-vs-substantive). argv is a `claude` that runs
+# this inline script in python (`_leaf`, #936); `_invoke` appends its flags (ignored) and
 # feeds the prompt on stdin. The script counts its own invocations into $PDCA_TEST_CNT so a
 # test can assert the retry count, and behaves per attempt:
 #   * the first attempt writes $PDCA_TEST_DEAD to the artifact path — a truncated verdict —
@@ -186,9 +187,15 @@ def _rootless() -> bool:
     return not (hasattr(os, "geteuid") and os.geteuid() == 0)
 
 
-def _leaf() -> LeafConfig:
-    return LeafConfig(mode="command", family="claude",
-                      argv=[sys.executable, "-c", _SCRIPT], interactive=False)
+def _leaf(root: Path) -> LeafConfig:
+    """The stub leaf installed as `claude`: a claude Check leaf's argv must be a shape the
+    harness confines (#936), and `python -c …` is not one."""
+    exe = root / "bin" / "claude"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(_SCRIPT)}\n",
+                   encoding="utf-8")
+    exe.chmod(0o755)
+    return LeafConfig(mode="command", family="claude", argv=[str(exe), "-p"], interactive=False)
 
 
 def _stub_config(root: Path) -> Config:
@@ -202,7 +209,7 @@ def _stub_config(root: Path) -> Config:
         tracker_url="",
         issue_id_example="#1",
         builder=LeafConfig(mode="stub", family="claude"),
-        reviewer=_leaf(),
+        reviewer=_leaf(root),
     )
 
 
@@ -253,7 +260,7 @@ class AttemptHarvest(unittest.TestCase):
                bulk: str = "", repeat: int = 0, end: str = "",
                prompt: Path | None = None, stream: Path | None = None) -> None:
         """Run ONE harvest site end to end against the stub leaf."""
-        leaf = _leaf()
+        leaf = _leaf(self.tmp)
         self.cfg.reviewer = leaf
         runners = {
             "review": lambda: leaves._run_review_sandboxed(d, self.cfg),
@@ -269,7 +276,8 @@ class AttemptHarvest(unittest.TestCase):
                "PDCA_TEST_ATOMIC": "1" if atomic else "",
                "PDCA_TEST_BULK": bulk, "PDCA_TEST_REPEAT": str(repeat),
                "PDCA_TEST_END": end, "PDCA_TEST_PROMPT": str(prompt or ""),
-               "PDCA_TEST_STREAM": str(stream or "")}
+               "PDCA_TEST_STREAM": str(stream or ""),
+               "CLAUDE_CODE_RESTRICTED": "", "NODE_OPTIONS": ""}   # never refused here (#936)
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(leaves, "time", _NoBackoff()), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

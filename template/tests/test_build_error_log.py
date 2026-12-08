@@ -41,8 +41,22 @@ def _no_backoff():
     return mock.patch.object(leaves, "time", clock)
 
 
-def _cfg(root: Path) -> Config:
-    return Config(
+#: Since #1029 the builder never edits the instance root: with no worktree it edits the
+#: brief's target checkout, here a plain directory BESIDE the instance, and a brief that names
+#: no target is refused before launch.
+BRIEF = "- **Slug:** e\n- **Repo + branch target:** org/repo @ main\n"
+
+
+def _cfg(tmp: Path) -> Config:
+    root = tmp / "instance"
+    (tmp / "target").mkdir(exist_ok=True)
+    # The `builder.md` a claude builder is handed with `--agents`: Do refuses one without it
+    # (#1054).
+    (root / ".claude" / "agents").mkdir(parents=True, exist_ok=True)
+    (root / ".claude" / "agents" / "builder.md").write_text(
+        "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+        encoding="utf-8")
+    cfg = Config(
         root=root,
         bundle_root=root / "results",
         process_dir=root / "process",
@@ -51,19 +65,30 @@ def _cfg(root: Path) -> Config:
         tracker_system="github",
         tracker_url="",
         issue_id_example="#1",
-        builder=LeafConfig(mode="command", family="claude", argv=["claude"]),
+        # Headless (`-p`): Do refuses a claude builder that is not (#1054).
+        builder=LeafConfig(mode="command", family="claude", argv=["claude", "-p"]),
         reviewer=LeafConfig(mode="stub", family="codex"),
         worktree=False,          # edit in place — keep the slice free of git
     )
+    cfg.repo_checkouts = {"org/repo": str(tmp / "target")}
+    return cfg
+
+
+def _sandbox_host(case: unittest.TestCase) -> None:
+    """A host the claude builder's sandbox starts on (#1054): the builder never runs here."""
+    host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+    host.start()
+    case.addCleanup(host.stop)
 
 
 class BuildErrorLog(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
+        _sandbox_host(self)
         self.cfg = _cfg(self.tmp)
         self.d = self.cfg.bundle("ERR")
         self.d.mkdir(parents=True)
-        (self.d / "brief.md").write_text("- **Slug:** e\n", encoding="utf-8")
+        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -162,9 +187,19 @@ class BuildErrorLog(unittest.TestCase):
 
     def test_capture_never_masks_the_real_failure(self) -> None:
         # If the log itself can't be written, the builder's exception still reaches the flow.
+        # Only writes into the bundle fail: the seed a claude builder is launched with is
+        # written before it starts, and a seed that cannot be written refuses Do (#1054).
+        real = Path.write_text
+
+        def read_only_bundle(path, *a, **kw):
+            if path.resolve().is_relative_to(self.d.resolve()):
+                raise OSError("read-only fs")
+            return real(path, *a, **kw)
+
         with mock.patch.object(leaves, "_invoke",
                                side_effect=leaves.LeafError(1, ["claude"], output="boom")), \
-                mock.patch.object(Path, "write_text", side_effect=OSError("read-only fs")), \
+                mock.patch.object(Path, "write_text", autospec=True,
+                                  side_effect=read_only_bundle), \
                 _no_backoff(), redirect_stderr(io.StringIO()):
             with self.assertRaises(leaves.LeafError):
                 leaves.do_build(self.d, self.cfg)
@@ -184,10 +219,11 @@ class StreamlessFamiliesAreDiagnosableToo(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
+        _sandbox_host(self)
         self.cfg = _cfg(self.tmp)
         self.d = self.cfg.bundle("ERR")
         self.d.mkdir(parents=True)
-        (self.d / "brief.md").write_text("- **Slug:** e\n", encoding="utf-8")
+        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -200,10 +236,18 @@ class StreamlessFamiliesAreDiagnosableToo(unittest.TestCase):
         # matched by that echo and the assertion passes with NO capture at all — the first cut of
         # this test was vacuous for exactly that reason. Env-borne, the only way it can reach the
         # log is by actually being captured off the child's stderr.
-        self.cfg.builder = LeafConfig(mode="command", family=family, argv=[
-            sys.executable, "-c",
-            "import os, sys; sys.stderr.write(os.environ['PDCA_TEST_STDERR'] + chr(10));"
-            " sys.exit(3)"])
+        child = ("import os, sys; sys.stderr.write(os.environ['PDCA_TEST_STDERR'] + chr(10));"
+                 " sys.exit(3)")
+        argv = [sys.executable, "-c", child]
+        if family == "claude":
+            # An executable named `claude`, run headless: Do screens a claude builder's argv as
+            # a confined Check leaf's and refuses one with no `-p` (#1054).
+            shim = self.tmp / "bin" / "claude"
+            shim.parent.mkdir(parents=True, exist_ok=True)
+            shim.write_text(f"#!{sys.executable}\n{child}\n", encoding="utf-8")
+            shim.chmod(0o755)
+            argv = [str(shim), "-p"]
+        self.cfg.builder = LeafConfig(mode="command", family=family, argv=argv)
         # stderr is TEE'd (echoed live AND kept), so send the live echo to /dev/null — the
         # assertion must read the LOG, not the console the tee also wrote to.
         with mock.patch.dict(os.environ, {"PDCA_TEST_STDERR": self.FATAL}), _no_backoff(), \

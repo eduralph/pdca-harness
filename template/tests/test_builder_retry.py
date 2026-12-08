@@ -38,14 +38,17 @@ from pdca_harness.config import Config, LeafConfig
 
 # --- the stub-leaf harness, copied from test_leaf_resilience.py:26-35 -------------------
 # A claude-family leaf so the stream path engages (the only path that yields the "did a
-# session start" signal). argv is a Python interpreter running an inline script; `_invoke`
-# appends the stream flags (ignored) and feeds the prompt on stdin. Every variant first
+# session start" signal). argv is a Python script named `claude`, run with `-p` (Do screens a
+# claude builder's argv as a confined Check leaf's and refuses one that is not headless,
+# #1054); `_invoke` appends the stream flags and the seed's (ignored) and feeds the prompt on
+# stdin. Every variant first
 # runs `_RECORD`: count this invocation into $CNT, keep the prompt it was sent in
 # $PROMPTS.<n>, and copy the bundle's build.error.log (if any) to $SEEN.<n>.
 _RECORD = (
     "import os,sys,shutil; open(os.environ['CNT'],'a').write('x'); "
     "n=len(open(os.environ['CNT']).read()); "
     "open(os.environ['PROMPTS']+'.%d'%n,'w').write(sys.stdin.read()); "
+    "open(os.environ['PROMPTS']+'.out.%d'%n,'w').write(os.environ.get('PDCA_DO_OUTPUT','')); "
     "log=os.path.join(os.environ['BUNDLE'],'build.error.log'); "
     "os.path.exists(log) and shutil.copyfile(log, os.environ['SEEN']+'.%d'%n); "
 )
@@ -61,28 +64,49 @@ _RECOVERS = _RECORD + (
     "print('{\"type\": \"result\"}')"
 )
 # Transient on the first invocation ("first-death"), then a builder that did work — wrote
-# a partial patch.diff and build-notes.md — and failed on the merits ("second-death").
+# a partial patch.diff and build-notes.md into its output directory (#976) — and failed on
+# the merits ("second-death").
 _TRANSIENT_THEN_SUBSTANTIVE = _RECORD + (
     "n==1 and (sys.stderr.write('first-death\\n'), sys.exit(1)); "
-    "b=os.environ['BUNDLE']; "
+    "b=os.environ['PDCA_DO_OUTPUT']; "
     "open(os.path.join(b,'patch.diff'),'w').write('--- a/x\\n+++ b/x\\n'); "
     "open(os.path.join(b,'build-notes.md'),'w').write('half done\\n'); "
     "print('{\"type\": \"assistant\"}'); sys.stderr.write('second-death\\n'); sys.exit(1)"
 )
-# Does work — a partial patch.diff — then fails on the merits on its only attempt.
+# Does work — a partial patch.diff in its output directory — then fails on the merits on
+# its only attempt.
 _LEAVES_A_PATCH = _RECORD + (
+    "open(os.path.join(os.environ['PDCA_DO_OUTPUT'],'patch.diff'),'w').write('--- a/x\\n'); "
+    "print('{\"type\": \"assistant\"}'); sys.stderr.write('boom\\n'); sys.exit(1)"
+)
+# The same, but written straight into the BUNDLE, as a builder that ignores its output
+# directory could.
+_PLANTS_A_PATCH = _RECORD + (
     "open(os.path.join(os.environ['BUNDLE'],'patch.diff'),'w').write('--- a/x\\n'); "
     "print('{\"type\": \"assistant\"}'); sys.stderr.write('boom\\n'); sys.exit(1)"
 )
 
 
-def _leaf(script: str) -> LeafConfig:
-    return LeafConfig(mode="command", family="claude",
-                      argv=[sys.executable, "-c", script], interactive=False)
+def _leaf(script: str, where: Path) -> LeafConfig:
+    shim = where / "bin" / "claude"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text(f"#!{sys.executable}\n{script}\n", encoding="utf-8")
+    shim.chmod(0o755)
+    return LeafConfig(mode="command", family="claude", argv=[str(shim), "-p"],
+                      interactive=False)
 
 
-def _cfg(root: Path, builder: LeafConfig) -> Config:
-    return Config(
+def _cfg(tmp: Path, builder: LeafConfig) -> Config:
+    # The instance and the target checkout (a plain directory) side by side: with no worktree
+    # the builder edits the brief's target checkout, never the instance root (#1029). The
+    # instance holds the `builder.md` a claude builder is handed (#1054).
+    root = tmp / "instance"
+    (tmp / "target").mkdir(exist_ok=True)
+    (root / ".claude" / "agents").mkdir(parents=True, exist_ok=True)
+    (root / ".claude" / "agents" / "builder.md").write_text(
+        "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+        encoding="utf-8")
+    cfg = Config(
         root=root,
         bundle_root=root / "results",
         process_dir=root / "process",
@@ -95,6 +119,8 @@ def _cfg(root: Path, builder: LeafConfig) -> Config:
         reviewer=LeafConfig(mode="stub", family="codex"),
         worktree=False,          # edit in place — keep the slice free of git
     )
+    cfg.repo_checkouts = {"org/repo": str(tmp / "target")}
+    return cfg
 
 
 class _Clock:
@@ -113,20 +139,28 @@ class _Clock:
 class _BuilderCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
+        self.target = self.tmp / "target"
         self.cnt = self.tmp / "count.txt"
         self.prompts = self.tmp / "prompt"
         self.seen = self.tmp / "seen"
         self.clock = _Clock()
+        # A host the claude builder's sandbox starts on (#1054): the builder is a stub here.
+        host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+        host.start()
+        self.addCleanup(host.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
+        # A failed Do keeps the builder's output directory, next to the instance root (#976).
+        shutil.rmtree(f"{self.tmp}.pdca-do", ignore_errors=True)
 
     def _bundle(self, script: str) -> None:
-        self.cfg = _cfg(self.tmp, _leaf(script))
+        self.cfg = _cfg(self.tmp, _leaf(script, self.tmp))
         self.d = self.cfg.bundle("RETRY")
         self.d.mkdir(parents=True)
         (self.d / "brief.md").write_text(
-            "- **Slug:** builder-retry\n- **Test file:** tests/test_x.py\n", encoding="utf-8")
+            "- **Slug:** builder-retry\n- **Repo + branch target:** org/repo @ main\n"
+            "- **Test file:** tests/test_x.py\n", encoding="utf-8")
         self.log = self.d / leaves.BUILD_ERROR_LOG
 
     def _do(self, script: str, *, fails: bool = True) -> str:
@@ -154,6 +188,14 @@ class _BuilderCase(unittest.TestCase):
         path = Path(f"{self.prompts}.{n}")
         self.assertTrue(path.exists(), f"the builder was never spawned a {n}. time")
         return path.read_text(encoding="utf-8")
+
+    def _output_dir(self, n: int) -> Path:
+        """The $PDCA_DO_OUTPUT the n-th spawn was given (#976)."""
+        path = Path(f"{self.prompts}.out.{n}")
+        self.assertTrue(path.exists(), f"the builder was never spawned a {n}. time")
+        out = path.read_text(encoding="utf-8")
+        self.assertTrue(out, f"spawn {n} was given no output directory")
+        return Path(out)
 
     def _seen(self, n: int) -> str | None:
         path = Path(f"{self.seen}.{n}")
@@ -195,10 +237,15 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
     def test_attempt_one_is_unchanged_and_each_retry_carries_the_notice(self) -> None:
         self._do(_TRANSIENT)
         first = self._prompt(1)
-        self.assertEqual(first, leaves._build_prompt(self.d, self.cfg),
-                         "attempt 1 must be sent exactly the prompt every Do is sent today")
+        out = self._output_dir(1)
+        # With no worktree, the prompt names the target checkout it edits (#1029).
+        self.assertEqual(first, leaves._build_prompt(self.d, self.cfg, output_dir=out,
+                                                     edit_root=self.target),
+                         "attempt 1 must be sent exactly the prompt every Do is sent")
         self.assertNotIn("RETRY NOTICE", first)
         for n in (2, 3):
+            # The retries of one Do share its output directory (#537, #976).
+            self.assertEqual(self._output_dir(n), out)
             retry = self._prompt(n)
             self.assertTrue(retry.startswith(first), "the task itself must not change")
             notice = retry[len(first):]
@@ -208,6 +255,7 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
             for artifact in ("patch.diff", "build-notes.md", "test file"):
                 self.assertIn(artifact, notice)
             self.assertIn("RESIDUE", notice)
+            self.assertIn(f"output directory {out}", notice)
             self.assertIn("Never treat any of it as evidence the work is done", notice)
             self.assertIn(str(self.log), notice)
         self.assertIn("previous 2 attempts", self._prompt(3))
@@ -224,18 +272,31 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
 class EveryFailedDoSaysWhatItLeft(_BuilderCase):
     """Criterion (iii): every failed Do — transient, substantive or setup — names the
     residue on disk and the next action true for it; only a transient failure gets the
-    transient sentence, and it names the attempts actually spent."""
+    transient sentence, and it names the attempts actually spent.
 
-    def test_a_patch_left_behind_reads_built_and_a_rerun_runs_check(self) -> None:
+    Since #976 the residue is in the builder's output directory, which a failed Do keeps
+    and names; a failed builder copies nothing into the bundle, so it stays PLANNED."""
+
+    def test_a_patch_left_behind_stays_in_the_output_dir_and_a_rerun_runs_do(self) -> None:
         out = self._do(_LEAVES_A_PATCH)
         self.assertEqual(self._runs(), 1)
-        self.assertTrue((self.d / "patch.diff").exists(), "nothing may delete the residue")
-        self.assertEqual(state.state(self.d), state.BUILT)
-        self.assertIn("left in the bundle: patch.diff", out)
-        self.assertIn(f"now reads {state.BUILT}", out)
+        staged = self._output_dir(1) / "patch.diff"
+        self.assertTrue(staged.exists(), "nothing may delete the residue")
+        self.assertFalse((self.d / "patch.diff").exists(), "a failed Do copied it in")
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertIn(f"output directory is kept at {self._output_dir(1)} (patch.diff)", out)
+        self.assertIn("nothing was copied into the bundle", out)
+        self.assertIn(f"still reads {state.PLANNED}", out)
         self.assertIn("pdca run RETRY", out)
-        self.assertIn("runs CHECK on that unfinished patch.diff, not Do", out)
+        self.assertIn("starts Do again", out)
         self.assertNotIn("— transient:", out)
+
+    def test_a_patch_a_failed_builder_wrote_into_the_bundle_is_taken_out(self) -> None:
+        out = self._do(_PLANTS_A_PATCH)
+        self.assertFalse((self.d / "patch.diff").exists())
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertIn('["patch.diff"], written straight into the bundle, was taken out', out)
+        self.assertNotIn(state.BUILT, out)
 
     def test_a_transient_failure_names_the_attempts_it_actually_spent(self) -> None:
         out = self._do(_TRANSIENT)
@@ -251,8 +312,9 @@ class EveryFailedDoSaysWhatItLeft(_BuilderCase):
         out = self._do(_TRANSIENT_THEN_SUBSTANTIVE)
         self.assertEqual(self._runs(), 2)
         self.assertNotIn("— transient:", out)
-        self.assertIn("left in the bundle: patch.diff, build-notes.md", out)
-        self.assertIn(f"now reads {state.BUILT}", out)
+        self.assertIn(f"output directory is kept at {self._output_dir(2)} "
+                      "(build-notes.md, patch.diff)", out)
+        self.assertIn(f"still reads {state.PLANNED}", out)
 
     def test_a_do_that_died_in_setup_reports_too(self) -> None:
         self._bundle(_TRANSIENT)
@@ -291,11 +353,15 @@ class ASuccessfulBuildIsSpawnedAsToday(_BuilderCase):
     def test_one_spawn_with_todays_arguments(self) -> None:
         self._bundle(_TRANSIENT)
         with mock.patch.object(leaves, "_invoke", return_value=None) as spawn, \
-                mock.patch.object(leaves, "time", self.clock):
+                mock.patch.object(leaves, "time", self.clock), redirect_stderr(io.StringIO()):
             leaves.do_build(self.d, self.cfg)
         spawn.assert_called_once()
         args, kwargs = spawn.call_args
-        self.assertEqual(args[2], leaves._build_prompt(self.d, self.cfg))
+        out = (kwargs.get("env") or {}).get("PDCA_DO_OUTPUT", "")  # #976
+        self.assertTrue(out, "the builder was given no output directory")
+        self.assertEqual(args[2],
+                         leaves._build_prompt(self.d, self.cfg, output_dir=Path(out),
+                                              edit_root=self.target))
         self.assertEqual(kwargs["memory_log"], self.d / leaves.BUILD_MEMORY_LOG)
         self.assertEqual(kwargs["label"], f"Do {self.d.name}")
         self.assertTrue(kwargs["stream_json"])

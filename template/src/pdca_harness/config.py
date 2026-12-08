@@ -248,6 +248,25 @@ class Config:
     # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
     # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
     leaf_network_access: bool = False
+    # WHY this instance accepts a reviewer sandbox weaker than the harness's own
+    # ([leaves.sandbox] posture_reason, issue #917). `pdca doctor` gives every command-mode
+    # Check reviewer, advisory and plan advisory a posture row; one the harness does not confine,
+    # or one the two grants above widen, is a REQUIRED failure there until this records why —
+    # then a WARN quoting it, which `--strict` still escalates. One reason for the whole
+    # instance; a leaf the harness will not spawn, or a claude plan advisory under a flow
+    # variable that refuses a Check leaf, stays required whatever it says. Stripped; "" (the
+    # default) ⇒ no reason recorded.
+    leaf_posture_reason: str = ""
+    # The claude Do builder's own sandbox ([leaves.builder] sandbox, issue #1054). A claude
+    # builder runs in its output directory under a seeded, fail-closed Claude Code sandbox
+    # (`leaves._seed_claude_builder`), and Do refuses to launch it on a host whose sandbox
+    # cannot start (#950's probe). `false` is the opt-out for such a host: no `sandbox` block is
+    # seeded, while the output-directory cwd, the flag-level delivery, the Edit denies and the
+    # instance's merged rules stay, and every Do prints that the builder ran unconfined. Applies
+    # to every builder backend (a variant, an escalation rung). STRICT, failing toward ON: only
+    # the boolean `false` turns it off; anything else (a quoted "false" too) keeps it on, with a
+    # note.
+    builder_sandbox: bool = True
     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
@@ -675,6 +694,24 @@ class Config:
                   f"{_net!r} — treating it as FALSE (the grant stays closed). Write "
                   "`network_access = true`, unquoted.", file=sys.stderr)
         leaf_network_access = _net is True
+        # …and the operator's reason for accepting a weaker leaf sandbox (issue #917). It turns a
+        # REQUIRED `pdca doctor` posture row into a WARN, so it fails CLOSED like the grant above:
+        # only a string with text in it counts (stripped). A non-string, empty or whitespace-only
+        # value is reported and treated as ABSENT, so those rows stay required.
+        _reason = leaves.get("sandbox", {}).get("posture_reason")
+        leaf_posture_reason = _reason.strip() if isinstance(_reason, str) else ""
+        if _reason is not None and not leaf_posture_reason:
+            print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
+                  f"{_reason!r} — treating it as ABSENT (no reason recorded, so `doctor` keeps "
+                  "every weaker reviewer sandbox posture row required).", file=sys.stderr)
+        # …and the claude builder's sandbox opt-out (issue #1054). The other way up from the
+        # grant above: this key turns a confinement OFF, so only the boolean `false` does that.
+        _bsb = leaves.get("builder", {}).get("sandbox", True)
+        if not isinstance(_bsb, bool):
+            print(f"config: [leaves.builder] sandbox must be a boolean, got {_bsb!r} — "
+                  "treating it as TRUE (the builder sandbox stays on). Write "
+                  "`sandbox = false`, unquoted.", file=sys.stderr)
+        builder_sandbox = _bsb is not False
 
         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
@@ -854,6 +891,8 @@ class Config:
             advisory_leaves=advisory_leaves,
             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
             leaf_network_access=leaf_network_access,
+            leaf_posture_reason=leaf_posture_reason,
+            builder_sandbox=builder_sandbox,
             advisory_selection=advisory_selection,
             plan_advisory_leaves=plan_advisory_leaves,
             plan_advisory_selection=plan_advisory_selection,

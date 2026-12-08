@@ -86,6 +86,18 @@ def _leaf() -> LeafConfig:
                       argv=[sys.executable, "-c", _STUB], interactive=False)
 
 
+def _builder_leaf(where: Path) -> LeafConfig:
+    """The stub as a claude Do builder: an executable named `claude`, run with `-p`, since Do
+    screens a claude builder's argv as a confined Check leaf's and refuses one that is not
+    headless (#1054)."""
+    shim = where / "bin" / "claude"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text(f"#!{sys.executable}\n{_STUB}", encoding="utf-8")
+    shim.chmod(0o755)
+    return LeafConfig(mode="command", family="claude", argv=[str(shim), "-p"],
+                      interactive=False)
+
+
 def _wrapped_leaf() -> LeafConfig:
     """The same stub behind a real WRAPPER argv: the shell forks it (the trailing `exit`
     stops the shell exec-ing it), so a signal that kills the stub reaches the harness as
@@ -282,11 +294,26 @@ class _StubLeafCase(unittest.TestCase):
         cfg = Config(root=self.tmp, bundle_root=self.tmp / "results",
                      process_dir=self.tmp / "process", templates_dir=self.tmp / "templates",
                      default_branch="main", tracker_system="github", tracker_url="",
-                     issue_id_example="#1", builder=_leaf(),
+                     issue_id_example="#1", builder=_builder_leaf(self.tmp),
                      reviewer=LeafConfig(mode="stub", family="codex"), worktree=False)
+        # The `builder.md` a claude builder is handed, and a host its sandbox starts on: the
+        # builder is a stub (#1054).
+        (self.tmp / ".claude" / "agents").mkdir(parents=True, exist_ok=True)
+        (self.tmp / ".claude" / "agents" / "builder.md").write_text(
+            "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+            encoding="utf-8")
+        host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+        host.start()
+        self.addCleanup(host.stop)
+        # The builder edits the brief's target checkout, never the instance root (#1029): a
+        # plain directory outside the instance.
+        target = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, target, ignore_errors=True)
+        cfg.repo_checkouts = {"org/repo": str(target)}
         d = cfg.bundle("539")
         d.mkdir(parents=True)
-        (d / "brief.md").write_text("- **Slug:** headline\n- **Test file:** tests/test_x.py\n",
+        (d / "brief.md").write_text("- **Slug:** headline\n- **Repo + branch target:** org/repo"
+                                    " @ main\n- **Test file:** tests/test_x.py\n",
                                     encoding="utf-8")
         out = io.StringIO()
         with mock.patch.dict(os.environ, self._env(stream, "", 1, "", 0)), \

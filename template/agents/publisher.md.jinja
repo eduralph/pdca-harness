@@ -62,8 +62,19 @@ not push, branch, or open a PR yourself.**
 
 - Read `brief.md` (the spec + the **Repo + branch target**), `build-notes.md` (the
   builder's rationale — root cause, what the diff does), and `patch.diff` (the actual
-  change). Cite the target source with `git -C <checkout> …` / Read — never
-  `cd <checkout> && …` (`git -C` is the safe idiom).
+  change). Cite the target source with `git -C "$PDCA_TARGET" …` / Read — never
+  `cd "$PDCA_TARGET" && …` (`git -C` is the safe idiom). `$PDCA_TARGET` is a disposable
+  local clone of the target checkout, and git has no remote there: its HEAD is the fix's
+  base **as the target checkout last fetched it**, with `patch.diff` applied uncommitted
+  on top and nothing staged, so `git diff` shows the whole change (the files it adds or
+  renames too, and a submodule it adds or bumps, at the patch's commit; that submodule is
+  a stand-in that holds none of its own history) and `git log` the base's history. It
+  grounds what you write; it is not the tree the driver commits onto
+  (`{{ cli_name }} publish` fetches again first, so that base may be newer).
+  When it is unset, no copy could be made: cite only what the bundle's files show, and
+  say so. Your session has no `gh` login (`gh` is not authenticated here), and git has no
+  credential and no transport — it cannot fetch or push, not even to a local path — by
+  design.
 - Also read **`SUMMARY.md` §10 ("Act candidates")**. If any item says **"PR description
   must include X"** (or a commit-scoped note), fold it into the artifact you own — the PR
   description, or the commit body — **before** you draft, so the reviewer's note doesn't

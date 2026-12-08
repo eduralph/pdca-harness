@@ -15,7 +15,7 @@ Two rules of TOML that have bitten instances, worth stating up front:
   after `[driver.sizing]` lands in the sub-table and is silently ignored, so new
   `[driver]` keys go above the sub-tables. The rendered file keeps `size_guard`
   last among the bare keys for that reason.
-- **A table may be declared once.** `[leaves.sandbox]` takes both of its keys
+- **A table may be declared once.** `[leaves.sandbox]` takes all of its keys
   under one header; a second header makes `tomllib` refuse the file and every
   command exits 2 ([11](11-troubleshooting.md)).
 - **Booleans are unquoted.** `dependency_halt = "true"` and
@@ -152,12 +152,18 @@ default). Keys every leaf table takes:
 | Key | What it does |
 |---|---|
 | `mode` | `"stub"` (offline placeholder) or `"command"` (run `argv`). `PDCA_LEAVES_MODE` forces one value everywhere. |
-| `family` | `claude`, `codex`, `gemini`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. |
+| `family` | `claude`, `codex`, `gemini`, `other`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. A Check reviewer or advisory differs: with no family it is `claude`; under `claude` an `argv` the harness cannot confine is not run; under any other name except `codex` and `gemini`, an `argv` it can confine is confined on the generic profile ([05](05-check.md#the-leaf-sandbox)). |
 | `interactive` | `true` hands the terminal to the human (a seeded REPL); `false` runs headless and writes its artifact. |
 | `agent` | The role prompt: the canonical body is `agents/<name>.md`; Claude leaves resolve it through `--agent <name>` and the generated `.claude/agents/<name>.md` wrapper, other families have it inlined into the prompt. |
 | `argv` | The whole command. A flag with an optional value (`--remote-control`) must not sit last: the driver appends the seed prompt after it ([01](01-render-and-integrate.md#the-leaves--one-command-per-beat)). |
 | `model`, `effort` | Mapped through the family profile to its model flag and effort mapping; recorded per attempt in `loop-telemetry.json`. Explicit flags in `argv` win. |
 | `memory_max` | This leaf's own memory bound, overriding `[driver].leaf_memory_max`; `"off"` opts it out. Variants and escalations inherit their base leaf's. |
+
+`[leaves.builder]` alone also takes:
+
+| Key | Default | What it does |
+|---|---|---|
+| `sandbox` | `true` | A claude builder (and a variant or escalation rung of family `claude`) runs in its Do output directory under the seed the driver writes there, with Claude Code's sandbox on and fail-closed; Do refuses to launch it on a host where that sandbox cannot start ([04](04-do.md#where-the-claude-builder-runs-issue-1054)). `false` is the opt-out for such a host: no `sandbox` block is seeded, everything else stays, and every Do prints one line saying the builder ran unconfined. Only the boolean `false` turns it off; any other value keeps it on, with a note. |
 
 Array tables that extend a leaf:
 
@@ -170,20 +176,23 @@ Array tables that extend a leaf:
 | `[leaves.advisory_selection]` | `mode = "vendor-complement"` | Run the one advisory leaf whose family differs from the builder that ran; no such leaf ⇒ first applicable one plus a §6 note. |
 | `[[leaves.plan_advisory]]` | `id`, `role`, `when` + any leaf key | Antagonists of the brief, run right after Plan; one bounded planner revision follows ([03](03-plan.md#a-second-opinion-on-the-brief--plan-advisory-leaves-issue-301)). |
 | `[leaves.plan_advisory_selection]` | `mode = "vendor-complement"` | As above, anchored on the planner's family. |
-| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex) | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf. One table, both keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
+| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex), `posture_reason` | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf. `posture_reason` records why you accept a reviewer sandbox weaker than the harness's own; `pdca doctor` then shows that leaf's required posture row as a warning ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)). One table, all keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
 
 ## `[families.<name>]`
 
 Vendor behaviour is data. Built-in profiles ship for `claude`, `codex`, `gemini`
-and `generic`; declare a table to add or override one, no driver change needed.
+and `generic`, plus `other` (the generic profile under the template's "not yet
+wired" name); declare a table to add or override one, no driver change needed.
+A Check leaf the harness confines ignores its table, with a note on stderr
+([05](05-check.md#the-leaf-sandbox)).
 
 | Key | Default (generic) | What it does |
 |---|---|---|
 | `grounding_flag` | `""` | The flag that grants the leaf an extra directory (`--add-dir` for Claude, `--include-directories` for Gemini); empty means grounding by `$PDCA_TARGET` and `$PDCA_WORKTREE` only. |
 | `role_injection` | `inline` | `flag` (Claude's `--agent`), `inline` (the `agents/<name>.md` body prepended to the prompt) or `none`. |
 | `stream_argv` | `[]` | Flags that turn on a live tool-use stream, if the CLI has one. |
-| `cwd_discovery` | `false` | `true` runs the CLI from the harness root so it discovers project settings (Claude-style). |
-| `native_guard` | `false` | `true` means the CLI has its own STOP hook; otherwise a non-Claude builder gets the driver's `gh` PATH shim, the same rules as `builder_guard.py`. |
+| `cwd_discovery` | `false` | `true` marks a CLI that finds its project settings from its cwd (Claude-style). A Do builder of it runs from its Do output directory, never the harness root: a third-party CLI loses the harness root as its discovery root, and with it the STOP hook it discovered there. Claude gets the seed the driver writes there ([04](04-do.md#where-the-claude-builder-runs-issue-1054)); any other such family gets none, gets the driver's `gh` PATH shim whatever its `native_guard`, and each Do prints one line saying it ran unconfined, naming the family. |
+| `native_guard` | `false` | `true` means the CLI has its own STOP hook; otherwise a non-Claude builder gets the driver's `gh` PATH shim, the same rules as `builder_guard.py`. A Do builder of a non-Claude `cwd_discovery` family gets the shim with `true` too: it discovered that hook from the harness root, which it no longer runs from. |
 
 ## `[doctor]` and `[[doctor.checks]]`
 

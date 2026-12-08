@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from pdca_harness import leaves
 from pdca_harness.config import Config, LeafConfig
@@ -37,6 +38,16 @@ def _cfg(root: Path, **kw) -> Config:
         reviewer=LeafConfig(mode="stub"),
         **kw,
     )
+
+
+def _target_outside(case: unittest.TestCase, cfg: Config) -> str:
+    """A target checkout outside the instance, a plain directory (no git): with no worktree
+    the builder edits the brief's target checkout, never the instance root (#1029). Returns
+    the brief's `Repo + branch target` line for it."""
+    target = Path(tempfile.mkdtemp())
+    case.addCleanup(shutil.rmtree, target, ignore_errors=True)
+    cfg.repo_checkouts = {"org/repo": str(target)}
+    return "- **Repo + branch target:** org/repo @ main\n"
 
 
 class SelectBuilder(unittest.TestCase):
@@ -80,9 +91,10 @@ class LoopTelemetry(unittest.TestCase):
     def _bundle(self, cfg: Config) -> Path:
         d = cfg.bundle("1")
         d.mkdir(parents=True)
-        # No "Repo + branch target" → worktree.ensure returns None → edit-in-place, so the
-        # no-op builder runs without needing a git worktree fixture.
-        (d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
+        # A target that is no git checkout → worktree.ensure returns None → the builder edits
+        # that target in place, so the no-op builder runs without a git worktree fixture.
+        (d / "brief.md").write_text("- **Slug:** s\n" + _target_outside(self, cfg),
+                                    encoding="utf-8")
         return d
 
     def test_telemetry_accumulates_across_iterations_and_records_backend(self) -> None:
@@ -199,8 +211,18 @@ class TelemetryRecordsTheTier(unittest.TestCase):
                                                  "--effort", "max"]}])
         d = cfg.bundle("1")
         d.mkdir(parents=True)
-        # No "Repo + branch target" → worktree.ensure returns None → edit in place.
-        (d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
+        # A target that is no git checkout → worktree.ensure returns None → edit it in place.
+        (d / "brief.md").write_text("- **Slug:** s\n" + _target_outside(self, cfg),
+                                    encoding="utf-8")
+        # The `builder.md` a claude builder is handed, and a host its sandbox starts on: no
+        # CLI is spawned (#1054).
+        (self.tmp / ".claude" / "agents").mkdir(parents=True)
+        (self.tmp / ".claude" / "agents" / "builder.md").write_text(
+            "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+            encoding="utf-8")
+        host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+        host.start()
+        self.addCleanup(host.stop)
         orig = leaves._invoke
         leaves._invoke = lambda *a, **kw: None
         try:

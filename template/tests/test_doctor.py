@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +33,17 @@ def _load(tmp: Path, extra: str = "") -> Config:
     finally:
         if saved is not None:
             os.environ["PDCA_LEAVES_MODE"] = saved
+
+
+class _PlatformSys:
+    """The real `sys` with `platform` overridden: what the doctor module reads as `sys` while a
+    cell pins its platform (#1053). Every other attribute is the real one's."""
+
+    def __init__(self, platform: str) -> None:
+        self.platform = platform
+
+    def __getattr__(self, name: str):
+        return getattr(sys, name)
 
 
 class Doctor(unittest.TestCase):
@@ -265,11 +277,26 @@ class SandboxDeps(unittest.TestCase):
     human-installable dependency have a detecting doctor row — and shipped one of its own with
     none. These rows are REQUIRED because a miss is not a degraded feature, it is a false
     security claim.
+
+    Issue #917 adds a `reviewer sandbox posture (<role>)` row per command-mode reviewer,
+    advisory and plan advisory, judged as the run spawns the leaf: a sandbox weaker than the
+    harness's own is a REQUIRED failure unless `[leaves.sandbox] posture_reason` records why.
+    These tests assert on row NAMES (`bwrap (`, `socat (`, `reviewer sandbox posture (`), never
+    on the bare words "leaf sandbox". The per-platform cells (#1053) also read the section under
+    `== leaf sandbox ==`, found by that whole header line: on macOS it must hold no row at all.
     """
+
+    # A confined claude leaf is REFUSED while either is set (`leaves._REFUSED_ENV`), so the
+    # host's environment must not turn a row a test expects OK into a refusal (#917).
+    _REFUSED_ENV = ("NODE_OPTIONS", "CLAUDE_CODE_RESTRICTED")
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items()
+                                           if k not in self._REFUSED_ENV}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
 
     def _run(self, cfg: Config, **kw) -> tuple[int, str]:
         out = io.StringIO()
@@ -285,18 +312,27 @@ class SandboxDeps(unittest.TestCase):
         (cdir / "settings.json").write_text(payload, encoding="utf-8")
 
     @staticmethod
-    def _deps(present: bool):
+    @contextlib.contextmanager
+    def _deps(present: bool, platform: str = "linux"):
         """Control ONLY the sandbox probes; every other tool answers truthfully.
 
         A blanket `_have -> True` would tell the doctor that `gh` exists on a host without it,
         and the `gh` row then shells out to `gh auth status` → FileNotFoundError, so the test
         died before reaching its own assertions (PR #290 review — hit in a clean container).
         Patch what the test is about, and nothing else.
+
+        `platform` pins `doctor.sys.platform`, "linux" unless a cell says otherwise: macOS gets
+        no bwrap / socat rows (#1053), so a cell that asserts them must not depend on the host
+        it runs on. Only the doctor's own `sys` is swapped, for a `_PlatformSys`: setting the
+        real `sys.platform` to "win32" would send `shutil.which`, which the real `_have` still
+        runs for every other tool, down its Windows branch, and that crashes on a POSIX host.
         """
         real = doctor._have
-        return mock.patch.object(
-            doctor, "_have",
-            side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd))
+        with mock.patch.object(
+                doctor, "_have",
+                side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd)), \
+                mock.patch.object(doctor, "sys", _PlatformSys(platform)):
+            yield
 
     def _cfg(self, reviewer: str = 'mode = "stub"\n', extra: str = "") -> Config:
         """A config whose REVIEWER we control — it is the sandboxed leaf that decides whether a
@@ -316,14 +352,59 @@ class SandboxDeps(unittest.TestCase):
     # bounded sandbox, and therefore the only shape whose deps the doctor may demand.
     _CLAUDE_REVIEWER = 'mode = "command"\nfamily = "claude"\nargv = ["claude", "-p"]\n'
     _CODEX_REVIEWER = 'mode = "command"\nfamily = "codex"\nargv = ["codex", "exec"]\n'
+    _GEMINI_REVIEWER = 'mode = "command"\nfamily = "gemini"\nargv = ["gemini", "-p"]\n'
+
+    # `[leaves.sandbox] posture_reason` (#917). `_WITH_REASON` is a bare key: it follows a
+    # `[leaves.sandbox]` header (`_EXEMPTION`'s, or one written beside it).
+    _REASON = "docker conformance gate, see ADR-x"
+    _WITH_REASON = f'posture_reason = "{_REASON}"\n'
+
+    @staticmethod
+    def _posture(out: str, role: str = "reviewer") -> str:
+        """The `reviewer sandbox posture (<role>)` row (#917), or "" when doctor printed none."""
+        label = f"reviewer sandbox posture ({role})"
+        return next((ln for ln in out.splitlines() if label in ln), "")
+
+    def _status(self, out: str, role: str = "reviewer") -> str:
+        """That row's status word (OK / MISSING / WARN), or "" when there is no such row."""
+        row = self._posture(out, role)
+        return row.split()[0] if row else ""
+
+    def _ready(self):
+        """The sandbox dependencies present, and a `bwrap` that nests a user namespace (#950):
+        the real probe would answer for THIS host (MISSING on an AppArmor-restricted Ubuntu)."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(self._deps(True))
+        stack.enter_context(mock.patch.object(
+            doctor, "_nested_userns_probe", return_value=(doctor.OK, "")))
+        return stack
+
+    @staticmethod
+    def _quiet_host():
+        """Every row these tests are NOT about reads OK, so `--strict` can fail only on the rows
+        under test: each tool present (the sandbox's too, with a `bwrap` that nests), `git config`
+        and `gh auth status` answering, claude credentials found, no secret guard to verify. Pair
+        it with `[doctor] min_free_gb = 0`: the disk-space row reads the real disk."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(doctor, "_have", return_value=True))
+        stack.enter_context(mock.patch.object(
+            doctor.subprocess, "run",
+            return_value=doctor.subprocess.CompletedProcess([], 0, "t", "")))
+        stack.enter_context(mock.patch.object(doctor, "_auth_probe", return_value=None))
+        stack.enter_context(mock.patch.object(doctor, "secret_guard_status", return_value=None))
+        stack.enter_context(mock.patch.object(
+            doctor, "_nested_userns_probe", return_value=(doctor.OK, "")))
+        return stack
 
     def test_an_exemption_on_a_bounded_leaf_makes_the_deps_required(self) -> None:
-        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION)
+        # The exemption's own posture row is accepted by a recorded reason — a WARN, which is not
+        # required — so the missing bwrap / socat rows are the only thing that can fail this run.
+        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION + self._WITH_REASON)
         with self._deps(False):
             rc, out = self._run(cfg)
-        self.assertIn("leaf sandbox", out)
-        self.assertIn("socat", out)
-        self.assertIn("bwrap", out)
+        self.assertIn("bwrap (", out)
+        self.assertIn("socat (", out)
+        self.assertEqual(self._status(out), doctor.WARN, out)
         self.assertEqual(rc, 1, "a sandbox that cannot start is a REQUIRED failure")
 
     def test_the_install_hint_names_the_PACKAGE_not_the_binary(self) -> None:
@@ -340,10 +421,16 @@ class SandboxDeps(unittest.TestCase):
         self.assertIn("sudo apt install socat", out)     # socat: binary and package coincide
 
     def test_present_deps_pass(self) -> None:
-        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION)
-        with self._deps(True):
+        # claude + exemption is a REQUIRED posture failure of its own now (#917), so the reason
+        # is recorded: the run passes on present deps with the posture row a WARN quoting it.
+        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION + self._WITH_REASON)
+        # "Present" includes a bwrap that can nest a user namespace (#950): `_ready` fakes it.
+        with self._ready():
             rc, out = self._run(cfg)
-        self.assertIn("leaf sandbox", out)
+        self.assertIn("bwrap (", out)
+        self.assertIn("socat (", out)
+        self.assertEqual(self._status(out), doctor.WARN, out)
+        self.assertIn(self._REASON, self._posture(out))
         self.assertEqual(rc, 0)
 
     def test_project_sandbox_enabled_alone_says_nothing_about_a_leaf(self) -> None:
@@ -351,24 +438,38 @@ class SandboxDeps(unittest.TestCase):
         `sandbox.enabled` — which predicts NOTHING about a leaf. The reviewer/advisory leaves run
         from a **temp cwd**, so they never load the project's settings at all; only the file the
         harness seeds there. That row told the operator to install bwrap/socat as REQUIRED, for a
-        leaf sandbox that was never going to exist."""
+        leaf sandbox that was never going to exist. The rows come from a leaf a run spawns (#917),
+        never from these settings."""
         self._settings('{"sandbox": {"enabled": true}}')
-        cfg = self._cfg(self._CLAUDE_REVIEWER)           # …but NO exemption
         with self._deps(False):
-            rc, out = self._run(cfg)
-        self.assertNotIn("leaf sandbox", out)
+            rc, out = self._run(self._cfg())             # a stub reviewer: nothing is spawned
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertNotIn("reviewer sandbox posture (", out)
+        self.assertEqual(rc, 0)
+        # A spawned codex reviewer (posture accepted): the settings still summon no claude deps.
+        with self._deps(False):
+            rc, out = self._run(self._cfg(self._CODEX_REVIEWER,
+                                          "[leaves.sandbox]\n" + self._WITH_REASON))
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
         self.assertEqual(rc, 0)
 
     def test_a_family_that_cannot_be_bounded_needs_none_of_this(self) -> None:
         """PR #290 review (codex). A codex reviewer's exemption is REFUSED by
         `_seed_sandbox_settings` (it cannot be confined to the harness's settings) and its
         sandbox is its own — so demanding claude's bwrap/socat as a REQUIRED failure blocks a
-        run that never uses them."""
+        run that never uses them. Its posture is another matter (#917): no read deny binds it, so
+        that row is a REQUIRED failure — and the refused exemption is no widening of it."""
         cfg = self._cfg(self._CODEX_REVIEWER, self._EXEMPTION)
         with self._deps(False):
             rc, out = self._run(cfg)
-        self.assertNotIn("leaf sandbox", out)
-        self.assertEqual(rc, 0)
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("no read deny", self._posture(out))
+        self.assertNotIn("unsandboxed_commands", self._posture(out))
+        self.assertEqual(rc, 1)
 
     def test_a_claude_plan_advisory_leaf_requires_the_sandbox_deps(self) -> None:
         """#301 review round 8. The plan-advisory runner seeds a MINIMAL fail-closed
@@ -385,14 +486,18 @@ class SandboxDeps(unittest.TestCase):
         self.assertEqual(rc, 1)                            # REQUIRED failure
 
     def test_a_codex_plan_advisory_leaf_needs_no_claude_deps(self) -> None:
-        # codex's sandbox is its own (argv-configured); nothing is seeded for it.
+        # codex's sandbox is its own (argv-configured); nothing is seeded for it — so no read
+        # deny binds it either, a REQUIRED posture failure of its own (#917).
         cfg = self._cfg('mode = "stub"\n',
                         '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
                         'family = "codex"\nargv = ["codex", "exec"]\n')
         with self._deps(False):
             rc, out = self._run(cfg)
-        self.assertNotIn("leaf sandbox", out)
-        self.assertEqual(rc, 0)
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.MISSING, out)
+        self.assertIn("no read deny", self._posture(out, "plan-advisory:pr"))
+        self.assertEqual(rc, 1)
 
     def test_a_stub_leaf_spawns_nothing_to_sandbox(self) -> None:
         # An exemption configured, but every leaf is a stub: no leaf runs, so no sandbox is
@@ -403,14 +508,477 @@ class SandboxDeps(unittest.TestCase):
         self.assertNotIn("leaf sandbox", out)
         self.assertEqual(rc, 0)
 
-    def test_an_instance_with_no_sandbox_is_not_nagged(self) -> None:
-        # The rows ride WITH the exemption. An instance that never asked for one is not told to
-        # install bubblewrap.
+    def test_a_confined_claude_reviewer_needs_the_deps_without_an_exemption(self) -> None:
+        # Was `test_an_instance_with_no_sandbox_is_not_nagged`, when the rows rode WITH the
+        # exemption. Since #936 every confined claude Check leaf IS seeded `enabled` +
+        # `failIfUnavailable`, exemption or not, so it refuses to start without bwrap / socat:
+        # the rows ride with the confined leaf (#917). Its posture is OK — nothing widened.
         cfg = self._cfg(self._CLAUDE_REVIEWER)
         with self._deps(False):
-            _, out = self._run(cfg)
-        self.assertNotIn("leaf sandbox", out)
-        self.assertNotIn("socat", out)
+            rc, out = self._run(cfg)
+        self.assertIn("bwrap (", out)
+        self.assertIn("socat (", out)
+        self.assertEqual(self._status(out), doctor.OK, out)
+        self.assertEqual(rc, 1, "a confined leaf whose sandbox cannot start is a REQUIRED failure")
+
+    # --- the posture rows (#917), one per case ------------------------------------------------
+
+    def test_posture_a_confined_claude_reviewer_is_ok_on_the_named_minimum_deny(self) -> None:
+        cfg = self._cfg(self._CLAUDE_REVIEWER)
+        with self._ready(), mock.patch.object(doctor.sys, "platform", "linux"):
+            rc, out = self._run(cfg)
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.OK, out)
+        self.assertIn("named-minimum deny", row)          # a fixed list, not all of $HOME
+        self.assertNotIn("read-denying", row)
+        self.assertIn("bwrap (", out)
+        self.assertIn("socat (", out)
+        self.assertIn("nested user namespaces (bwrap)", out)   # #950's row: Linux, bwrap present
+        self.assertEqual(rc, 0)
+
+    def test_posture_a_failing_namespace_probe_is_required_for_a_confined_reviewer(self) -> None:
+        # #950's row rides with every confined claude Check leaf now. The posture is OK here, so
+        # that row is the only one that can fail the run — its REQUIRED status is what is shown.
+        cfg = self._cfg(self._CLAUDE_REVIEWER)
+        with self._deps(True), mock.patch.object(doctor.sys, "platform", "linux"), \
+                mock.patch.object(doctor, "_nested_userns_probe",
+                                  return_value=(doctor.MISSING, "cannot nest")):
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out), doctor.OK, out)
+        self.assertIn("nested user namespaces (bwrap)", out)
+        self.assertEqual(rc, 1)
+
+    def test_posture_an_exemption_without_a_reason_is_a_required_failure(self) -> None:
+        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION)
+        with self._ready():
+            rc, out = self._run(cfg)
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("unsandboxed_commands", row)                   # what is weaker…
+        self.assertIn("drop `unsandboxed_commands`", row)            # …the fix…
+        self.assertIn("record why in [leaves.sandbox] posture_reason", row)   # …or the reason
+        self.assertEqual(rc, 1)
+
+    def test_posture_a_recorded_reason_warns_and_is_not_required(self) -> None:
+        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION + self._WITH_REASON)
+        with self._ready():
+            rc, out = self._run(cfg)
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.WARN, out)
+        self.assertIn(f'"{self._REASON}"', row)                      # quoted
+        self.assertIn("unsandboxed_commands", row)
+        self.assertEqual(rc, 0, "a WARN must not be required, or the reason could never unblock it")
+
+    def test_posture_a_codex_reviewer_has_no_read_deny(self) -> None:
+        cfg = self._cfg(self._CODEX_REVIEWER)
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("no read deny", row)
+        self.assertIn("confined claude leaf", row)                   # the fix it names
+        self.assertNotIn("network_access", row)                      # not set, so not named
+        self.assertEqual(rc, 1)
+        with self._deps(False):
+            rc, out = self._run(self._cfg(self._CODEX_REVIEWER,
+                                          "[leaves.sandbox]\n" + self._WITH_REASON))
+        self.assertEqual(self._status(out), doctor.WARN, out)
+        self.assertIn(self._REASON, self._posture(out))
+        self.assertEqual(rc, 0)
+
+    def test_posture_a_codex_reviewer_with_network_access_names_both(self) -> None:
+        # This instance's own reviewer: codex with `network_access = true`.
+        grant = "[leaves.sandbox]\nnetwork_access = true\n"
+        with self._deps(False):
+            rc, out = self._run(self._cfg(self._CODEX_REVIEWER, grant))
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("no read deny", row)
+        self.assertIn("network_access", row)
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertEqual(rc, 1)
+        with self._deps(False):
+            rc, out = self._run(self._cfg(self._CODEX_REVIEWER, grant + self._WITH_REASON))
+        self.assertEqual(self._status(out), doctor.WARN, out)
+        self.assertIn("network_access", self._posture(out))
+        self.assertEqual(rc, 0)
+
+    def test_posture_a_gemini_reviewer_is_not_confined_either(self) -> None:
+        # `_seed_sandbox_settings` refuses the exemption for gemini too: no widening, no deps.
+        cfg = self._cfg(self._GEMINI_REVIEWER, self._EXEMPTION)
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("no read deny", row)
+        self.assertNotIn("unsandboxed_commands", row)
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertEqual(rc, 1)
+
+    def test_posture_another_family_outside_an_allowed_shape_is_not_confined(self) -> None:
+        cfg = self._cfg('mode = "command"\nfamily = "generic"\nargv = ["review-cli", "--json"]\n')
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("no read deny", self._posture(out))
+        self.assertNotIn("bwrap (", out)
+        self.assertEqual(rc, 1)
+
+    def test_posture_another_family_in_an_allowed_claude_shape_is_confined(self) -> None:
+        cfg = self._cfg('mode = "command"\nfamily = "other"\nargv = ["claude", "-p"]\n')
+        with self._ready():
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out), doctor.OK, out)
+        self.assertIn("named-minimum deny", self._posture(out))
+        self.assertIn("bwrap (", out)
+        self.assertEqual(rc, 0)
+
+    def test_posture_an_unconfined_family_with_its_own_scope_flag_keeps_the_deps(self) -> None:
+        # docs 05: a family whose `[families.<name>]` sets a `settings_scope_argv` keeps its
+        # grants and flag, so an exemption still turns its seeded sandbox on, fail-closed, though
+        # the harness does not confine it — the rule the dependency rows had before, kept.
+        cfg = self._cfg('mode = "command"\nfamily = "acme"\nargv = ["acme-review"]\n',
+                        '[families.acme]\nsettings_scope_argv = ["--setting-sources", "project"]\n'
+                        + self._EXEMPTION)
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        row = self._posture(out)
+        self.assertEqual(self._status(out), doctor.MISSING, out)
+        self.assertIn("no read deny", row)
+        self.assertIn("unsandboxed_commands", row)
+        self.assertIn("bwrap (", out)
+        self.assertEqual(rc, 1)
+
+    def test_posture_a_refused_claude_shape_is_required_even_with_a_reason(self) -> None:
+        # The leaf is never spawned, so there is no posture to accept; doctor reports it rather
+        # than crash, and a leaf with no sandbox to start adds no bwrap / socat rows.
+        for extra in ("", "[leaves.sandbox]\n" + self._WITH_REASON):
+            with self.subTest(reason=bool(extra)):
+                cfg = self._cfg('mode = "command"\nfamily = "claude"\n'
+                                'argv = ["npx", "claude", "-p"]\n', extra)
+                with self._deps(False):
+                    rc, out = self._run(cfg)
+                row = self._posture(out)
+                self.assertEqual(self._status(out), doctor.MISSING, out)
+                self.assertIn("not spawned", row)
+                self.assertIn('"npx"', row)                          # names the refused word
+                self.assertNotIn("bwrap (", out)
+                self.assertNotIn("socat (", out)
+                self.assertEqual(rc, 1)
+
+    def test_posture_a_refused_environment_is_required_even_with_a_reason(self) -> None:
+        cfg = self._cfg(self._CLAUDE_REVIEWER, "[leaves.sandbox]\n" + self._WITH_REASON)
+        for name in self._REFUSED_ENV:
+            with self.subTest(name=name):
+                with self._deps(False), mock.patch.dict(os.environ, {name: "--secret-value"}):
+                    rc, out = self._run(cfg)
+                row = self._posture(out)
+                self.assertEqual(self._status(out), doctor.MISSING, out)
+                self.assertIn(name, row)
+                self.assertNotIn("--secret-value", out)              # named, never its value
+                self.assertNotIn("bwrap (", out)
+                self.assertNotIn("socat (", out)
+                self.assertEqual(rc, 1)
+
+    def test_strict_still_fails_on_a_recorded_reason(self) -> None:
+        """`--strict` escalates EVERY non-OK row, WARN included (docs 01): a recorded reason
+        ACCEPTS a weaker sandbox, it does not make it OK, so CI under `--strict` still sees it.
+        Every other row reads OK here, so the posture WARN is the one `--strict` fails on."""
+        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION + self._WITH_REASON
+                        + "[doctor]\nmin_free_gb = 0\n")
+        with self._quiet_host():
+            rc, out = self._run(cfg)
+            strict_rc, _ = self._run(cfg, strict=True)
+        non_ok = [ln.split()[0] for ln in out.splitlines()
+                  if ln.split() and ln.split()[0] in (doctor.MISSING, doctor.UNAUTH, doctor.WARN)]
+        self.assertEqual(non_ok, [doctor.WARN], out)                 # the posture row, alone
+        self.assertEqual(self._status(out), doctor.WARN, out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(strict_rc, 1)
+
+    def test_posture_reads_each_check_leaf_once(self) -> None:
+        # `leaves._check_leaf_confinement` prints operator warnings on stderr — here the line for
+        # an ignored `[families.claude]` override. Doctor reads each Check leaf ONCE per run and
+        # shares the reading between the posture row and the dependency rows.
+        cfg = self._cfg(self._CLAUDE_REVIEWER, '[families.claude]\nmodel_flag = "--model"\n')
+        err = io.StringIO()
+        with self._ready(), contextlib.redirect_stderr(err):
+            self._run(cfg)
+        self.assertEqual(err.getvalue().count("leaves: [families.claude]"), 1, err.getvalue())
+
+    def test_posture_a_seeded_domain_grant_is_not_a_widening(self) -> None:
+        # The project's network grants are domain-scoped (docs 05: the better alternative to an
+        # exemption), so a confined reviewer seeded them is still OK.
+        self._settings('{"sandbox": {"network": {"allowedDomains": ["api.github.com"], '
+                       '"allowLocalBinding": true}}}')
+        cfg = self._cfg(self._CLAUDE_REVIEWER)
+        with self._ready():
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out), doctor.OK, out)
+        self.assertEqual(rc, 0)
+
+    def test_posture_each_check_advisory_gets_its_own_row(self) -> None:
+        cfg = self._cfg('mode = "stub"\n',
+                        '[[leaves.advisory]]\nid = "lens"\nmode = "command"\nfamily = "claude"\n'
+                        'argv = ["claude", "-p"]\n'
+                        '[[leaves.advisory]]\nid = "cross"\nmode = "command"\nfamily = "codex"\n'
+                        'argv = ["codex", "exec"]\n'
+                        '[[leaves.advisory]]\nid = "idle"\nmode = "stub"\nfamily = "codex"\n'
+                        'argv = ["codex", "exec"]\n')
+        with self._ready():
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out, "advisory:lens"), doctor.OK, out)
+        self.assertEqual(self._status(out, "advisory:cross"), doctor.MISSING, out)
+        self.assertEqual(self._posture(out, "advisory:idle"), "")    # a stub: no row
+        self.assertEqual(self._posture(out, "reviewer"), "")         # the stub reviewer: none
+        self.assertIn("bwrap (", out)                                # from the confined advisory
+        self.assertEqual(rc, 1)
+
+    def test_posture_an_advisory_is_read_as_its_spawn_builds_it(self) -> None:
+        # The spawn builds an advisory with `leaves._advisory_leaf`, which keeps its `model`; the
+        # reading refuses one that opens with `-` (#936). Built from argv alone, as the model-leaf
+        # rows build it, the same leaf would read as confined.
+        cfg = self._cfg('mode = "stub"\n',
+                        '[[leaves.advisory]]\nid = "lens"\nmode = "command"\nfamily = "claude"\n'
+                        'argv = ["claude", "-p"]\nmodel = "--dangerously-skip-permissions"\n')
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        row = self._posture(out, "advisory:lens")
+        self.assertEqual(self._status(out, "advisory:lens"), doctor.MISSING, out)
+        self.assertIn("not spawned", row)
+        self.assertIn("`model`", row)
+        self.assertNotIn("bwrap (", out)
+        self.assertEqual(rc, 1)
+
+    def test_posture_a_claude_plan_advisory_is_ok_and_keeps_the_deps_rows(self) -> None:
+        cfg = self._cfg('mode = "stub"\n',
+                        '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                        'family = "claude"\nargv = ["claude", "-p"]\n')
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.OK, out)
+        self.assertIn("named-minimum deny", self._posture(out, "plan-advisory:pr"))
+        self.assertIn("bwrap (", out)                     # the unconditional plan branch (#301)
+        self.assertIn("socat (", out)
+        self.assertEqual(rc, 1)                           # …whose missing deps fail the run
+
+    def test_posture_a_plan_advisory_takes_no_sandbox_widening(self) -> None:
+        cfg = self._cfg('mode = "stub"\n',
+                        '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                        'family = "claude"\nargv = ["claude", "-p"]\n'
+                        + self._EXEMPTION + "network_access = true\n")
+        with self._ready():
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.OK, out)
+        self.assertEqual(rc, 0)
+
+    def test_posture_a_codex_plan_advisory_warns_with_a_reason(self) -> None:
+        cfg = self._cfg('mode = "stub"\n',
+                        '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                        'family = "codex"\nargv = ["codex", "exec"]\n'
+                        '[leaves.sandbox]\n' + self._WITH_REASON)
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.WARN, out)
+        self.assertIn(self._REASON, self._posture(out, "plan-advisory:pr"))
+        self.assertNotIn("bwrap (", out)
+        self.assertEqual(rc, 0)
+
+    def test_posture_a_claude_plan_advisory_in_a_refused_environment_is_required(self) -> None:
+        # The plan runner spawns its leaf in the flow's environment and, unlike a Check leaf,
+        # refuses no variable there. `CLAUDE_CODE_RESTRICTED` stops Claude Code loading the
+        # seeded project settings, so that leaf would run with no sandbox at all, and
+        # `NODE_OPTIONS` is the other variable a Check leaf is refused for. Neither row is OK
+        # and, as for the refused Check leaf, a recorded reason does not soften it.
+        plan = ('[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                'family = "claude"\nargv = ["claude", "-p"]\n')
+        for extra in ("", "[leaves.sandbox]\n" + self._WITH_REASON):
+            cfg = self._cfg('mode = "stub"\n', plan + extra)
+            # Control: in a clean environment the same leaf reads OK and the run passes, so the
+            # rows below fail on the environment alone.
+            with self._ready():
+                rc, out = self._run(cfg)
+            self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.OK, out)
+            self.assertEqual(rc, 0)
+            for name in self._REFUSED_ENV:
+                with self.subTest(name=name, reason=bool(extra)):
+                    with self._ready(), mock.patch.dict(os.environ, {name: "--secret-value"}):
+                        rc, out = self._run(cfg)
+                    row = self._posture(out, "plan-advisory:pr")
+                    self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.MISSING, out)
+                    self.assertIn(f"`{name}`", row)                      # named…
+                    self.assertNotIn("--secret-value", out)              # …never its value
+                    self.assertEqual(rc, 1)
+        # Both variables bear on a claude SEED. A codex plan reviewer has none, so its row is
+        # still the one a recorded reason accepts.
+        cfg = self._cfg('mode = "stub"\n',
+                        '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                        'family = "codex"\nargv = ["codex", "exec"]\n'
+                        '[leaves.sandbox]\n' + self._WITH_REASON)
+        for name in self._REFUSED_ENV:
+            with self.subTest(name=name, family="codex"):
+                with self._deps(False), mock.patch.dict(os.environ, {name: "--secret-value"}):
+                    rc, out = self._run(cfg)
+                self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.WARN, out)
+                self.assertEqual(rc, 0)
+
+    def test_posture_stub_leaves_get_no_rows(self) -> None:
+        cfg = self._cfg('mode = "stub"\nfamily = "codex"\nargv = ["codex", "exec"]\n',
+                        '[[leaves.advisory]]\nid = "a"\nmode = "stub"\nfamily = "codex"\n'
+                        '[[leaves.plan_advisory]]\nid = "p"\nmode = "stub"\nfamily = "codex"\n'
+                        '[leaves.sandbox]\nnetwork_access = true\n')
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        self.assertNotIn("reviewer sandbox posture (", out)
+        self.assertNotIn("bwrap (", out)
+        self.assertEqual(rc, 0)
+
+    def test_posture_leaves_mode_stub_gives_no_rows(self) -> None:
+        # PDCA_LEAVES_MODE=stub loads every leaf as a stub (Config.load), so nothing is judged.
+        (self.tmp / "pdca.toml").write_text(
+            '[project]\ndefault_branch = "main"\n[leaves.builder]\nmode = "stub"\n'
+            '[leaves.reviewer]\n' + self._CODEX_REVIEWER
+            + '[[leaves.advisory]]\nid = "a"\nmode = "command"\nfamily = "claude"\n'
+              'argv = ["claude", "-p"]\n[leaves.sandbox]\nnetwork_access = true\n',
+            encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PDCA_LEAVES_MODE": "stub"}):
+            cfg = Config.load(self.tmp)
+        with self._deps(False):
+            rc, out = self._run(cfg)
+        self.assertNotIn("reviewer sandbox posture (", out)
+        self.assertNotIn("bwrap (", out)
+        self.assertEqual(rc, 0)
+
+    def test_posture_an_invalid_reason_keeps_the_row_required(self) -> None:
+        # Fail closed (#917): a value that is not a string with text in it records no reason.
+        for literal in ('""', '"   "', "5", "true"):
+            with self.subTest(literal=literal):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    cfg = self._cfg(self._CODEX_REVIEWER,
+                                    f"[leaves.sandbox]\nposture_reason = {literal}\n")
+                with self._deps(False):
+                    rc, out = self._run(cfg)
+                self.assertIn("config: [leaves.sandbox] posture_reason", err.getvalue())
+                self.assertEqual(self._status(out), doctor.MISSING, out)
+                self.assertEqual(rc, 1)
+
+    # --- the bwrap / socat rows per platform (#1053) -----------------------------------------
+
+    _CLAUDE_PLAN_ADVISORY = ('[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+                             'family = "claude"\nargv = ["claude", "-p"]\n')
+    _LEAF_SANDBOX = "== leaf sandbox =="
+    _BWRAP = "bwrap (bubblewrap — the leaf sandbox's jail)"
+    _SOCAT = "socat (the leaf sandbox's network proxy)"
+    _USERNS = "nested user namespaces (bwrap)"
+
+    @staticmethod
+    def _is_header(line: str) -> bool:
+        """A section header as `doctor.run` prints one, `== <name> ==`. A row line opens with
+        its status word, never with `==`."""
+        return line.startswith("== ") and line.endswith(" ==")
+
+    def _plan_reviewer_run(self, platform: str, present: bool = False):
+        """Run doctor on ``platform`` for a claude plan reviewer, which expects the sandbox, with
+        `bwrap` and `socat` both ``present`` or both absent. Returns ``(rc, out, rows, probed)``:
+
+        * ``rows`` is every `_Report.row` call of the run, as ``(header, status, check, hint,
+          required)``, where ``header`` is the last `== … ==` line printed before it.
+          `required` is never printed, so only the call shows it;
+        * ``probed`` says whether the nested-userns probe ran. It is faked as passing, so it
+          never reaches the host."""
+        cfg = self._cfg('mode = "stub"\n', self._CLAUDE_PLAN_ADVISORY)
+        out = io.StringIO()
+        rows: list[tuple[str, str, str, str, bool]] = []
+        real_row = doctor._Report.row
+
+        def spy(report, status, check, hint="", *, required=False):
+            headers = [ln for ln in out.getvalue().splitlines() if self._is_header(ln)]
+            rows.append((headers[-1] if headers else "", status, check, hint, required))
+            real_row(report, status, check, hint, required=required)
+
+        with self._deps(present, platform=platform), \
+                mock.patch.object(doctor._Report, "row", spy), \
+                mock.patch.object(doctor, "_nested_userns_probe",
+                                  return_value=(doctor.OK, "")) as probe, \
+                contextlib.redirect_stdout(out):
+            rc = doctor.run(cfg)
+        return rc, out.getvalue(), rows, probe.called
+
+    def _leaf_sandbox(self, out: str, rows) -> tuple[list[str], list]:
+        """What a run put under `== leaf sandbox ==`, which it must print exactly once: every
+        non-blank line printed up to the next header, and every row reported there, as
+        ``(status, check, hint, required)``."""
+        lines = out.splitlines()
+        self.assertEqual(lines.count(self._LEAF_SANDBOX), 1, out)
+        start = lines.index(self._LEAF_SANDBOX) + 1
+        end = next((i for i in range(start, len(lines)) if self._is_header(lines[i])),
+                   len(lines))
+        return ([ln for ln in lines[start:end] if ln.strip()],
+                [row[1:] for row in rows if row[0] == self._LEAF_SANDBOX])
+
+    @staticmethod
+    def _required_failures(rows) -> list[tuple[str, str, str]]:
+        """``(header, status, check)`` for each REQUIRED row a run did not pass: what doctor's
+        exit code is made of."""
+        return [(header, status, check) for header, status, check, _, required in rows
+                if required and status != doctor.OK]
+
+    def test_darwin_prints_the_leaf_sandbox_header_alone(self) -> None:
+        # Claude Code's macOS sandbox uses neither bwrap nor socat, so their rows were two false
+        # REQUIRED failures there. The header is not gated (`_leaf_sandbox` requires it once),
+        # and no row of any name or status takes their place: the section is empty.
+        rc, out, rows, probed = self._plan_reviewer_run("darwin")
+        body, reported = self._leaf_sandbox(out, rows)
+        self.assertEqual(body, [], out)                   # nothing printed under the header…
+        self.assertEqual(reported, [], out)               # …and no row reported there
+        self.assertNotIn("bwrap (", out)
+        self.assertNotIn("socat (", out)
+        self.assertFalse(probed)
+        # Doctor's verdict, isolated from the host: the rows this cell is not about (`make`,
+        # `git`, …) answer for the host, so the run is held against the same run with both tools
+        # installed, not against a fixed exit code. Their absence fails nothing on macOS: the
+        # same REQUIRED rows fail, under any header, and doctor exits the same way.
+        rc_installed, _, rows_installed, _ = self._plan_reviewer_run("darwin", present=True)
+        self.assertEqual((rc, self._required_failures(rows)),
+                         (rc_installed, self._required_failures(rows_installed)), out)
+
+    def _assert_both_rows_required_missing(self, platform: str) -> None:
+        """The section as it is before #1053, with neither tool installed: the two rows, each
+        REQUIRED and MISSING with its apt hint, and nothing else. No `bwrap`, so no probe. The
+        two rows fail the run on their own, whatever else the host has."""
+        rc, out, rows, probed = self._plan_reviewer_run(platform)
+        body, reported = self._leaf_sandbox(out, rows)
+        self.assertEqual([(status, check, required) for status, check, _, required in reported],
+                         [(doctor.MISSING, self._BWRAP, True),
+                          (doctor.MISSING, self._SOCAT, True)], out)
+        self.assertTrue(reported[0][2].startswith("sudo apt install bubblewrap — "), out)
+        self.assertTrue(reported[1][2].startswith("sudo apt install socat — "), out)
+        self.assertEqual(len(body), 2, out)
+        self.assertFalse(probed)
+        self.assertEqual(rc, 1, out)
+
+    def test_linux_keeps_both_rows_required_missing(self) -> None:
+        self._assert_both_rows_required_missing("linux")
+
+    def test_native_windows_keeps_both_rows_required_missing(self) -> None:
+        # No sandbox starts on native Windows (docs 05). Without the rows, doctor would pass while
+        # every claude leaf refuses to start.
+        self._assert_both_rows_required_missing("win32")
+
+    def test_the_userns_row_stays_linux_only_with_a_bwrap_present(self) -> None:
+        cases = (("linux", [self._BWRAP, self._SOCAT, self._USERNS]),
+                 ("darwin", []),
+                 ("win32", [self._BWRAP, self._SOCAT]))
+        for platform, checks in cases:
+            with self.subTest(platform=platform):
+                _, out, rows, probed = self._plan_reviewer_run(platform, present=True)
+                body, reported = self._leaf_sandbox(out, rows)
+                self.assertEqual([check for _, check, _, _ in reported], checks, out)
+                self.assertEqual(len(body), len(checks), out)
+                self.assertEqual(probed, platform == "linux", out)
 
 
 if __name__ == "__main__":

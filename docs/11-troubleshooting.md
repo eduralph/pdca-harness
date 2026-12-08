@@ -101,7 +101,44 @@ A fold left a bundle off the line: its publish pushed no branch, or its branch
 conflicts with a same-wave bundle that merged before it. The run names the pair
 and the files, and the step: declare `Conflicts with: <the other id>` in the held
 bundle's brief and rebuild it on a base that holds the other one, once that PR
-has merged. Exit 3 is the signal that this happened with nothing else wrong.
+has merged. Exit 3 is the signal that a hold happened with nothing else wrong.
+
+**`flow: <bundle> held — its accepted patch is on no PR against its target`**,
+and a run that **exits 3** with every bundle `COMPLETE`, or a re-run of the same
+`pdca flow <ids>` that exits 3 again. The bundle was accepted, but no PR holds
+the patch you accepted: its branch was pushed and `gh pr create` failed, it was
+not pushed at all (its texts failed T4), or its `publish.json` names no PR, was
+written for an earlier attempt's patch, or names another repo or base than its
+brief targets now. The line gives the cause and the step. Most often that is to
+publish the bundle with `pdca publish <id>`, then re-run.
+
+`gh pr create` opens no second PR from a branch into the same base. So while a
+PR for the bundle's branch is open (one you opened by hand, or an earlier
+attempt's PR still in review), `pdca publish <id>` pushes the accepted patch to
+that branch and then fails, every time. That open PR then holds the patch: put
+its URL in the bundle's `publish.json` as `pr_url`, then re-run (or close that
+PR and publish again, for a new one). The line says this whenever the record
+names no PR, or an earlier attempt's PR.
+
+When publish would refuse the bundle as it stands, the line says what to do
+first. A `Stacks on` parent archived in `completed/`: the bundle is judged
+against the branch that parent published, but publish chains a PR only onto an
+active parent's branch, so move the parent back out of `completed/` (or drop
+that `Stacks on`). Merge mode opens no PR against another bundle's branch: for a
+`Stacks on` bundle, set `[driver].wave_mode = "stack"` or drop the `Stacks on`;
+for a target base another bundle published, point the target at the shared
+base, or use stack mode. An `Onto branch` bundle needs an open PR on that
+branch: open it first, or drop the `Onto branch`. A bundle that `Stacks on` a
+parent with no branch on record cannot be published until that branch is known:
+publish the parent (or restore its `publish.json`), or drop that `Stacks on`,
+then re-run. A `patch.diff` that cannot be read is held too: restore that file,
+then re-run.
+
+Do not delete the bundle: it holds the accepted work. A re-run that names the
+bundle checks it again, as does `pdca flow <split parent>` for its COMPLETE
+children; a `--from-csv` sweep does not, since it skips COMPLETE bundles
+([07](07-crosscutting.md#waves-in-execution)). A `flow: note` saying a record
+has no patch digest is not a hold: the record predates digests and is trusted.
 
 **`flow: wave k did not integrate … STOPPING`.** The integration line could not
 be advanced: a carried PR branch was rewritten (force-pushed, re-published, or
@@ -152,10 +189,38 @@ leaf sandbox denies the Docker socket. Name the command in
 `[leaves.sandbox] unsandboxed_commands` (Claude) or set `network_access = true`
 (Codex) ([05](05-check.md#docker-backed-conformance-gates-opt-in)).
 
-**A leaf fails to start after you added a sandbox exemption.** The leaf now
-loads project settings only, so authentication kept in your user settings
-(`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) is not seen. Move it into the
-environment. The error is in the bundle's `*.error.log`.
+**A claude Check leaf fails to start.** Every claude reviewer and advisory
+loads project settings only, the policy the harness seeds, exemption or not
+([05](05-check.md#the-leaf-sandbox)). Authentication kept in your user
+settings (`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) is not seen. Move it into
+the environment. The error is in the bundle's `*.error.log`.
+
+**§6 says a claude (or no-family) Check leaf did not run, and its error log
+says "not spawned".** The harness did not start it. The log names why: a word
+of its `argv` outside the shapes the harness can confine, with its position
+(a relative path to `claude` or `cli.js` is one), an option missing its
+value, `CLAUDE_CODE_RESTRICTED` or any `NODE_OPTIONS` in the flow's
+environment, a `model` or `effort` that starts with `-`, or a sandbox policy
+that could not be written. Fix that, then re-run
+([05](05-check.md#the-leaf-sandbox)).
+
+**A Check leaf runs Claude Code but is not confined.** Under `generic`,
+`other` or a family name of your own, the harness detects only the shapes
+docs 05 lists. An unlisted wrapper around Claude Code is not detected: it
+runs as before, seeded the credential deny but no grant and no
+`--setting-sources`, unless your `[families.<name>]` table sets a
+`settings_scope_argv`, which keeps the grants and flag it had before. A
+stderr warning says so when its `argv` names Claude Code. Set
+`family = "claude"` on it, or drop its `family`
+([05](05-check.md#the-leaf-sandbox)).
+
+**Every claude Check review comes back as a sandbox placeholder.** The
+sandbox cannot start. On Ubuntu 24.04 and later AppArmor denies the stock
+`/usr/bin/bwrap` the user namespace it needs: put a copy of `bwrap` with an
+AppArmor profile that grants `userns` first on the flow's `PATH`, prepending
+rather than replacing it. On native Windows it cannot start at all (Claude
+Code's sandbox supports macOS, Linux and WSL2 only): run the flow under WSL2
+([05](05-check.md#the-leaf-sandbox)).
 
 **`leaves: memory bound … is configured but this host cannot enforce it`.** No
 usable `systemd-run --user --scope` (no systemd, a container, macOS). The leaves

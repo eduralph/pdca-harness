@@ -17,13 +17,15 @@
 #   make setup      one-time: grant Claude read of the workspace (permissions)
 #   make            full self-test: offline guards + a real driver cycle on stub leaves
 #   make check      fast: driver tests only, offline (~1s)
+#   make sandbox-install    opt-in, sudo: let the leaf sandbox start on an AppArmor
+#                           host that restricts user namespaces (Ubuntu >= 24.04)
 
 PYTHON ?= python3
 export PYTHONPATH := src
 PDCA := $(PYTHON) -m pdca_harness.cli
 
 .DEFAULT_GOAL := test
-.PHONY: test check install install-check setup
+.PHONY: test check install install-check setup sandbox-install sandbox-uninstall
 
 # One-time permission setup so the interactive leaves don't prompt: grant Claude
 # read of the whole workspace. Writes the machine-local .claude/settings.local.json
@@ -63,6 +65,20 @@ install: .venv/.installed
 # REQUIRED tool is missing (a preflight for CI / a fresh host).
 install-check:
 	@PYTHON=$(PYTHON) ./scripts/bootstrap-tools.sh --check
+
+# --- leaf sandbox on userns-restricted hosts (issue #950) -----------------
+# Opt-in and interactive: a host-security change the human makes with sudo, so
+# `make install` never calls it. Installs a bwrap copy with an AppArmor `userns`
+# grant for that one path (scripts/install-leaf-sandbox.sh --print shows every
+# file); `pdca doctor`'s "nested user namespaces" row reports the result.
+# Already root (`sudo make sandbox-install`) ⇒ no second sudo: run by root, sudo
+# would reset $$SUDO_USER to root, and the script's as-the-user check refuses that.
+SANDBOX_SUDO = $(if $(filter 0,$(shell id -u)),,sudo)
+sandbox-install:
+	$(SANDBOX_SUDO) ./scripts/install-leaf-sandbox.sh
+
+sandbox-uninstall:
+	$(SANDBOX_SUDO) ./scripts/install-leaf-sandbox.sh --uninstall
 
 # --- self-test -------------------------------------------------------------
 # Depends on `check` so the cheap guards fail fast before the cycle.
