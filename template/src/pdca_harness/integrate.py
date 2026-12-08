@@ -36,7 +36,8 @@ pre-wave carry puts to use (#646): a re-issued run that carries finished prerequ
 onto its batch's line continues origin's line from its tip — only when every commit on it
 is accounted for (:func:`foreign_commit`) — and stays append-only from there. That fold
 merges the base in as its last merge, so a continued line catches up with the base (#893),
-unless the merge conflicts or would remove work the line carries (:func:`_refresh`).
+unless the merge conflicts or would take work folded onto the line off it, judged per file
+by line text and file mode (#894, :func:`_refresh`).
 
 Commits pushed straight onto a stack PR branch after a fold carried it reach the line only
 when they extend it (a fast-forward; GitHub's merge-style "Update branch" is one): the next
@@ -79,10 +80,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
 from . import brief, merged, publish, waves
@@ -214,24 +217,27 @@ def _has_patch(d: Path) -> bool:
 
 
 def _git(repo: Path, *args: str) -> int:
-    """Run ``git -C repo args`` quietly; return the exit code (no raise)."""
-    return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True).returncode
+    """Run ``git -C repo args`` quietly; return the exit code (no raise). What git prints is
+    thrown away undecoded (#894): ``git merge`` prints a file's name as its bytes
+    ("Auto-merging …", whatever ``core.quotePath`` says), and a name that is not UTF-8 must
+    not stop a fold."""
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True).returncode
 
 
 def _git_stderr(repo: Path, *args: str) -> tuple[int, str]:
     """Run ``git -C repo args`` quietly, as :func:`_git` does; return the exit code and what
     git wrote to stderr, on one line — for a step whose failure should say why (#782: the
-    file in the way of a would-be commit's ``git apply``, :func:`_would_be`)."""
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
-    return r.returncode, " ".join(r.stderr.split())
+    file in the way of a would-be commit's ``git apply``, :func:`_would_be`). Read as bytes
+    and decoded as a file name is (:func:`os.fsdecode`, #894), so no byte stops it."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    return r.returncode, " ".join(os.fsdecode(r.stderr).split())
 
 
 def _rev(repo: Path, ref: str) -> str | None:
     """The commit SHA ``ref`` resolves to in ``repo``, or None when it does not resolve."""
     r = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
-                        ref + "^{commit}"], capture_output=True, text=True)
-    sha = r.stdout.strip()
+                        ref + "^{commit}"], capture_output=True)
+    sha = os.fsdecode(r.stdout).strip()
     return sha if r.returncode == 0 and sha else None
 
 
@@ -308,11 +314,11 @@ def foreign_commit(repo: Path, tip: str, base_ref: str, heads: Iterable[str]) ->
     closed PR's. None: every commit is accounted for. A fold's own commits are merges, so
     they never count. A git failure raises :class:`IntegrationError`."""
     r = subprocess.run(["git", "-C", str(repo), "rev-list", "--no-merges", tip, "--not",
-                        base_ref, *heads], capture_output=True, text=True)
+                        base_ref, *heads], capture_output=True)
     if r.returncode != 0:
         raise IntegrationError(f"could not list the commits on {tip} in {repo} — `git "
                                f"rev-list` exited {r.returncode}; check that checkout")
-    return next(iter(r.stdout.split()), None)
+    return next(iter(os.fsdecode(r.stdout).split()), None)
 
 
 # The harness-owned sibling-dir infix for integration worktrees; single-sourced so the
@@ -557,13 +563,14 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
     them judges the line as found, and after the check that a target's every bundle was
     skipped, so such a target still pushes nothing. A fresh line is cut from that base
     already. The base is merged in with one signed-off merge commit, kept when the merge is
-    clean and removes no work from the line (judged as :func:`_take_in_base` judges it), so
-    the push is still a fast-forward. Otherwise it is undone and the fold pushes what it
-    would without it, and once that push succeeds one stderr line starting ``integrate:
-    refresh dropped — `` names the line, the base, the cause and the step. Filled in place
-    with each target whose pushed line has the base where the line it continued did not:
-    the refresh's merge, or a base merge of the passes (:func:`_take_in_base`). A dry-run
-    plans the merge as a conditional step. ``None`` (every other caller): no refresh.
+    clean and loses none of the work folded onto the line, judged per file by line text and
+    file mode (#894, :func:`_lost_work`), so the push is still a fast-forward. Otherwise it
+    is undone and the fold pushes what it would without it, and once that push succeeds one
+    stderr line starting ``integrate: refresh dropped — `` names the line, the base, the
+    cause and the step. Filled in place with each target whose pushed line has the base
+    where the line it continued did not: the refresh's merge, or a base merge of the passes
+    (:func:`_take_in_base`). A dry-run plans the merge as a conditional step. ``None``
+    (every other caller): no refresh.
     """
     candidates = _fold_candidates(accepted)
     if not candidates:
@@ -1047,12 +1054,14 @@ def _paths_added(wt: Path, patch: str) -> list[str] | None:
     renamed or copied one by its new name, a deleted one by its old — that is not in ``wt``
     now, as a file, link or directory, tracked or not. Read before the apply, so a file that
     is already there, ignored or not, is never counted as one the apply adds. None when git
-    cannot read the patch."""
+    cannot read the patch. Each name is read as its bytes and kept as :func:`os.fsdecode`
+    gives it (#894), so it names the same file to the file system and to git."""
     r = subprocess.run(["git", "-C", str(wt), "apply", "--numstat", "-z", patch],
-                       capture_output=True, text=True)
+                       capture_output=True)
     if r.returncode != 0:
         return None
-    paths = [row.split("\t", 2)[2] for row in r.stdout.split("\0") if row.count("\t") >= 2]
+    paths = [os.fsdecode(row.split(b"\t", 2)[2]) for row in r.stdout.split(b"\0")
+             if row.count(b"\t") >= 2]
     return [p for p in paths if not os.path.lexists(wt / p)]
 
 
@@ -1358,33 +1367,45 @@ def _member_cut_point(cfg: Config, wt: Path, d: Path, m: Path,
     5. never stacked, but with no recorded cut point (a ``publish.json`` older than
        ``cut_from``), or one that is not an ancestor of ``head``, as in 2.
 
-    A git failure raises."""
+    A git failure raises. The five cases are decided by :func:`_recorded_cut`, which the
+    carry's refresh reads a cut point with too (#894)."""
+    cut, refused = _recorded_cut(cfg, wt, m, published, head)
+    if refused is None:
+        return cut
+    why, how = refused
+    raise IntegrationError(
+        f"{why}, so which commits on {published[1]} are {m.name}'s own cannot be told, nor "
+        f"whether {d.name}'s base would hold work of a bundle it does not build on. Nothing "
+        f"was merged or pushed. Re-publish {m.name} {how}, then re-run")
+
+
+def _recorded_cut(cfg: Config, wt: Path, m: Path, published: tuple[str, str, bool],
+                  head: str) -> tuple[str | None, tuple[str, str] | None]:
+    """Where bundle ``m``'s published branch (``published``, its tip ``head``) was cut from,
+    as recorded when it was published, read as :func:`_member_cut_point` documents it:
+    ``(cut, None)``; or ``(None, (why, how))`` for each of its five refusals, ``why`` and
+    ``how`` the words that refusal is made of. A refusal never raises; a git failure does
+    (#894). So the carry's refresh (:func:`_owners_first`), for which a refused cut point
+    means "no commits of that owner's here", never reads a failed git step as a refusal."""
     _remote, ref, onto = published
-
-    def refuse(why: str, how: str) -> IntegrationError:
-        return IntegrationError(
-            f"{why}, so which commits on {ref} are {m.name}'s own cannot be told, nor whether "
-            f"{d.name}'s base would hold work of a bundle it does not build on. Nothing was "
-            f"merged or pushed. Re-publish {m.name} {how}, then re-run")
-
     if onto:
-        raise refuse(f"{m.name} was published as an `Onto branch` commit on another PR's "
-                     f"branch {ref}, and no cut point is recorded for one",
-                     "as a PR of its own (no `Onto branch` in its brief)")
+        return None, (f"{m.name} was published as an `Onto branch` commit on another PR's "
+                      f"branch {ref}, and no cut point is recorded for one",
+                      "as a PR of its own (no `Onto branch` in its brief)")
     marker = publish.applied_stack_base(cfg, m)   # stack mode builds these bases (#727)
     stack = marker.branch()
     if stack:
         tip = marker.tip()
         if not tip:
-            raise refuse(f"{m.name} has a recorded stack base ({stack}) but no recorded tip, "
-                         f"the commit its branch was cut from",
-                         "from a run that records that tip (not a dry-run)")
+            return None, (f"{m.name} has a recorded stack base ({stack}) but no recorded "
+                          f"tip, the commit its branch was cut from",
+                          "from a run that records that tip (not a dry-run)")
         if not _carries(wt, tip, f"{m.name}'s recorded tip {tip[:12]}", ref, of=head):
-            raise refuse(f"{m.name}'s recorded cut point {tip[:12]} (its stack-base tip, on "
-                         f"{stack}) is not in its branch {ref} at {head[:12]}: the branch was "
-                         f"cut, or cut again, from somewhere else since that was recorded",
-                         "(publish cuts its branch from its recorded tip)")
-        return tip
+            return None, (f"{m.name}'s recorded cut point {tip[:12]} (its stack-base tip, "
+                          f"on {stack}) is not in its branch {ref} at {head[:12]}: the branch "
+                          f"was cut, or cut again, from somewhere else since that was recorded",
+                          "(publish cuts its branch from its recorded tip)")
+        return tip, None
     why: list[str] = []
     record = publish._publish_record(m) or {}
     if record.get("mode") == "stacked-pr":
@@ -1393,23 +1414,23 @@ def _member_cut_point(cfg: Config, wt: Path, d: Path, m: Path,
     if parents:
         why.append(f"its brief declares `Stacks on: {', '.join(parents)}`")
     if why:
-        raise refuse(f"{m.name} was published stacked ({'; '.join(why)}) but has no "
-                     f"stack-base record: the commit its branch {ref} was cut from is "
-                     f"unknown",
-                     "from a run that records where its branch is cut from"
-                     + (" (plan its parent as a `Depends on`, not `Stacks on:`)"
-                        if parents else ""))
+        return None, (f"{m.name} was published stacked ({'; '.join(why)}) but has no "
+                      f"stack-base record: the commit its branch {ref} was cut from is "
+                      f"unknown",
+                      "from a run that records where its branch is cut from"
+                      + (" (plan its parent as a `Depends on`, not `Stacks on:`)"
+                         if parents else ""))
     cut = str(record.get("cut_from") or record.get("host_ci_base") or "")
     if not cut:
-        raise refuse(f"{m.name}'s publish.json records no commit its branch {ref} was cut "
-                     f"from (no `cut_from`: published before that was recorded)",
-                     "from a run that records where its branch is cut from")
+        return None, (f"{m.name}'s publish.json records no commit its branch {ref} was cut "
+                      f"from (no `cut_from`: published before that was recorded)",
+                      "from a run that records where its branch is cut from")
     if not _carries(wt, cut, f"{m.name}'s recorded cut point {cut[:12]}", ref, of=head):
-        raise refuse(f"{m.name}'s recorded cut point {cut[:12]} (its publish.json "
-                     f"`cut_from`) is not in its branch {ref} at {head[:12]}: the branch was "
-                     f"cut again from somewhere else since it was published",
-                     "(publish records where it cuts its branch from)")
-    return cut
+        return None, (f"{m.name}'s recorded cut point {cut[:12]} (its publish.json "
+                      f"`cut_from`) is not in its branch {ref} at {head[:12]}: the branch was "
+                      f"cut again from somewhere else since it was published",
+                      "(publish records where it cuts its branch from)")
+    return cut, None
 
 
 def _member_clash(wt: Path, d: Path, branch: str, base_ref: str, name: str, ref: str,
@@ -2183,21 +2204,34 @@ def _refresh(cfg: Config, wt: Path, branch: str, base_ref: str, start: str,
     whether the line now has the base where ``start`` did not, and, when a merge is not
     kept, the one line :func:`fold` prints once its push succeeded ("" otherwise).
 
-    A line that has the base needs nothing. The merge is kept when it is clean and removes
-    no work from the line (:func:`_undone_paths`). Otherwise the line goes back to the tip
-    the passes built (:func:`_reset_line`; also after a conflict, which :func:`_merge`
-    undid already) and the warning names the cause and its step: the conflicting paths;
-    the work the merge would remove, named by :func:`_removed`; or a failed git step, a
-    plain :class:`IntegrationError`. A removal gets one step whether or not a bundle is
-    named: once a bundle's commit is on the base's own first-parent chain, nothing tells
-    whose work a removed path is, so deleting the line is never called safe.
-    :class:`IntegrationTreeError` and :class:`_LineBroken` stop the fold.
+    A line that has the base needs nothing. The merge is kept when it is clean and loses
+    none of the work folded onto the line (#894, :func:`_lost_work`): in each file the
+    merge changed that folded work changed, every counted line text folded work added
+    appears at least as many times after the merge as before it, every one it removed no
+    more times, a mode it gave the file that the line has survives, and the file is not
+    back to its content at the line's cut point. That guarantees counts per file, never
+    where a line sits. Otherwise the line goes back to the tip the passes built
+    (:func:`_reset_line`; also after a conflict, which :func:`_merge` undid already) and the
+    warning names the cause and its step: the conflicting paths; each file whose folded
+    work would go, once for each kind of loss, with the bundles whose work it is or else
+    ``folded work`` (:func:`_lost_said`); or a failed git step, a plain
+    :class:`IntegrationError`, a read of the judgement's own included. Any other error the
+    judgement raises puts the line back first, then goes on up. A loss gets one step
+    whether or not a bundle is named: once a bundle's commit is on the base's own
+    first-parent chain, only the point its branch was recorded cut from tells its work from
+    the base's, so deleting the line is never called safe; and one way out of the false
+    alarm the count accepts, a base that added, removed or changed its own copies of a
+    bundle's line text. Every name is printed on one line (:func:`_shown`, or
+    :func:`_merge`'s). :class:`IntegrationTreeError` and :class:`_LineBroken` stop the
+    fold.
 
-    Known limits: the removal check judges each path from the line's cut point
-    (:func:`_cut_point`), so it misses a revert of a bundle's lines in a file the base also
-    changed (#673); that point never moves past a kept merge, so a base that later undoes one
-    of its own post-cut changes drops every later refresh of the line (too much is refused,
-    no work is lost; #894)."""
+    Known limits, the rule's (#894): blank, whitespace-only and punctuation-only lines are
+    not protected; a bundle's line the base moved within its file, or removed while another
+    copy of its text is there or added in that file, counts as kept; a base that deletes or
+    edits its own copy of a text a bundle also added or removed drops the refresh; a moved
+    file is judged as a removal (no rename detection); and a bundle the base was
+    fast-forwarded to whose tip or recorded cut point cannot be read is the base's, not
+    protected."""
     drop = f"integrate: refresh dropped — {branch} stays without {base_ref}: "
     try:
         base = _rev(wt, base_ref)
@@ -2213,14 +2247,14 @@ def _refresh(cfg: Config, wt: Path, branch: str, base_ref: str, start: str,
                                        f"that checkout, then re-run")
         rc, conflicts = _merge(wt, base, f"pdca-integrate: {base_ref} (brings {branch} up "
                                          f"to date before wave 0)")
-        undone: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
+        lost: list[tuple[str, bytes, list[str]]] = []
         if rc == 0:
             try:
-                undone = _undone_paths(cfg, wt, before, base, branch, owners)
-            except IntegrationError:
-                _reset_line(wt, before, branch, base_ref)
+                lost = _lost_work(cfg, wt, before, base, branch, owners)
+            except BaseException as exc:     # any error at all: the line goes back first
+                _put_back_after(exc, lambda: _reset_line(wt, before, branch, base_ref))
                 raise
-            if not undone:
+            if not lost:
                 return True, ""
         _reset_line(wt, before, branch, base_ref)
     except (IntegrationTreeError, _LineBroken):
@@ -2228,15 +2262,17 @@ def _refresh(cfg: Config, wt: Path, branch: str, base_ref: str, start: str,
     except IntegrationError as exc:
         return False, (f"{drop}a git step failed ({' '.join(exc.cause.split())}); check that "
                        f"checkout, then re-run.")
-    if undone:
-        work, paths = _removed(undone, branch)
-        return False, (f"{drop}taking it in would remove {work} from {branch}: {paths} would "
-                       f"go back to how {base_ref} had it before the line changed it (a "
-                       f"revert on {base_ref}?). The line keeps that work. If {base_ref} "
-                       f"removed it by mistake, put it back on {base_ref} (revert the revert), "
-                       f"then re-run. If the removal was meant, re-issue without the bundle "
-                       f"whose work it is; deleting {branch} on origin builds on {base_ref} "
-                       f"without that work.")
+    if lost:
+        work, said = _lost_said(lost, base_ref)
+        return False, (f"{drop}taking it in would remove {work} from {branch}: {said}. The "
+                       f"line keeps that work. If {base_ref} removed it by mistake, put it "
+                       f"back on {base_ref} (revert the revert), then re-run. If the removal "
+                       f"was meant, re-issue without the bundle whose work it is; deleting "
+                       f"{branch} on origin builds on {base_ref} without that work. If "
+                       f"{base_ref} only added, removed or changed its own copies of these "
+                       f"lines, the line lost nothing of a bundle's: delete {branch} on "
+                       f"origin once this run ends, then re-run, and the re-run starts the "
+                       f"line from {base_ref}.")
     if conflicts:
         files = ", ".join(conflicts)
         return False, (f"{drop}it does not merge onto {branch} (conflicts in {files}); update "
@@ -2251,10 +2287,11 @@ def _removed(undone: Sequence[tuple[str, list[str], str, list[tuple[str, ...]]]]
     """How a refusal names what :func:`_undone_paths` found (#623, #673): ``(work, paths)``
     — whose work would go (``"issue_A's work"``; ``"folded work"`` when no bundle is known
     for it), and each path with the bundles that brought it, or else the line commit that
-    last changed it. A bundle's branch merge words it as :func:`_branch_removed` does."""
+    last changed it. A bundle's branch merge words it as :func:`_branch_removed` does. A
+    path is named as :func:`_named` names it."""
     whose = sorted({n for _p, names, _note, _groups in undone for n in names})
     work = f"{', '.join(whose)}'s work" if whose else "folded work"
-    paths = "; ".join(f"{p} ({', '.join(names) or f'{note} on {branch}'})"
+    paths = "; ".join(f"{_named(p)} ({', '.join(names) or f'{note} on {branch}'})"
                       for p, names, note, _groups in undone)
     return work, paths
 
@@ -2268,7 +2305,7 @@ def _branch_removed(undone: Sequence[tuple[str, list[str], str, list[tuple[str, 
     which would read as if its merge removed its own work: a commit several bundles share
     (neither branch holds the other's tip) is work from one or the other, and git cannot
     tell which branch made it; a commit only ``incoming`` has is its earlier work, which
-    its branch no longer has."""
+    its branch no longer has. A path is named as :func:`_named` names it."""
     if all(len(g) == 1 and g[0] != incoming for _p, _n, _note, groups in undone
            for g in groups):
         return _removed(undone, branch)
@@ -2279,18 +2316,46 @@ def _branch_removed(undone: Sequence[tuple[str, list[str], str, list[tuple[str, 
             whose.append(f"{incoming}'s earlier work, which its branch no longer has")
         whose += [f"work from {', '.join(g[:-1])} or {g[-1]} — git cannot tell which branch "
                   f"made it" for g in groups if len(g) > 1]
-        paths.append(f"{p} ({', and '.join(w for w in whose if w) or f'{note} on {branch}'})")
+        said = ", and ".join(w for w in whose if w) or f"{note} on {branch}"
+        paths.append(f"{_named(p)} ({said})")
     return "work", "; ".join(paths)
 
 
+def _named(path: str) -> str:
+    """A path a refusal of :func:`_take_in_base` or :func:`_keep_merge` names (#894), as
+    :func:`_out` read it: an ASCII name as itself, so that wording is unchanged; any other
+    name as :func:`_shown` shows it, on one line, never C-quoted."""
+    return path if path.isascii() else _shown(path)
+
+
+def _shown(name: bytes | str) -> str:
+    """A file name as a warning or a refusal prints it (#894): its bytes (a name :func:`_out`
+    read turned back into them, :func:`os.fsencode`) read as UTF-8, a byte that is not
+    UTF-8 shown as a replacement character, and each character that does not print (a
+    newline, a tab, a line separator, …) escaped, so the text stays on one line."""
+    text = (name if isinstance(name, bytes) else os.fsencode(name)).decode("utf-8", "replace")
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                   for c in text)
+
+
 def _out(wt: Path, *args: str, what: str, stdin: str | None = None) -> str:
-    """``git -C wt args``' output; a failing git step raises (``what`` says what it read)."""
-    r = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True,
-                       input=stdin)
+    """``git -C wt args``' output; a failing git step raises (``what`` says what it read).
+    Read as bytes and decoded as :func:`os.fsdecode` decodes a file name (#894): a byte that
+    is not valid there is kept as a surrogate, so no name stops the read, and a name read
+    here is its original bytes again when it is handed back to git as an argument."""
+    return os.fsdecode(_raw(wt, *args, what=what,
+                            stdin=None if stdin is None else os.fsencode(stdin)))
+
+
+def _raw(wt: Path, *args: str | bytes, what: str, stdin: bytes | None = None) -> bytes:
+    """``git -C wt args``' output as bytes, never decoded (#894); a failing git step raises,
+    as :func:`_out` says (``what`` says what it read). An argument given as bytes, a file
+    name git printed, reaches git as those bytes."""
+    r = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, input=stdin)
     if r.returncode != 0:
-        raise IntegrationError(f"could not read {what} in {wt} — `git {args[0]}` exited "
-                               f"{r.returncode}; a git step failed: check that checkout, "
-                               f"then re-run")
+        raise IntegrationError(f"could not read {what} in {wt} — `git {os.fsdecode(args[0])}` "
+                               f"exited {r.returncode}; a git step failed: check that "
+                               f"checkout, then re-run")
     return r.stdout
 
 
@@ -2360,7 +2425,7 @@ def _own_removals(wt: Path, head: str, before: str, skip: Collection[str],
     mine: set[str] = set()
     for p in paths:
         last = _out(wt, "rev-list", "-n", "1", head, "--", f":(literal){p}",
-                    what=f"the commit that last changed {p} on {head[:12]}").strip()
+                    what=f"the commit that last changed {_named(p)} on {head[:12]}").strip()
         if last in own:
             mine.add(p)
     return mine
@@ -2405,7 +2470,25 @@ def _undone_paths(cfg: Config, wt: Path, before: str, base_ref: str, branch: str
         undone = [p for p in undone if p not in mine]
         if not undone:
             return []
-    tips: dict[str, str] = {}                 # bundle name → its branch tip (or merged head)
+    own = _owners_own(wt, _owner_tips(cfg, wt, owners), since, skip)
+    out: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
+    for path in undone:
+        touched = _out(wt, "rev-list", before, *since, "--", f":(literal){path}",
+                       what=f"the commits on {branch} that changed {_named(path)}").split()
+        groups = [tuple(name for name, commits in own if c in commits) for c in touched]
+        out.append((path, [name for name, commits in own if commits.intersection(touched)],
+                    f"last changed by {touched[0][:12]}" if touched else "changed",
+                    list(dict.fromkeys(g for g in groups if g))))
+    return out
+
+
+def _owner_tips(cfg: Config, wt: Path, owners: Sequence[Path]) -> dict[str, str]:
+    """Each of ``owners`` whose tip can be read, by name → that tip (#623): its published
+    branch's tip in ``wt`` (:func:`_published_ref`), else the head its PR merged with
+    (:func:`merged.merged_head`, asked only then), when ``wt`` has that commit. The one
+    reader of the owners' tips: :func:`_undone_paths` names a removal's bundles from them,
+    and the carry's refresh reads the owners' own commits from them (#894)."""
+    tips: dict[str, str] = {}
     for o in owners:
         pub = _published_ref(o)
         if pub is None:
@@ -2413,23 +2496,293 @@ def _undone_paths(cfg: Config, wt: Path, before: str, base_ref: str, branch: str
         tip = _rev(wt, pub[1]) or merged.merged_head(cfg, o.name.removeprefix("issue_"))
         if tip and _git(wt, "cat-file", "-e", f"{tip}^{{commit}}") == 0:
             tips[o.name] = tip
+    return tips
+
+
+def _owners_own(wt: Path, tips: Mapping[str, str], since: Sequence[str],
+                skip: Collection[str]) -> list[tuple[str, set[str]]]:
+    """``(name, commits)`` for each owner of ``tips`` (:func:`_owner_tips`), in its order:
+    the commits the owner adds of its own since the cut point (:func:`_own_commits` with
+    ``since`` and ``skip``), less those of each other owner whose tip it holds, as
+    :func:`_undone_paths` says."""
     walks = {name: _own_commits(wt, tip, since, skip, what=f"{name}'s commits")
              for name, tip in tips.items()}
-    own: list[tuple[str, set[str]]] = []      # (bundle name, the commits it adds)
+    own: list[tuple[str, set[str]]] = []
     for name, tip in tips.items():
         mine = walks[name]
         held = [walks[n] for n, t in tips.items() if t != tip and not walks[n].isdisjoint(mine)
                 and _in_line(wt, t, f"{n}'s branch tip {t[:12]}", f"{name}'s branch", of=tip)]
         own.append((name, mine.difference(*held)))
-    out: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
-    for path in undone:
-        touched = _out(wt, "rev-list", before, *since, "--", f":(literal){path}",
-                       what=f"the commits on {branch} that changed {path}").split()
-        groups = [tuple(name for name, commits in own if c in commits) for c in touched]
-        out.append((path, [name for name, commits in own if commits.intersection(touched)],
-                    f"last changed by {touched[0][:12]}" if touched else "changed",
-                    list(dict.fromkeys(g for g in groups if g))))
-    return out
+    return own
+
+
+def _owners_first(cfg: Config, wt: Path, owners: Sequence[Path], tips: Mapping[str, str],
+                  before: str, branch: str, chain: Collection[str]) -> dict[str, set[str]]:
+    """Part 2 of the work folded onto the line at ``before`` (#894, :func:`_lost_work`), by
+    owner name: for each of ``owners`` whose tip (``tips``, :func:`_owner_tips`) the line
+    has, the commits on that tip's first-parent chain down to the commit its branch was
+    recorded cut from (not included, :func:`_recorded_cut`), less the line's own
+    first-parent commits ``chain``. So a bundle the base was fast-forwarded to, whose
+    commits are on the base's own first-parent chain, is still folded work; base commits a
+    bundle cut from a newer base carries below its cut point are not. An owner whose cut
+    point is refused (one of :func:`_member_cut_point`'s five cases) adds nothing. A git
+    step that fails while it is read raises: it is never read as a refusal."""
+    first: dict[str, set[str]] = {}
+    for o in owners:
+        tip, pub = tips.get(o.name), _published_ref(o)
+        if (tip is None or pub is None or not _in_line(
+                wt, tip, f"{o.name}'s branch tip {tip[:12]}", branch, of=before)):
+            continue
+        cut, _refused = _recorded_cut(cfg, wt, o, pub, tip)
+        if cut is not None:
+            first[o.name] = set(_out(wt, "rev-list", "--first-parent", tip, "--not", cut,
+                                     what=f"the first-parent chain of {o.name}'s tip "
+                                          f"{tip[:12]}").split()).difference(chain)
+    return first
+
+
+# Git's raw diff as the refresh reads it (#894): no rename pairing, each name as its bytes
+# (``-z``), and a submodule's commit always shown, whatever ``.gitmodules`` says of it.
+_RAW_DIFF = ("diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none")
+# The mode git records for a path that is not there, and for a submodule's commit.
+_ABSENT, _GITLINK = "000000", "160000"
+# A counted line (#894): it has a letter or a digit.
+_COUNTED = re.compile(r"[^\W_]")
+# What :func:`_lost_work` finds, one kind per clause of the refresh's warning, in the order
+# the warning says them (:func:`_lost_said`).
+_LOST = (("gone", "the lines put in {files} would be gone or changed"),
+         ("back", "the lines taken out of {files} would come back"),
+         ("mode", "the file mode set on {files} would be lost or changed"),
+         ("cut", "{files} would go back to how {base} had it before the line changed it (a "
+                 "revert on {base}?)"))
+# The most bytes of names one git command line is given (:func:`_pathspecs`).
+_SPECS_MAX = 64 * 1024
+
+
+def _lost_work(cfg: Config, wt: Path, before: str, base: str, branch: str,
+               owners: Sequence[Path]) -> list[tuple[str, bytes, list[str]]]:
+    """What the carry's refresh merge just made in ``wt`` takes off the line at ``before`` of
+    the work folded onto it (#894, :func:`_refresh`; ``base``: the commit it merged in):
+    ``(kind, path, bundles)`` for each kind of loss (:data:`_LOST`) in each file, kinds in
+    that order, ``path`` as its bytes, ``bundles`` the ``owners`` whose work it is (none
+    known: empty). Nothing: the merge is kept.
+
+    Folded work has two parts. (1) Every commit reachable from a non-first parent of a
+    commit on the line's first-parent chain since its cut point (:func:`_cut_point`),
+    walking parents until a commit of that chain or of ``base``'s first-parent chain since
+    the cut point (:func:`_own_commits` from ``before``, less that chain). So a squash, a
+    cherry-pick and the base side of an "Update branch" merge are the base's. It needs no
+    record and no host. (2) Each owner's own first-parent commits down to its recorded cut
+    point (:func:`_owners_first`): a bundle the base was fast-forwarded to.
+
+    Judged: each file the merge changed (``before`` → ``HEAD``) that a folded commit
+    changed; a file only the base changed never is. Each folded commit that changed it is
+    read by line text, never by where a line sits: a counted text (:func:`_counted`) whose
+    count that commit raised against every parent is one it added, one it lowered against
+    every parent one it removed, and a mode it gave the file (it created the file, or the
+    mode differs from every parent's) is its work too. The merge loses the file's folded
+    work when a text folded work added appears fewer times after the merge than before it
+    (``"gone"``), a text it removed appears more times (``"back"``), the line has a mode
+    folded work gave the file and the merge changes it or deletes the file (``"mode"``), or
+    the file is back to its content at the cut point (``"cut"``, the #623 test). A kind's
+    ``bundles`` are the owners with a commit behind it among their own commits
+    (:func:`_owners_own`, as :func:`_undone_paths` names them) or part-2 commits; for
+    ``"cut"``, any folded commit that changed the file.
+
+    Every git read here lists commits, or reads only the files the merge changed: never
+    every path of a commit or of the line since its cut point. Names and contents are read
+    as bytes, and a name goes back to git as those bytes (:func:`_raw`). A git step that
+    fails raises :class:`IntegrationError`: nothing unread is judged."""
+    changed = _tree_diff(wt, before, "HEAD", what=f"the files the merge changed on {branch}")
+    if not changed:
+        return []
+    cut, chain = _cut_point(wt, before, base)
+    since = ("--not", cut) if cut else ()
+    stops = set(_out(wt, "rev-list", "--first-parent", base, *since,
+                     what=f"the first-parent chain of {base}").split())
+    folded = _own_commits(wt, before, since, stops,
+                          what=f"the commits folded onto {branch}").difference(chain)
+    tips = _owner_tips(cfg, wt, owners)
+    first = _owners_first(cfg, wt, owners, tips, before, branch, chain)
+    folded.update(*first.values())
+    edits = _edits(wt, folded, list(changed))
+    if not edits:
+        return []                  # the merge changed no file folded work changed
+    judged = [p for p in changed if p in edits]              # in git's order of the names
+    old = cut or _out(wt, "hash-object", "-t", "tree", "--stdin", stdin="",
+                      what="the empty tree").strip()
+    moved = _tree_diff(wt, old, "HEAD", paths=judged,
+                       what=f"the files the merge changed since {branch} left the base")
+    sides = [s for p in judged for s in ((changed[p][0], changed[p][2]),
+                                         (changed[p][1], changed[p][3]),
+                                         *(s for _c, ss in edits[p] for s in ss))]
+    blobs = _blobs(wt, {oid for mode, oid in sides if mode not in (_ABSENT, _GITLINK)})
+    counts: dict[tuple[str, str], Counter[bytes]] = {}
+
+    def lines(mode: str, oid: str) -> Counter[bytes]:
+        if (mode, oid) not in counts:
+            counts[mode, oid] = _counted(mode, oid, blobs)
+        return counts[mode, oid]
+
+    found: list[tuple[str, bytes, set[str]]] = []
+    for path in judged:
+        mb, ma, ob, oa = changed[path]
+        had, has = lines(mb, ob), lines(ma, oa)
+        loss: dict[str, set[str]] = {kind: set() for kind, _said in _LOST}
+        for commit, (*parents, (mc, oc)) in edits[path]:
+            mine, theirs = lines(mc, oc), [lines(m, o) for m, o in parents]
+            for text in set(mine).union(*theirs):
+                if all(mine[text] > t[text] for t in theirs):
+                    if has[text] < had[text]:
+                        loss["gone"].add(commit)
+                elif all(mine[text] < t[text] for t in theirs) and has[text] > had[text]:
+                    loss["back"].add(commit)
+            if _ABSENT != mc == mb != ma and all(m != mc for m, _o in parents):
+                loss["mode"].add(commit)      # a mode folded work gave, which the merge loses
+        if path not in moved:                 # back to its content at the cut point
+            loss["cut"].update(c for c, _ss in edits[path])
+        found += [(kind, path, commits) for kind, commits in loss.items() if commits]
+    if not found:
+        return []
+    named = [(name, mine | first.get(name, set()))
+             for name, mine in _owners_own(wt, tips, since, {*chain, *stops})]
+    return [(kind, path, [n for n, mine in named if not mine.isdisjoint(commits)])
+            for order, _said in _LOST for kind, path, commits in found if kind == order]
+
+
+def _lost_said(lost: Sequence[tuple[str, bytes, list[str]]], base_ref: str) -> tuple[str, str]:
+    """How the refresh's warning names what :func:`_lost_work` found (#894): ``(work, said)``
+    — whose work would go, as :func:`_removed` says it (``"issue_A's work"``; ``"folded
+    work"`` when no bundle is known for any of it), and one clause per kind of loss
+    (:data:`_LOST`), each file shown by :func:`_shown` with the bundles whose work it held,
+    or else ``folded work``."""
+    whose = sorted({n for _kind, _path, names in lost for n in names})
+    work = f"{', '.join(whose)}'s work" if whose else "folded work"
+    said: list[str] = []
+    for kind, clause in _LOST:
+        files = ", ".join(f"{_shown(path)} ({', '.join(names) or 'folded work'})"
+                          for k, path, names in lost if k == kind)
+        if files:
+            said.append(clause.format(files=files, base=base_ref))
+    return work, "; ".join(said)
+
+
+def _pathspecs(paths: Sequence[bytes]) -> Iterator[list[bytes]]:
+    """``paths`` as git pathspecs read literally, each name as its bytes (#894), in groups
+    that fit one command line each (:data:`_SPECS_MAX`)."""
+    group: list[bytes] = []
+    size = 0
+    for path in paths:
+        spec = b":(literal)" + path
+        if group and size + len(spec) > _SPECS_MAX:
+            yield group
+            group, size = [], 0
+        group.append(spec)
+        size += len(spec) + 1
+    if group:
+        yield group
+
+
+def _entries(out: bytes, what: str) -> list[tuple[str | None, bytes, list[str]]]:
+    """``(commit, path, fields)`` for each entry of ``git diff-tree -z`` raw output ``out``
+    (#894): ``commit`` is the commit line the entry follows (``--stdin``; None: none),
+    ``fields`` the entry's modes and ids, one more of each than the commit has parents, the
+    commit's own last, then its status. An entry that is not as git documents it raises
+    :class:`IntegrationError`."""
+    found: list[tuple[str | None, bytes, list[str]]] = []
+    commit: str | None = None
+    tokens = iter(out.split(b"\0"))
+    for token in tokens:
+        if not token:
+            continue
+        if not token.startswith(b":"):
+            commit = token.split()[0].decode("ascii", "replace")
+            continue
+        parents = len(token) - len(token.lstrip(b":"))
+        fields = token.lstrip(b":").decode("ascii", "replace").split()
+        path = next(tokens, b"")
+        if len(fields) != 2 * parents + 3 or not path:
+            cause = f"could not read {what}: `git diff-tree` printed an entry it does not document"
+            raise IntegrationError(f"{cause}; a git step failed: check that checkout, then "
+                                   f"re-run", cause=cause)
+        found.append((commit, path, fields))
+    return found
+
+
+def _tree_diff(wt: Path, old: str, new: str, *, what: str,
+               paths: Sequence[bytes] | None = None) -> dict[bytes, tuple[str, str, str, str]]:
+    """The files that differ between ``old`` and ``new`` (commits or trees), by name as its
+    bytes (#894): ``(mode in old, mode in new, id in old, id in new)``, :data:`_ABSENT`
+    where it is not there. A mode counts, and so does a submodule's commit. With ``paths``
+    given, only those are read (an empty one: nothing is)."""
+    found: dict[bytes, tuple[str, str, str, str]] = {}
+    for spec in ([None] if paths is None else _pathspecs(paths)):
+        out = _raw(wt, *_RAW_DIFF, old, new, *(("--", *spec) if spec else ()), what=what)
+        found.update((p, (f[0], f[1], f[2], f[3])) for _c, p, f in _entries(out, what))
+    return found
+
+
+def _edits(wt: Path, commits: Collection[str], paths: Sequence[bytes]
+           ) -> dict[bytes, list[tuple[str, list[tuple[str, str]]]]]:
+    """Which of ``paths`` each of ``commits`` changed (#894), read for those paths alone:
+    path → ``[(commit, sides)]``, ``sides`` the path's ``(mode, id)`` in each parent, then
+    in the commit. A merge commit counts for a path only where it differs from every parent
+    (``-c``); a root commit's parent has nothing (``--root``)."""
+    if not commits or not paths:
+        return {}
+    what = "the files the commits folded onto the line changed"
+    stdin = "".join(f"{c}\n" for c in sorted(commits)).encode("ascii")
+    found: dict[bytes, list[tuple[str, list[tuple[str, str]]]]] = {}
+    for spec in _pathspecs(paths):
+        out = _raw(wt, *_RAW_DIFF, "-c", "--root", "--stdin", "--", *spec, what=what,
+                   stdin=stdin)
+        for commit, path, f in _entries(out, what):
+            if commit is None:
+                cause = f"could not read {what}: `git diff-tree` printed an entry under no commit"
+                raise IntegrationError(f"{cause}; a git step failed: check that checkout, then "
+                                       f"re-run", cause=cause)
+            n = len(f) // 2
+            found.setdefault(path, []).append((commit, list(zip(f[:n], f[n:2 * n]))))
+    return found
+
+
+def _blobs(wt: Path, ids: Collection[str]) -> dict[str, bytes]:
+    """The content of each blob of ``ids``, read in one ``git cat-file --batch`` (#894). One
+    git cannot give raises :class:`IntegrationError`."""
+    if not ids:
+        return {}
+    what = "the content of the files the merge changed"
+    order = sorted(ids)
+    out = _raw(wt, "cat-file", "--batch", what=what,
+               stdin="".join(f"{i}\n" for i in order).encode("ascii"))
+    found: dict[str, bytes] = {}
+    at = 0
+    for oid in order:
+        end = out.find(b"\n", at)
+        head = out[at:end].split() if end >= 0 else []
+        if (len(head) != 3 or head[0] != oid.encode("ascii") or head[1] != b"blob"
+                or not head[2].isdigit()):
+            cause = f"could not read {what} in {wt}: `git cat-file` gave no blob {oid}"
+            raise IntegrationError(f"{cause}; a git step failed: check that checkout, then "
+                                   f"re-run", cause=cause)
+        size = int(head[2])
+        found[oid] = out[end + 1:end + 1 + size]
+        at = end + 1 + size + 1
+    return found
+
+
+def _counted(mode: str, oid: str, blobs: Mapping[str, bytes]) -> Counter[bytes]:
+    """How many times each counted line text is in the file with ``mode`` and blob ``oid``
+    (#894). A line is counted when it has a letter or a digit, read as UTF-8 with a byte
+    that is not UTF-8 replaced, so blank, whitespace-only and punctuation-only lines never
+    are. A file that is not there has no lines; a submodule's commit is one line, its id;
+    any other file, a binary one too, is split at each newline byte."""
+    if mode == _ABSENT:
+        return Counter()
+    if mode == _GITLINK:
+        return Counter([oid.encode("ascii")])
+    return Counter(line for line in blobs[oid].split(b"\n")
+                   if _COUNTED.search(line.decode("utf-8", "replace")))
 
 
 def _reset_line(wt: Path, tip: str, branch: str, merged_in: str) -> None:
@@ -2470,11 +2823,32 @@ def _merge(wt: Path, rev: str, message: str) -> tuple[int, list[str]]:
     rc = _git(wt, "merge", "--no-ff", "--no-edit", "--signoff", "-m", message, rev)
     if rc == 0:
         return 0, []
-    r = subprocess.run(["git", "-C", str(wt), "diff", "--name-only", "--diff-filter=U"],
-                       capture_output=True, text=True)
-    conflicts = r.stdout.splitlines() if r.returncode == 0 else []
+    r = subprocess.run(["git", "-C", str(wt), "diff", "--name-only", "-z", "--diff-filter=U"],
+                       capture_output=True)
+    conflicts = ([_conflict_name(p) for p in r.stdout.split(b"\0") if p]
+                 if r.returncode == 0 else [])
     _reset_tree(wt, before)   # drops MERGE_HEAD too; a no-op when the merge never started
     return rc, conflicts
+
+
+# How git's C-style quoting writes a byte of an ASCII name that it quotes (git's quote.c);
+# any other such byte is written as ``\`` and three octal digits.
+_C_ESCAPES = {7: "\\a", 8: "\\b", 9: "\\t", 10: "\\n", 11: "\\v", 12: "\\f", 13: "\\r",
+              34: '\\"', 92: "\\\\"}
+
+
+def _conflict_name(name: bytes) -> str:
+    """A path a merge left conflicting, as the conflict texts name it (:func:`_merge`, read
+    with ``-z`` as its bytes, #894). An ASCII name as ``git diff --name-only`` prints it
+    without ``-z``: as itself, or, holding a control character, ``"`` or ``\\``, C-quoted
+    as git quotes it, so that wording is unchanged. Any other name as :func:`_shown` shows
+    it, on one line, never C-quoted."""
+    if not name.isascii():
+        return _shown(name)
+    if not any(b < 32 or b == 127 or b in _C_ESCAPES for b in name):
+        return name.decode("ascii")
+    return '"' + "".join(_C_ESCAPES.get(b) or (f"\\{b:03o}" if b < 32 or b == 127 else chr(b))
+                         for b in name) + '"'
 
 
 def _merge_over(wt: Path, rev: str, message: str) -> None:
@@ -2495,18 +2869,17 @@ def _merge_over(wt: Path, rev: str, message: str) -> None:
               message, rev)
     if rc == 0:
         return
-    r = subprocess.run(["git", "-C", str(wt), "ls-files", "-u", "-z"],
-                       capture_output=True, text=True)
-    wins: dict[str, str] = {}   # each path left conflicting → its index lines: rev's, or gone
-    for meta, path in (row.split("\t", 1) for row in r.stdout.split("\0") if "\t" in row):
-        mode, sha, stage = meta.split()
-        wins.setdefault(path, f"0 {'0' * len(sha)}\t{path}\0")    # drop every stage of it
-        if stage == "3":
-            wins[path] += f"{mode} {sha}\t{path}\0"                # then put rev's back
+    r = subprocess.run(["git", "-C", str(wt), "ls-files", "-u", "-z"], capture_output=True)
+    wins: dict[bytes, bytes] = {}   # each path conflicting → its index lines: rev's, or gone
+    for meta, path in (row.split(b"\t", 1) for row in r.stdout.split(b"\0") if b"\t" in row):
+        mode, sha, stage = meta.split()   # as bytes, so a path goes back as it came (#894)
+        wins.setdefault(path, b"0 %s\t%s\0" % (b"0" * len(sha), path))   # drop every stage
+        if stage == b"3":
+            wins[path] += b"%s %s\t%s\0" % (mode, sha, path)               # then put rev's back
     settled = (r.returncode == 0 and bool(wins)
                and subprocess.run(["git", "-C", str(wt), "update-index", "-z", "--index-info"],
-                                  input="".join(wins.values()), capture_output=True,
-                                  text=True).returncode == 0
+                                  input=b"".join(wins.values()),
+                                  capture_output=True).returncode == 0
                and _git(wt, "commit", "-q", "--no-verify", "-m", message) == 0)
     if not settled:
         _reset_tree(wt, before)
@@ -2649,7 +3022,7 @@ def _own_change(wt: Path, head: str, base_ref: str,
     lead: list[str] = []
     for name, its in bundles:
         r = subprocess.run(["git", "-C", str(wt), "merge-base", head, its],
-                           capture_output=True, text=True)
+                           capture_output=True)   # bytes: nothing git prints stops it (#894)
         if r.returncode == 1 and not r.stdout.strip():
             continue        # no common ancestor
         if r.returncode != 0:
@@ -2657,7 +3030,7 @@ def _own_change(wt: Path, head: str, base_ref: str,
                 f"could not find what {head[:12]} holds of {name}'s head {its[:12]} — `git "
                 f"merge-base` exited {r.returncode} in {wt}; a git step failed (not an "
                 f"overlap): check that checkout, then re-run")
-        mb = r.stdout.strip()
+        mb = os.fsdecode(r.stdout).strip()
         if not _in_line(wt, mb, f"{name}'s merge-base with {head[:12]}", base_ref,
                         of=base_ref):
             lead.append(mb)

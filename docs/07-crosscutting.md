@@ -1180,25 +1180,48 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   ends, then re-run: a re-run that continues it may hold the dependent again.
   A target with no line yet is judged as above.
 
-  The carry keeps that merge only when it is clean and takes no work off the
-  line. Otherwise it undoes the merge, pushes the line as it would without it,
-  and, once that push succeeded, prints one line starting
+  The carry keeps that merge only when it is clean and takes none of the work
+  folded onto the line off it. Folded work is what the line's folds brought in:
+  the commits each merge on the line's own history brought, up to your base's
+  own history (a squash or a cherry-pick on your base is your base's), and, for
+  each prerequisite whose branch tip is on the line, the commits of its branch
+  since the point it was recorded cut from (so a branch your base was
+  fast-forwarded to still counts). In each file the merge changes that folded
+  work changed, each line text folded work added must appear at least as many
+  times after the merge as before it, each one it removed no more times, a file
+  mode it set must survive (a file the merge deletes loses it), and the file
+  must not be back to how your base had it where the line was started. Only a
+  line with a letter or a digit is counted. A file only your base changed is
+  never judged, so your base's own changes, reverts included, never cost the
+  merge. What this guarantees, per file, is how many times each counted line
+  text folded work added or removed appears; it does not guarantee where a line
+  sits.
+
+  A merge it does not keep is undone: it pushes the line as it would without
+  it, and, once that push succeeded, prints one line starting
   `integrate: refresh dropped — ` that names the line, your base, the cause and
   what to do. The dependent is held again: follow that step, or delete the line
   on origin, then re-run. For a conflict, the line names the paths: update the
   PR branch that changed them from your base, resolving the conflict, then
-  re-run. When your base would take work off the line (it reverted work the
-  line carries), it names each path, with the bundle whose work it is where one
-  is known, and the line keeps that work: if your base removed it by mistake,
-  put it back on your base (revert the revert), then re-run; if the removal was
-  meant, re-issue without the bundle whose work it is. Deleting the line on
-  origin builds on your base without that work, and the line never calls that
-  safe: once a bundle's commit is on your base's own history, nothing tells
-  whose work a removed path is. For a git step that failed, it names the error:
-  check that checkout, then re-run. A push origin refuses is the stop above,
-  with no such line. A git step that leaves the integration worktree in an
-  unknown state stops the carry's fold instead, and every clean prerequisite is
-  held, as for any failed fold.
+  re-run. When your base would take work off the line (it reverted or edited
+  work the line carries), it names each file once for each kind of loss (lines
+  gone or changed, lines taken out coming back, a file mode, back to how your
+  base had it), with the bundle whose work it is where one is known, and the
+  line keeps that work: if your base removed it by mistake, put it back on your
+  base (revert the revert), then re-run; if the removal was meant, re-issue
+  without the bundle whose work it is. Deleting the line on origin builds on
+  your base without that work, and the line never calls that safe: once a
+  bundle's commit is on your base's own history, only the point its branch was
+  recorded cut from tells its work from your base's. If your base only added,
+  removed or changed its own copies of those lines, the line lost nothing of a
+  bundle's: delete the line on origin once the run ends, then re-run, and the
+  re-run starts the line from your base. For a git step that failed, it names
+  the error: check that checkout, then re-run. A push origin refuses is the
+  stop above, with no such line. A git step that leaves the integration
+  worktree in an unknown state stops the carry's fold instead, and every clean
+  prerequisite is held, as for any failed fold. A file name that is not valid
+  UTF-8, or holds a control character, never stops a fold: it is printed on one
+  line, a byte that is not UTF-8 shown as a replacement character.
 
   With `[driver].regate_between_waves`, a red re-gate of a line the carry
   merged your base into holds each carried prerequisite with a line that says
@@ -1209,17 +1232,24 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
 
   Known limits: a kept merge cannot be undone, since it is pushed before the
   re-gate, so until your base is fixed or the line is deleted, every carry of
-  that line is red. The check for work taken off the line judges each path from
-  where the line leaves your base, so it misses a revert of a bundle's lines in
-  a file your base also changed. That point never moves past a kept merge, so
-  once your base deletes, renames or reverts one of its own changes made after
-  the line was started, every later carry of that line drops its merge as
-  taking work off the line, and a bundle's branch can be refused the same way:
-  too much is refused, but no work is lost. A prerequisite your base merged and
-  then reverted that was never on the line arrives through the merge with its
-  work absent, as on a fresh line. A refused push is not retried. A path on
-  your base that is not valid UTF-8 can still stop the check with an error, as
-  when a fold takes your base in for a branch that is gone.
+  that line is red. The check counts line texts per file, so blank lines and
+  lines of only whitespace or only punctuation (`}`, `)`, `]);`) are not
+  protected; a bundle's line your base moved within its file, or removed while
+  another copy of the same text is there or is added in that file, counts as
+  kept; and a file moved to another name is judged as removed (no rename
+  detection). Where your base deletes or edits its own copy of a line text a
+  bundle also added or removed, the check cannot tell the two apart and drops
+  the merge, with the way out above. A prerequisite your base was
+  fast-forwarded to whose branch tip or recorded cut point cannot be read is
+  your base's own work, and is not protected. A prerequisite your base merged
+  and then reverted that was never on the line arrives through the merge with
+  its work absent, as on a fresh line. A refused push is not retried. A
+  bundle's branch merge, and a fold that takes your base in for a branch that
+  is gone, still judge each path from where the line leaves your base: they
+  miss a revert of a bundle's lines in a file your base also changed, and since
+  that point never moves past a kept merge, once your base deletes, renames or
+  reverts one of its own changes made after the line was started, they refuse
+  too much, but no work is lost.
 - **`"merge"`** (own-repo / continuous-delivery only) — actually `gh pr merge`s
   each non-final wave's PRs, so the next wave builds on a genuinely merged base.
   Needs merge rights on the base remote and relaxes STOP discipline for the
