@@ -38,8 +38,10 @@ from pdca_harness.config import Config, LeafConfig
 
 # --- the stub-leaf harness, copied from test_leaf_resilience.py:26-35 -------------------
 # A claude-family leaf so the stream path engages (the only path that yields the "did a
-# session start" signal). argv is a Python interpreter running an inline script; `_invoke`
-# appends the stream flags (ignored) and feeds the prompt on stdin. Every variant first
+# session start" signal). argv is a Python script named `claude`, run with `-p` (Do screens a
+# claude builder's argv as a confined Check leaf's and refuses one that is not headless,
+# #1054); `_invoke` appends the stream flags and the seed's (ignored) and feeds the prompt on
+# stdin. Every variant first
 # runs `_RECORD`: count this invocation into $CNT, keep the prompt it was sent in
 # $PROMPTS.<n>, and copy the bundle's build.error.log (if any) to $SEEN.<n>.
 _RECORD = (
@@ -85,16 +87,25 @@ _PLANTS_A_PATCH = _RECORD + (
 )
 
 
-def _leaf(script: str) -> LeafConfig:
-    return LeafConfig(mode="command", family="claude",
-                      argv=[sys.executable, "-c", script], interactive=False)
+def _leaf(script: str, where: Path) -> LeafConfig:
+    shim = where / "bin" / "claude"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text(f"#!{sys.executable}\n{script}\n", encoding="utf-8")
+    shim.chmod(0o755)
+    return LeafConfig(mode="command", family="claude", argv=[str(shim), "-p"],
+                      interactive=False)
 
 
 def _cfg(tmp: Path, builder: LeafConfig) -> Config:
     # The instance and the target checkout (a plain directory) side by side: with no worktree
-    # the builder edits the brief's target checkout, never the instance root (#1029).
+    # the builder edits the brief's target checkout, never the instance root (#1029). The
+    # instance holds the `builder.md` a claude builder is handed (#1054).
     root = tmp / "instance"
     (tmp / "target").mkdir(exist_ok=True)
+    (root / ".claude" / "agents").mkdir(parents=True, exist_ok=True)
+    (root / ".claude" / "agents" / "builder.md").write_text(
+        "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+        encoding="utf-8")
     cfg = Config(
         root=root,
         bundle_root=root / "results",
@@ -133,6 +144,10 @@ class _BuilderCase(unittest.TestCase):
         self.prompts = self.tmp / "prompt"
         self.seen = self.tmp / "seen"
         self.clock = _Clock()
+        # A host the claude builder's sandbox starts on (#1054): the builder is a stub here.
+        host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+        host.start()
+        self.addCleanup(host.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -140,7 +155,7 @@ class _BuilderCase(unittest.TestCase):
         shutil.rmtree(f"{self.tmp}.pdca-do", ignore_errors=True)
 
     def _bundle(self, script: str) -> None:
-        self.cfg = _cfg(self.tmp, _leaf(script))
+        self.cfg = _cfg(self.tmp, _leaf(script, self.tmp))
         self.d = self.cfg.bundle("RETRY")
         self.d.mkdir(parents=True)
         (self.d / "brief.md").write_text(
