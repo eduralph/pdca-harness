@@ -973,6 +973,7 @@ Permission denied`. A local AppArmor override cannot loosen that `deny`.
 every claude Check leaf the harness confines, whether or not `[leaves.sandbox]`
 sets anything, and for a claude plan reviewer. There it looks up `bwrap` and
 `socat` on the `PATH` a claude leaf gets, the installed copy below included.
+It skips both on macOS, whose sandbox needs neither, and prints the header alone.
 On Linux, with a `bwrap` there, the REQUIRED row `nested user
 namespaces (bwrap)` runs `<bwrap> --ro-bind / / --dev /dev --proc /proc
 --unshare-user unshare --user --map-root-user true` with the `bwrap` that leaf

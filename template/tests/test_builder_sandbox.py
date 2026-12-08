@@ -67,6 +67,20 @@ FAMILIES = (("claude", ["claude", "-p"]),
 COMMONDIR = b"../..\n"
 
 
+def _claude_builder_ready(case: unittest.TestCase, root: Path) -> None:
+    """What a claude Do builder needs since #1054: the instance's ``builder.md``, which Do
+    hands it with ``--agents`` and refuses to start it without, and a host its sandbox starts
+    on — faked, as the builder is, so the runner's own host decides no cell here."""
+    agents = root / ".claude" / "agents"
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "builder.md").write_text(
+        "---\nname: builder\ndescription: The Do beat (test fixture).\n---\n\nBuild.\n",
+        encoding="utf-8")
+    host = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+    host.start()
+    case.addCleanup(host.stop)
+
+
 def _cfg(root: Path, builder: LeafConfig) -> Config:
     return Config(
         root=root,
@@ -137,6 +151,7 @@ class _Case(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.root = self.tmp / "instance"
         self.root.mkdir()
+        _claude_builder_ready(self, self.root)
         self.primary = self.tmp / "checkout"
         origin = self.tmp / "origin.git"
         sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
@@ -279,9 +294,10 @@ class NoWorktreeByDesign(_Case):
                 self.assertNotIn("PDCA_WORKTREE", rec["env"])
                 self.assertIn(str(target), rec["prompt"], "the prompt does not name the tree")
                 if family == "claude":
-                    # Claude keeps its cwd in this child (#1030 moves it); it is granted the
-                    # target checkout by its grounding flag.
-                    self.assertEqual(rec["workdir"], self.cfg.root)
+                    # Claude runs in its Do output directory (#1054), never the instance
+                    # root; it is granted the target checkout by its grounding flag.
+                    self.assertEqual(str(rec["workdir"]), rec["env"].get("PDCA_DO_OUTPUT"))
+                    self.assertFalse(_inside(rec["workdir"], self.root))
                     self.assertIn(str(target), rec["extra"], "the target was not granted")
                     i = rec["extra"].index(str(target))
                     self.assertEqual(rec["extra"][i - 1], "--add-dir")
