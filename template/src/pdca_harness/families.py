@@ -21,6 +21,7 @@ control flow (the determinism contract, docs 01).
 
 from __future__ import annotations
 
+import collections.abc
 import json
 import re
 import sys
@@ -411,6 +412,215 @@ def codex_dirs(argv: list[str] | tuple[str, ...]) -> list[tuple[str, str]]:
     """Every ``(option, directory)`` that ``argv`` gives :data:`CODEX_DIR_OPTIONS`, as
     written; an option given no value is not returned (codex refuses to start then)."""
     return [(n, v) for n, v in codex_options(argv) if n in CODEX_DIR_OPTIONS and v]
+
+
+# ----------------------------------------------------------------------------
+# The gemini Do builder's sandbox switch, read from the argv it is launched with (#1098), as
+# gemini-cli v0.73.0 reads it (`parseArguments`, packages/cli/src/config/config.ts:166-642), with
+# the yargs and yargs-parser it bundles. It parses the argv twice:
+#
+# * The FIRST parse knows only the global options (config.ts:177-187, `--help` / `--version`
+#   :514-517). It runs a subcommand (:284-289) when its first positional word names one. To it
+#   every other option is one it does not know, which takes the word after it as its value
+#   unless that word looks like an option: `gemini -s models` runs no `models`, `-s` takes it.
+# * Otherwise the default command (`$0 [query..]`, :292-513) parses the argv again, knowing
+#   every option. What that parse gives `sandbox` (alias `s`, a boolean, :337-341) is what
+#   gemini-cli reads: a boolean keeps the last value it is given, and takes a `true` / `false`
+#   right after it as that value.
+# ----------------------------------------------------------------------------
+#: The options the default command's parse knows (config.ts:177-187, 294-512, 514-517), each
+#: with its kind and its one-letter alias. The kind says which word after the option
+#: yargs-parser takes as its value: ``bool`` a ``true`` / ``false``; ``one`` (``nargs: 1``) any
+#: word but one that starts with ``-`` and a non-digit; ``list`` (``type: 'array'``,
+#: ``nargs: 1``) any word but one that starts with ``-``; ``str`` (a string with no ``nargs``,
+#: or ``query``, which has no type) any word but one that starts with ``-``, or, after a
+#: one-letter option, with ``-`` or ``--`` and another character. A negative number is always
+#: taken. An option a parse does not know takes its value as ``str`` does.
+_GEMINI_OPTIONS = {
+    "isCommand": ("bool", ""), "debug": ("bool", "d"), "help": ("bool", "h"),
+    "version": ("bool", "v"), "query": ("str", ""), "model": ("one", "m"),
+    "prompt": ("one", "p"), "prompt-interactive": ("one", "i"), "skip-trust": ("bool", ""),
+    "worktree": ("str", "w"), "sandbox": ("bool", "s"), "yolo": ("bool", "y"),
+    "approval-mode": ("one", ""), "policy": ("list", ""), "admin-policy": ("list", ""),
+    "acp": ("bool", ""), "experimental-acp": ("bool", ""),
+    "allowed-mcp-server-names": ("list", ""), "allowed-tools": ("list", ""),
+    "extensions": ("list", "e"), "list-extensions": ("bool", "l"), "list-models": ("bool", ""),
+    "resume": ("str", "r"), "session-file": ("one", ""), "session-id": ("one", ""),
+    "list-sessions": ("bool", ""), "delete-session": ("str", ""),
+    "include-directories": ("list", ""), "screen-reader": ("bool", ""),
+    "output-format": ("one", "o"), "fake-responses": ("str", ""),
+    "fake-responses-non-strict": ("str", ""), "record-responses": ("str", ""),
+    "raw-output": ("bool", ""), "accept-raw-output-risk": ("bool", "")}
+#: Every spelling yargs-parser reads as one of those options: its name, its alias, and the
+#: camel-case (``--includeDirectories``) or dashed (``--is-command``) form it adds.
+_GEMINI_NAMES = {spelling: name for name, (_kind, alias) in _GEMINI_OPTIONS.items()
+                 for spelling in (name, alias, re.sub(r"-(.)", lambda m: m[1].upper(), name),
+                                  re.sub(r"(?<=.)([A-Z])", lambda m: "-" + m[1].lower(), name))
+                 if spelling}
+#: What the first parse knows (config.ts:177-187, 514-517).
+_GEMINI_GLOBAL = ("isCommand", "debug", "help", "version")
+#: The options that make gemini-cli start no sandbox when set (``if (!process.env['SANDBOX'] &&
+#: !argv.isCommand)``, packages/cli/src/gemini.tsx:706): ``--isCommand``, and ``--list-models``,
+#: which sets it (config.ts:230-232); ``--help`` and ``--version`` print and exit (:542-545).
+_GEMINI_OWN = ("isCommand", "list-models", "help", "version")
+#: gemini-cli's subcommands and their aliases (config.ts:284-289, packages/cli/src/commands/):
+#: the first parse runs one its first positional word names, with no sandbox.
+_GEMINI_COMMANDS = frozenset({"mcp", "extensions", "extension", "skills", "skill", "hooks",
+                              "hook", "gemma", "models"})
+#: yargs-parser's ``negative``: a word that is a negative number is always a value.
+_GEMINI_NEGATIVE = re.compile(r"-([0-9]+(\.[0-9]+)?|\.[0-9]+)")
+#: What JavaScript's ``String.prototype.trim`` strips, as gemini-cli trims ``GEMINI_SANDBOX``:
+#: its white space (``\t``, ``\v``, ``\f``, every Zs space, U+FEFF) and its line ends.
+_JS_TRIM = ("\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+            "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+#: The values of ``GEMINI_SANDBOX`` that gemini-cli v0.73.0 reads, lower-cased and trimmed, as
+#: switching its sandbox on (``getSandboxCommand`` and ``VALID_SANDBOX_COMMANDS``,
+#: packages/cli/src/config/sandboxConfig.ts). ``0``, ``false`` or an empty one switch it off;
+#: any other value stops gemini-cli with an error.
+GEMINI_SANDBOX_ON_VALUES = frozenset({"1", "true", "docker", "podman", "sandbox-exec", "runsc",
+                                      "lxc", "windows-native"})
+
+
+def gemini_sandbox_env_on(value: str) -> bool:
+    """Whether gemini-cli reads ``GEMINI_SANDBOX=value`` as switching its sandbox on: lower-cased,
+    then trimmed as JavaScript trims, it is one of :data:`GEMINI_SANDBOX_ON_VALUES`."""
+    return value.lower().strip(_JS_TRIM) in GEMINI_SANDBOX_ON_VALUES
+
+
+def gemini_shown(word: str) -> str:
+    """``word`` as a reason shows it: as written, or JSON-quoted when it holds a character that
+    does not print (a line end), so the reason stays on its one line."""
+    return word if word.isprintable() else json.dumps(word)
+
+
+def _gemini_takes(kind: str, short: bool, word: str | None) -> bool:
+    """Whether yargs-parser takes ``word``, right after an option of ``kind`` (a one-letter one
+    when ``short``), as that option's value (:data:`_GEMINI_OPTIONS`)."""
+    if word is None or kind == "bool":
+        return word in ("true", "false")
+    if _GEMINI_NEGATIVE.fullmatch(word):
+        return True
+    if kind == "one":
+        return not re.match(r"-[^0-9]", word)
+    return not re.match(r"(-|--)[^-]" if kind == "str" and short else "-", word)
+
+
+def _gemini_parse(words: list[str], known: collections.abc.Container[str]
+                  ) -> tuple[list[tuple[str, object, str]], list[str], list[str]]:
+    """``words``, gemini-cli's argv after ``gemini``, as yargs-parser reads them knowing the
+    options in ``known``, and every other one of :data:`_GEMINI_OPTIONS` as one it does not
+    know. Returns each value an option in ``known`` is given, as ``(its name, the value, the
+    word or words that gave it)``, in order; the positional words before a ``--``; and the
+    words not read here as gemini-cli reads them. Read: ``--name``, ``--name=value`` and
+    ``--no-name``, by any spelling of :data:`_GEMINI_NAMES`; a run of one-letter aliases, each
+    but the last set as yargs-parser sets it bare, and the last given its value after ``=``
+    (``-s=false``) or as the word after it; and a positional word. Not read: any other word
+    that starts with ``-`` (an option gemini-cli does not declare, ``---sandbox=false``,
+    ``--sandbox.x``, ``-s5``, ``-s-``); and an option that takes a value and is given none,
+    which gemini-cli refuses."""
+    sets: list[tuple[str, object, str]] = []
+    positionals: list[str] = []
+    unread: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w == "--":
+            break
+        if w.startswith("--"):
+            body, eq, value = w[2:].partition("=")
+            negated = not eq and body[:3] == "no-" and body[3:] in _GEMINI_NAMES
+            opts, short = [body[3:] if negated else body], False
+            given: object = False if negated else value
+            eq = eq or ("=" if negated else "")
+        elif w[:1] == "-" and w != "-" and not _GEMINI_NEGATIVE.fullmatch(w):
+            run = re.fullmatch(r"-([A-Za-z]+)(=.+)?", w, re.DOTALL)
+            opts, short = list(run[1]) if run else [""], True
+            eq, given = (run[2][:1], run[2][1:]) if run and run[2] else ("", "")
+        else:
+            positionals.append(w)
+            continue
+        names = [_GEMINI_NAMES.get(o) for o in opts]
+        if None in names:
+            unread.append(w)
+            continue
+        said = w
+        for k, name in enumerate(names):
+            kind = _GEMINI_OPTIONS[name][0] if name in known else "str"
+            got = given if eq and k == len(names) - 1 else True if kind == "bool" else ""
+            if not eq and k == len(names) - 1:
+                after = words[i] if i < len(words) else None
+                if _gemini_takes(kind, short, after):
+                    got, said, i = after, f"{w} {after}", i + 1
+                elif kind in ("one", "list"):
+                    unread.append(w)
+                    break
+            if kind == "bool" and isinstance(got, str):
+                # A `--name=value` value loses one pair of quotes around it first.
+                quoted = not short and eq and got[:1] in ("'", '"') and got[-1:] == got[:1]
+                got = (got[1:-1] if quoted else got) == "true"
+            if name in known:
+                sets.append((name, got, said))
+    return sets, positionals, unread
+
+
+def gemini_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
+    """Why gemini-cli, launched with ``argv``, does not start its sandbox, or ``""`` (#1098).
+
+    ``argv[0]`` must be ``gemini`` (in any directory). Anything else in front of gemini-cli, a
+    launcher (``npx``, ``node``) or a wrapper (``timeout``, ``env``), hands it what the driver
+    cannot read. The words after it are read as gemini-cli's two parses read them (see above,
+    :func:`_gemini_parse`). It starts its sandbox when the first parse runs no subcommand,
+    and the second sets ``sandbox`` last to true and none of :data:`_GEMINI_OWN`. A last
+    positional ``help`` is taken for ``--help``: ending the first parse's words, it is not
+    read here (gemini-cli may go on with that parse's own reading); ending the second's after
+    a subcommand's name, it has gemini-cli take that name for a command of its own, and start
+    no sandbox. A word either parse does not read as gemini-cli reads it counts against
+    confinement wherever it stands, so a value after any option, or a positional word, is read
+    as gemini-cli reads it: in ``gemini -s --prompt models`` and ``gemini -s models``,
+    ``models`` runs no subcommand."""
+    words = [str(w) for w in argv]
+    if not words or words[0].rsplit("/", 1)[-1] != "gemini":
+        first = f"`{gemini_shown(words[0])}`" if words else "nothing"
+        return (f"starts {first}, not `gemini`, so the driver cannot read what gemini-cli is "
+                "handed")
+    first_sets, positionals, unread = _gemini_parse(words[1:], _GEMINI_GLOBAL)
+    sets, query, unread_too = _gemini_parse(words[1:], _GEMINI_OPTIONS)
+    if positionals[-1:] == ["help"]:
+        # yargs takes the first parse's last positional `help` for `--help`. Unless that parse
+        # names a command (a subcommand, or `$0`, the default one's name), it then runs none,
+        # and gemini-cli goes on with that parse's own reading, to which `-s` is an option it
+        # does not know.
+        unread.append("help")
+    if unread or unread_too:
+        # What gemini-cli makes of the words after one not read here is not known either.
+        shown = ", ".join(f"`{gemini_shown(w)}`" for w in dict.fromkeys(unread + unread_too))
+        return (f"carries {shown}, which the driver does not read as gemini-cli does, so it "
+                "cannot tell whether gemini-cli starts its sandbox")
+    first = {name: (value, said) for name, value, said in first_sets}
+    last = {name: (value, said) for name, value, said in sets}
+    own = [last[n][1] for n in _GEMINI_OWN if last.get(n, (False,))[0] is True]
+    if first.get("help", (False,))[0] is True:   # the first parse then runs no command at all
+        own.append(first["help"][1])
+    why = []
+    if "sandbox" not in last:
+        why.append("has no `-s` / `--sandbox` that gemini-cli reads as an option, so it starts "
+                   "no sandbox")
+    elif last["sandbox"][0] is not True:
+        why.append(f"switches the sandbox off with `{gemini_shown(last['sandbox'][1])}`, the "
+                   "last word that sets it")
+    if positionals and positionals[0] in _GEMINI_COMMANDS:
+        why.append(f"runs gemini-cli's `{positionals[0]}` command, which starts no sandbox")
+    elif query[-1:] == ["help"] and query[0] in _GEMINI_COMMANDS:
+        # yargs takes the second parse's last positional `help` for `--help` and shows the help,
+        # which leaves the positional words in `argv._`: gemini-cli's middleware (config.ts:226-
+        # 229) then reads the first of them as a subcommand's name and sets `isCommand`.
+        why.append(f"ends with `help` after `{query[0]}`, so gemini-cli shows its help, takes "
+                   f"`{query[0]}` for one of its commands and starts no sandbox")
+    if own:
+        why.append(f"carries {', '.join(f'`{gemini_shown(w)}`' for w in dict.fromkeys(own))}, "
+                   "with which gemini-cli runs a command of its own and starts no sandbox")
+    return "; ".join(why)
 
 
 def strip_frontmatter(text: str) -> str:

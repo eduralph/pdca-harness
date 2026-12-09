@@ -209,8 +209,8 @@ def _spawn_argv(cfg: Config | None, leaf: LeafConfig, profile: families.FamilyPr
     mapping (:func:`_mapped_argv`), the caller's ``extra_argv``, then the stream flags when it
     runs on its stream (:func:`_stream_on`) or, for an interactive leaf, its family's seed
     separator. A memory bound's wrapper goes in front of it, the seed after it. The one
-    composition, for the spawn and for the codex builder's screen of what it spawns (#1031),
-    so the two cannot read different argvs."""
+    composition, for the spawn and for the codex and gemini builders' screens of what they
+    spawn (#1031, #1098), so the two cannot read different argvs."""
     argv = list(leaf.argv) + _role_argv(cfg, leaf, profile)
     argv += _mapped_argv(leaf, profile, argv)
     argv += list(extra_argv or [])
@@ -813,7 +813,7 @@ def _invoke(
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     prompt_prefix = _role_injection(cfg, leaf, profile)[1]
     # The leaf's own command line, its stream flags included when it runs on its stream: one
-    # composition, which the codex builder's screen reads too (#1031).
+    # composition, which the codex and gemini builders' screens read too (#1031, #1098).
     argv = _spawn_argv(cfg, leaf, profile, extra_argv=extra_argv, stream_json=stream_json)
     use_stream = _stream_on(leaf, profile, stream_json)
     # Confine the spawn to its configured memory bound (#420). One decision for BOTH
@@ -4909,6 +4909,7 @@ class _Launch(NamedTuple):
                                                # a codex argv was read on (#1031); None: its own
     seed: _Seed | None = None                  # what the driver seeded in its output directory
     tmp: Path | None = None                    # its TMPDIR, removed once it stops (#1031)
+    drop_env: tuple[str, ...] = ()             # what it must not inherit (#1098)
 
 
 def _claude_builder(profile: families.FamilyProfile) -> bool:
@@ -5732,8 +5733,11 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
       commit writes of the tree's git dirs, never the bundle (#1031, :func:`_codex_launch`);
       the temp roots are taken out of its sandbox, its ``TMPDIR`` is made in its output
       directory (``env``), and the argv it is spawned with is read for its confinement.
+    * gemini: in the tree it edits (#136, #1029), granted its bundle and its output directory
+      (#230); the argv it is spawned with is read for its sandbox switch, and under one that
+      switches it on, ``env`` holds that sandbox on (#1098, :func:`_gemini_launch`).
     * any other family: in the tree it edits (#136, #1029), as before; one with a grounding
-      flag (gemini) is granted its output directory beside the bundle (#230)."""
+      flag is granted its output directory beside the bundle (#230)."""
     if _claude_builder(profile):
         sandboxed = _builder_sandboxed(cfg, profile)
         gits, seeded = _seed_claude_builder(d, cfg, staging, edit_root, links,
@@ -5786,13 +5790,16 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
         return _Launch(staging, [flag, str(edit_root)] if flag else [], unconfined, None)
     if profile.name == "codex":
         return _codex_launch(d, cfg, builder, profile, staging, edit_root, links, env)
-    # Other command builders (gemini, a local agentic CLI) have no cwd-walking agent machinery,
-    # so they are confined by running *in* the tree they edit (cwd): the worktree, or with no
+    if profile.name == "gemini":
+        return _gemini_launch(d, cfg, builder, profile, staging, edit_root, env)
+    # Other command builders (a local agentic CLI) have no cwd-walking agent machinery, so
+    # they are confined by running *in* the tree they edit (cwd): the worktree, or with no
     # worktree the target checkout — never the harness root, where nothing stops them writing
     # a bundle (#136, #1029). A sandboxing family can only write cwd + roots granted with its
     # grounding flag, so the bundle dir, where brief.md is, stays an extra root (#230) beside
     # the output directory; a family with no grounding flag (generic) is unsandboxed and
-    # reaches both anyway. A codex builder no longer gets the bundle (#1031, above).
+    # reaches both anyway. A codex builder no longer gets the bundle (#1031, above); a gemini
+    # builder keeps it (#1098, above).
     return _Launch(edit_root, [flag, str(d), flag, str(staging)] if flag else [], unconfined,
                    None)
 
@@ -5896,6 +5903,81 @@ def _codex_unconfined(d: Path, cfg: Config, spawned: list[str], staging: Path,
                 break
     found = "; ".join(w for w in why if w)
     return f"the codex builder's argv {found}" if found else ""
+
+
+def _gemini_launch(d: Path, cfg: Config, builder: LeafConfig,
+                   profile: families.FamilyProfile, staging: Path, edit_root: Path,
+                   env: dict) -> _Launch:
+    """How a gemini Do builder runs (#1098): in the tree it edits (#136, #1029), granted
+    (``--include-directories``) its bundle, where its brief is, and its output directory
+    ``staging`` (#230). Whether it starts its sandbox is read from the argv it is spawned with,
+    composed by the one composition :func:`_invoke` spawns (:func:`_spawn_argv`) from this
+    ``extra`` argv, :data:`_BUILDER_STREAM` and this ``profile``, which it spawns on, as
+    gemini-cli's own two parses read it (:func:`families.gemini_argv_unconfined`). One that does
+    not switch it on, that switches it off last, that runs a command of gemini-cli's own (a
+    subcommand, ``--isCommand``), or that the driver cannot read, launches with ``env`` as it
+    is, so an operator's ``--no-sandbox`` stands, and the Do says it ran unconfined. One that
+    switches it on launches with the sandbox held on in its environment
+    (:func:`_gemini_sandbox_env`), which gemini-cli v0.73.0 reads over its argv: a non-empty
+    ``SANDBOX`` starts no sandbox at all (packages/cli/src/gemini.tsx,
+    packages/cli/src/config/sandboxConfig.ts), and ``GEMINI_SANDBOX`` overrides ``-s`` in a
+    gemini-cli that does not set it itself (packages/cli/src/config/config.ts:680-682)."""
+    flag = profile.grounding_flag
+    extra = [flag, str(d), flag, str(staging)] if flag else []
+    spawned = _spawn_argv(cfg, builder, profile, extra_argv=extra, stream_json=_BUILDER_STREAM)
+    why = families.gemini_argv_unconfined(spawned)
+    if why:
+        return _Launch(edit_root, extra, f"the gemini builder's argv {why}", profile)
+    return _Launch(edit_root, extra, "", profile, drop_env=_gemini_sandbox_env(env))
+
+
+def _gemini_sandbox_env(env: dict) -> tuple[str, ...]:
+    """Hold a gemini builder's sandbox on in the environment it starts with (#1098), for an argv
+    that switches it on: ``env``, the launch's overlay, is changed, and what the builder must
+    not inherit is returned (its ``drop_env``).
+
+    * ``SANDBOX`` is held present and empty. gemini-cli reads it only for truth, so an empty one
+      starts the sandbox; and a ``.env`` that gemini-cli loads (the lane's, an ancestor's,
+      ``$HOME``'s) sets a key only where the environment lacks it (``if
+      (!Object.hasOwn(process.env, key))``, packages/cli/src/config/settings.ts:789), so none
+      can set it. A dropped one would be filled from a ``.env``.
+    * ``GEMINI_SANDBOX`` is kept when every value the builder would get switches the sandbox on
+      as gemini-cli reads it (:func:`families.gemini_sandbox_env_on`: ``docker`` and the other
+      backends, ``true``, ``1``). Otherwise it is held present, so no ``.env`` sets it either,
+      with the first of those values that does, or else ``true``.
+
+    Where the builder's environment reads a name in any case, each key is every name that
+    folds to it. That is a Windows-like host, known as :func:`_publisher_gits` knows it: the
+    environment carries a ``PATHEXT`` (Windows always sets one, and a Cygwin or MSYS2 Python,
+    which calls itself POSIX but launches a Windows binary, keeps it), or ``os.name`` is
+    ``"nt"``. There a key held is held once, in capitals: a name for it in another case is
+    taken out of ``env`` and dropped. A ``GEMINI_SANDBOX`` kept keeps every spelling it has,
+    each of which switches the sandbox on. Elsewhere a name in another case is another
+    variable, which gemini-cli does not read, and it is left alone. The tests drive the Windows
+    reading on a POSIX host by a Windows ``PATHEXT``; the ``os.name == "nt"`` branch has no
+    native Windows run behind it."""
+    effective = {**os.environ, **env}
+    any_case = os.name == "nt" or bool(effective.get("PATHEXT"))
+    drop: list[str] = []
+
+    def held(key: str) -> list[str]:
+        return [k for k in effective
+                if (k.casefold() == key.casefold() if any_case else k == key)]
+
+    def only(key: str, value: str) -> None:
+        for k in held(key):
+            if k != key:
+                env.pop(k, None)
+                if k in os.environ:
+                    drop.append(k)
+        env[key] = value
+
+    only("SANDBOX", "")
+    switch = held("GEMINI_SANDBOX")
+    on = [effective[k] for k in switch if families.gemini_sandbox_env_on(effective[k])]
+    if not switch or len(on) < len(switch):
+        only("GEMINI_SANDBOX", on[0] if on else "true")
+    return tuple(drop)
 
 
 def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
@@ -6278,11 +6360,12 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                 error_log=d / BUILD_ERROR_LOG,
                 label=f"Do {d.name}",
                 status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
-                # Tier 3: show the builder's live tool-use. The codex screen composed its argv
-                # from this same value (`_codex_launch`, #1031).
+                # Tier 3: show the builder's live tool-use. The codex and gemini screens
+                # composed their argv from this same value (`_codex_launch`, #1031;
+                # `_gemini_launch`, #1098).
                 stream_json=_BUILDER_STREAM,
                 env=env, extra_argv=launch.extra or None, cfg=cfg,
-                profile=launch.profile, on_spawn=started,
+                profile=launch.profile, on_spawn=started, drop_env=launch.drop_env,
             )
         finally:
             # The builder has stopped, however it ended: before the driver runs git again
