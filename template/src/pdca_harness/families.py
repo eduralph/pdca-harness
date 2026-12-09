@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import collections.abc
 import json
+import posixpath
 import re
 import sys
 from dataclasses import dataclass, fields, replace
@@ -506,24 +507,24 @@ def _gemini_takes(kind: str, short: bool, word: str | None) -> bool:
 
 
 def _gemini_parse(words: list[str], known: collections.abc.Container[str]
-                  ) -> tuple[list[tuple[str, object, str]], list[str], list[str]]:
+                  ) -> tuple[list[tuple[str, object, str, range]], list[str], list[str]]:
     """``words``, gemini-cli's argv after ``gemini``, as yargs-parser reads them knowing the
     options in ``known``, and every other one of :data:`_GEMINI_OPTIONS` as one it does not
     know. Returns each value an option in ``known`` is given, as ``(its name, the value, the
-    word or words that gave it)``, in order; the positional words before a ``--``; and the
-    words not read here as gemini-cli reads them. Read: ``--name``, ``--name=value`` and
-    ``--no-name``, by any spelling of :data:`_GEMINI_NAMES`; a run of one-letter aliases, each
-    but the last set as yargs-parser sets it bare, and the last given its value after ``=``
-    (``-s=false``) or as the word after it; and a positional word. Not read: any other word
-    that starts with ``-`` (an option gemini-cli does not declare, ``---sandbox=false``,
-    ``--sandbox.x``, ``-s5``, ``-s-``); and an option that takes a value and is given none,
-    which gemini-cli refuses."""
-    sets: list[tuple[str, object, str]] = []
+    word or words that gave it, where those stand in words)``, in order; the positional words
+    before a ``--``; and the words not read here as gemini-cli reads them. Read: ``--name``,
+    ``--name=value`` and ``--no-name``, by any spelling of :data:`_GEMINI_NAMES`; a run of
+    one-letter aliases, each but the last set as yargs-parser sets it bare, and the last given
+    its value after ``=`` (``-s=false``) or as the word after it; and a positional word. Not
+    read: any other word that starts with ``-`` (an option gemini-cli does not declare,
+    ``---sandbox=false``, ``--sandbox.x``, ``-s5``, ``-s-``); and an option that takes a value
+    and is given none, which gemini-cli refuses."""
+    sets: list[tuple[str, object, str, range]] = []
     positionals: list[str] = []
     unread: list[str] = []
     i = 0
     while i < len(words):
-        w = words[i]
+        start, w = i, words[i]
         i += 1
         if w == "--":
             break
@@ -560,7 +561,7 @@ def _gemini_parse(words: list[str], known: collections.abc.Container[str]
                 quoted = not short and eq and got[:1] in ("'", '"') and got[-1:] == got[:1]
                 got = (got[1:-1] if quoted else got) == "true"
             if name in known:
-                sets.append((name, got, said))
+                sets.append((name, got, said, range(start, i)))
     return sets, positionals, unread
 
 
@@ -597,8 +598,8 @@ def gemini_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
         shown = ", ".join(f"`{gemini_shown(w)}`" for w in dict.fromkeys(unread + unread_too))
         return (f"carries {shown}, which the driver does not read as gemini-cli does, so it "
                 "cannot tell whether gemini-cli starts its sandbox")
-    first = {name: (value, said) for name, value, said in first_sets}
-    last = {name: (value, said) for name, value, said in sets}
+    first = {name: (value, said) for name, value, said, _at in first_sets}
+    last = {name: (value, said) for name, value, said, _at in sets}
     own = [last[n][1] for n in _GEMINI_OWN if last.get(n, (False,))[0] is True]
     if first.get("help", (False,))[0] is True:   # the first parse then runs no command at all
         own.append(first["help"][1])
@@ -621,6 +622,80 @@ def gemini_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
         why.append(f"carries {', '.join(f'`{gemini_shown(w)}`' for w in dict.fromkeys(own))}, "
                    "with which gemini-cli runs a command of its own and starts no sandbox")
     return "; ".join(why)
+
+
+# ----------------------------------------------------------------------------
+# The directories a gemini Do builder's argv grants it (#1099), read as gemini-cli v0.73.0 reads
+# them, with the yargs 17.7.2 and yargs-parser 21.1.1 it pins. `--include-directories` is
+# `type: 'array'`, `string: true`, `nargs: 1`, coerced by `coerceCommaSeparated`
+# (packages/cli/src/config/config.ts:469-476, :124-134). yargs-parser collects every value it is
+# given, by any spelling (`=`, the camel-case `--includeDirectories`), and takes one pair of
+# quotes off a value after `=` only (`eatArray`: `processValue(key, argAfterEqualSign, true)`).
+# `coerceCommaSeparated` runs once over all of them: it splits each value at `,`, trims each
+# element as JavaScript trims and drops the empty ones, unless the one value given is empty,
+# which it keeps. Each element then goes through `resolvePath` (config.ts:717-720,
+# packages/cli/src/utils/resolvePath.ts:10-26).
+# ----------------------------------------------------------------------------
+#: The prefix `resolvePath` expands to the home directory, matched in any case.
+_GEMINI_USERPROFILE = "%userprofile%"
+
+
+def gemini_include_dirs(argv: list[str] | tuple[str, ...], own: range = range(0)
+                        ) -> tuple[list[tuple[str, str | None]], str]:
+    """What ``argv`` (``gemini`` and its words) grants gemini-cli with
+    ``--include-directories``, by any spelling of :data:`_GEMINI_NAMES`: each element as
+    ``(the word or words that gave it, the element)``, in order; and the word that moves
+    gemini-cli's cwd before it resolves a relative one, or ``""``. That word is ``--worktree``
+    / ``-w``, with any value: ``setupWorktree`` calls ``process.chdir``
+    (packages/cli/src/gemini.tsx:499-508, packages/cli/src/utils/worktreeSetup.ts:69) before
+    ``loadCliConfig`` reads the cwd.
+
+    Each value is read as yargs-parser collects it: one after ``=`` loses one pair of quotes
+    around it, and a lone quote stays (``stripQuotes``: ``val.substring(1, val.length - 1)``).
+    The values are then coerced as ``coerceCommaSeparated`` coerces them. ``None`` stands for
+    a value that is no string (``--no-include-directories``). An option given no value gives
+    none here: :func:`gemini_argv_unconfined` reads it as unread.
+
+    ``own`` is where the driver's own grants stand in ``argv``. A value that only words there
+    give is left out. A value that any other word gives is read, whatever directory it names.
+    So where gemini-cli takes none of the driver's words for an option, after an operator's
+    ``--``, nothing is left out. The coercion runs over every value gemini-cli is given, the
+    driver's included, so a lone empty value is kept as ``""`` only when it is the one value
+    there."""
+    sets, _query, _unread = _gemini_parse([str(w) for w in argv][1:], _GEMINI_OPTIONS)
+    given: list[tuple[str, object, bool]] = []
+    for name, value, said, at in sets:
+        if name != "include-directories":
+            continue
+        if (isinstance(value, str) and len(at) == 1 and len(value) > 1
+                and value[0] in "'\"" and value[-1] == value[0]):
+            value = value[1:-1]   # one word: the value came after its `=`
+        # `at` counts the words after `gemini`, and `own` counts `gemini` as well.
+        given.append((said, value, own.start <= at.start + 1 and at.stop + 1 <= own.stop))
+    moved = next((said for name, _value, said, _at in sets if name == "worktree"), "")
+    if [value for _said, value, _mine in given] == [""]:
+        return [(said, "") for said, _value, mine in given if not mine], moved
+    return [(said, e) for said, value, mine in given if not mine
+            for e in ([s.strip(_JS_TRIM) for s in value.split(",") if s.strip(_JS_TRIM)]
+                      if isinstance(value, str) else [None])], moved
+
+
+def gemini_resolve_path(value: str, home: str) -> str:
+    """``value`` as gemini-cli v0.73.0's ``resolvePath`` returns it on a POSIX host
+    (packages/cli/src/utils/resolvePath.ts:10-26). A ``%userprofile%`` prefix, in any case and
+    on any platform (``:15``), becomes ``home``. So do ``~`` and a ``~/`` prefix (``:17-19``).
+    Then the path is normalised by POSIX rules (``path.posix.normalize``, ``:24-25``). Empty
+    stays empty, and relative stays relative: the caller resolves it against gemini-cli's cwd.
+    A ``~\\`` prefix and Windows rules apply on Windows only (``:20``, ``:24``), where the
+    driver reads no value."""
+    if not value:
+        return ""
+    expanded = value
+    if value.lower().startswith(_GEMINI_USERPROFILE):
+        expanded = home + value[len(_GEMINI_USERPROFILE):]
+    elif value == "~" or value.startswith("~/"):
+        expanded = home + value[1:]
+    return posixpath.normpath(expanded)
 
 
 def strip_frontmatter(text: str) -> str:

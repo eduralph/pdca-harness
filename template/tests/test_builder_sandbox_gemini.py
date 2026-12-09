@@ -239,7 +239,7 @@ ON = (CONFINED, ["gemini", "--sandbox"], ["gemini", "--sandbox=true"], ["gemini"
 #: gemini-cli v0.73.0 starts its sandbox with each.
 VALUES = (["gemini", "-s", "--prompt", "models"], ["gemini", "-s", "-p", "mcp"],
           ["gemini", "-s", "--model=hooks", "-o", "json"], ["gemini", "-sm", "gemma"],
-          ["gemini", "-s", "--include-directories", "skills"], ["gemini", "-s", "models"],
+          ["gemini", "-s", "--allowed-tools", "skills"], ["gemini", "-s", "models"],
           ["gemini", "--sandbox", "extensions", "list"])
 #: Argvs that leave it off: no sandbox-on, an explicit off, or an off after an on. A one-letter
 #: option that takes a value takes a `--` too, so the `--no-sandbox` after it is read.
