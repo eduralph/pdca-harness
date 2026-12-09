@@ -7,7 +7,7 @@ into the base after the cut was held (#655), and the only way out was to delete 
 origin. Now the carry's fold merges ``origin/main`` into a line it continues, as its LAST
 merge — after every bundle is merged and judged on the line as found, before the one push —
 with one signed-off merge commit, so the push stays a fast-forward. It keeps that merge only
-when it is clean and removes no work from the line (``integrate._undone_paths``). Otherwise
+when it is clean and loses none of the work folded onto the line (#894). Otherwise
 it undoes it, pushes what it pushed before #893, and, once that push succeeded, prints ONE
 ``integrate: refresh dropped — `` line with the cause and the step. The in-run wave folds,
 a fresh line and a run with no carry never take the base in.
@@ -335,12 +335,14 @@ class ContinuedLineRefresh(unittest.TestCase):
         self.assertIn("carried issue_W", self.err)
         self.assertEqual(self.fx._show(self._built_on("D"), "w.txt"), "w\n")
 
-    def test_a_removal_no_bundle_is_named_for_gets_the_same_step(self):
+    def test_a_removal_of_a_fast_forwarded_bundles_work_names_it_and_gets_the_same_step(self):
         # (iii-b) Main moved to W's own commit, then reverted it: W's commit is on main's
-        # first-parent chain, so no bundle is named. Deleting the line is not called safe.
+        # first-parent chain, but W's own first-parent commits down to the point its branch
+        # was recorded cut from are folded work (#894), so W is named. Deleting the line is
+        # not called safe.
         old, d = self._w_reverted_on_main(fast_forward=True)
         self._run([d], ["W", "D"])
-        said = self._dropped("would remove folded work", "w.txt (last changed by",
+        said = self._dropped("would remove issue_W's work", "w.txt (issue_W)",
                              *self._removal_step())
         for wrong in ("loses no", "no bundle's work", "came onto the line from"):
             self.assertNotIn(wrong, said)
