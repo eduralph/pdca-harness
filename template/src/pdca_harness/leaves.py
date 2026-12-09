@@ -211,8 +211,18 @@ def _spawn_argv(cfg: Config | None, leaf: LeafConfig, profile: families.FamilyPr
     separator. A memory bound's wrapper goes in front of it, the seed after it. The one
     composition, for the spawn and for the codex and gemini builders' screens of what they
     spawn (#1031, #1098), so the two cannot read different argvs."""
+    return _spawn_argv_at(cfg, leaf, profile, extra_argv=extra_argv, stream_json=stream_json)[0]
+
+
+def _spawn_argv_at(cfg: Config | None, leaf: LeafConfig, profile: families.FamilyProfile, *,
+                   extra_argv: list[str] | None = None, stream_json: bool = False
+                   ) -> tuple[list[str], range]:
+    """:func:`_spawn_argv`'s argv, and where the caller's ``extra_argv`` stands in it. The
+    gemini builder's screen knows the driver's own grants by that place (#1099), which this
+    one composition gives, so the screen cannot look for them anywhere they are not spawned."""
     argv = list(leaf.argv) + _role_argv(cfg, leaf, profile)
     argv += _mapped_argv(leaf, profile, argv)
+    at = range(len(argv), len(argv) + len(extra_argv or []))
     argv += list(extra_argv or [])
     if _stream_on(leaf, profile, stream_json):
         argv += list(profile.stream_argv)
@@ -224,7 +234,7 @@ def _spawn_argv(cfg: Config | None, leaf: LeafConfig, profile: families.FamilyPr
         # `--` everything is positional). Families without a verified separator keep the
         # bare-positional spawn, byte-identical.
         argv.append(profile.seed_separator)
-    return argv
+    return argv, at
 
 
 def _stream_on(leaf: LeafConfig, profile: families.FamilyProfile, stream_json: bool) -> bool:
@@ -5735,7 +5745,8 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
       directory (``env``), and the argv it is spawned with is read for its confinement.
     * gemini: in the tree it edits (#136, #1029), granted its bundle and its output directory
       (#230); the argv it is spawned with is read for its sandbox switch, and under one that
-      switches it on, ``env`` holds that sandbox on (#1098, :func:`_gemini_launch`).
+      switches it on, ``env`` holds that sandbox on (#1098, :func:`_gemini_launch`), and the
+      argv is read for a directory it grants beyond those two (#1099).
     * any other family: in the tree it edits (#136, #1029), as before; one with a grounding
       flag is granted its output directory beside the bundle (#230)."""
     if _claude_builder(profile):
@@ -5921,14 +5932,99 @@ def _gemini_launch(d: Path, cfg: Config, builder: LeafConfig,
     (:func:`_gemini_sandbox_env`), which gemini-cli v0.73.0 reads over its argv: a non-empty
     ``SANDBOX`` starts no sandbox at all (packages/cli/src/gemini.tsx,
     packages/cli/src/config/sandboxConfig.ts), and ``GEMINI_SANDBOX`` overrides ``-s`` in a
-    gemini-cli that does not set it itself (packages/cli/src/config/config.ts:680-682)."""
+    gemini-cli that does not set it itself (packages/cli/src/config/config.ts:680-682). Under
+    that sandbox, a directory the argv grants beyond the bundle and ``staging`` widens it, and
+    the Do says it ran unconfined (#1099, :func:`_gemini_widened`). The sandbox is held on all
+    the same."""
     flag = profile.grounding_flag
     extra = [flag, str(d), flag, str(staging)] if flag else []
-    spawned = _spawn_argv(cfg, builder, profile, extra_argv=extra, stream_json=_BUILDER_STREAM)
+    spawned, own = _spawn_argv_at(cfg, builder, profile, extra_argv=extra,
+                                  stream_json=_BUILDER_STREAM)
     why = families.gemini_argv_unconfined(spawned)
     if why:
         return _Launch(edit_root, extra, f"the gemini builder's argv {why}", profile)
-    return _Launch(edit_root, extra, "", profile, drop_env=_gemini_sandbox_env(env))
+    wide = _gemini_widened(d, spawned, own, staging, edit_root, env)
+    return _Launch(edit_root, extra, f"the gemini builder's argv {wide}" if wide else "",
+                   profile, drop_env=_gemini_sandbox_env(env))
+
+
+def _windows_like(effective: dict) -> bool:
+    """Whether the environment ``effective`` a builder starts with is a Windows-like host's, as
+    :func:`_publisher_gits` knows one: ``os.name`` is ``"nt"``, or it carries a ``PATHEXT``
+    (Windows always sets one, and a Cygwin or MSYS2 Python, which calls itself POSIX but
+    launches a Windows binary, keeps it)."""
+    return os.name == "nt" or bool(effective.get("PATHEXT"))
+
+
+def _gemini_widened(d: Path, spawned: list[str], own: range, staging: Path,
+                    edit_root: Path, env: dict) -> str:
+    """What the gemini builder's argv ``spawned`` grants it beyond this Do (#1099), or ``""``.
+
+    Each ``--include-directories`` element is read as gemini-cli v0.73.0 reads it
+    (:func:`families.gemini_include_dirs`). ``own`` is where the driver's own grants stand in
+    ``spawned``: a value only those words give never counts, and a value any other word gives
+    counts, even one that names the bundle as they do. Each element is expanded by
+    ``resolvePath`` (:func:`families.gemini_resolve_path`) against gemini-cli's home directory:
+    ``GEMINI_CLI_HOME`` when the environment it starts with sets one, else ``$HOME``, as Node's
+    ``os.homedir`` reads it (``homedir``, packages/core/src/utils/paths.ts:22-28). A relative
+    one is resolved against its cwd ``edit_root`` (``path.resolve(this.targetDir,
+    directory)``, packages/core/src/utils/workspaceContext.ts:137-150). Each is then taken at
+    its real path, as its workspace takes it. It is this Do's only when it is the bundle ``d``
+    or ``staging``, or lies inside one (their real paths). Anything else, an ancestor of
+    either included, widens the sandbox.
+
+    What the driver cannot place counts against confinement:
+
+    * a value that is no string, or one that starts with ``-``;
+    * any value on a Windows-like host (:func:`_windows_like`). gemini-cli resolves it by
+      Windows rules there (a ``~\\`` prefix, drives, a rooted path with no drive), which have
+      no run behind them here;
+    * a relative one where ``--worktree`` moves gemini-cli's cwd;
+    * one whose path holds a ``%``, as gemini-cli URI-decodes the path before it takes the
+      real path (``resolveToRealPath``, paths.ts:502-518)."""
+    effective = {**os.environ, **env}
+    windows = _windows_like(effective)
+    home = effective.get("GEMINI_CLI_HOME") or (
+        effective["HOME"] if "HOME" in effective else os.path.expanduser("~"))
+    given, moved = families.gemini_include_dirs(spawned, own)
+    grants = [Path(os.path.realpath(p)) for p in (d, staging)]
+    cwd = os.path.realpath(edit_root)
+    why: list[str] = []
+    for said, value in given:
+        shown = f"`{families.gemini_shown(said)}`"
+        if value is None:
+            why.append(f"carries {shown}, which the driver cannot read as a directory")
+            continue
+        if value.startswith("-"):
+            why.append(f"grants {shown}, whose `{families.gemini_shown(value)}` starts with "
+                       "`-`, which the driver does not place")
+            continue
+        if windows:
+            why.append(f"grants {shown}, which gemini-cli resolves by Windows rules on this "
+                       "Windows-like host, where the driver places no value")
+            continue
+        path = families.gemini_resolve_path(value, home)
+        if not os.path.isabs(path):
+            if moved:
+                why.append(f"grants {shown}, which is relative, and "
+                           f"`{families.gemini_shown(moved)}` moves gemini-cli's cwd, so the "
+                           "driver does not place it")
+                continue
+            path = os.path.normpath(os.path.join(cwd, path))
+        if "%" in path:
+            why.append(f"grants {shown}, whose path {json.dumps(path)} holds a `%`, which "
+                       "gemini-cli URI-decodes before it takes the real path, so the driver "
+                       "does not place it")
+            continue
+        try:
+            real = Path(os.path.realpath(path))
+        except (OSError, ValueError):
+            why.append(f"grants {shown}, whose real path the driver cannot read")
+            continue
+        if not any(real == g or real.is_relative_to(g) for g in grants):
+            why.append(f"grants {shown}, which reaches {json.dumps(str(real))}, beyond this "
+                       "Do's bundle and output directory")
+    return "; ".join(dict.fromkeys(why))
 
 
 def _gemini_sandbox_env(env: dict) -> tuple[str, ...]:
@@ -5957,7 +6053,7 @@ def _gemini_sandbox_env(env: dict) -> tuple[str, ...]:
     reading on a POSIX host by a Windows ``PATHEXT``; the ``os.name == "nt"`` branch has no
     native Windows run behind it."""
     effective = {**os.environ, **env}
-    any_case = os.name == "nt" or bool(effective.get("PATHEXT"))
+    any_case = _windows_like(effective)
     drop: list[str] = []
 
     def held(key: str) -> list[str]:
