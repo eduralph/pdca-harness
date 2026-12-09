@@ -131,13 +131,13 @@ class DoBuildConfinement(unittest.TestCase):
                           "--strict-mcp-config", "--settings", f"{out}/.claude/settings.json",
                           "--agents", f"{out}/.claude/agents.json", "--agent", "builder"])
 
-    def test_codex_family_gets_the_bundle_dir_as_a_writable_root(self) -> None:
-        # #230: a sandboxing builder (codex `--sandbox workspace-write`) runs *in* the worktree
-        # (cwd), but must also read brief.md + write patch.diff / build-notes.md / the test in
-        # the BUNDLE dir, which is outside that cwd. do_build must grant the bundle dir as an
-        # extra writable root via the family's grounding flag, else the Do beat can't produce
-        # its artifacts. #976: the builder now writes them into an output directory of its
-        # own, which is granted IN ADDITION (the bundle grant stays until #977).
+    def test_codex_family_gets_its_output_dir_not_the_bundle_as_a_writable_root(self) -> None:
+        # #1031 supersedes #230 for codex: a sandboxing builder (codex `--sandbox
+        # workspace-write`) runs *in* the worktree (cwd) and writes its outputs into an output
+        # directory of its own (#976), granted via the family's grounding flag. The bundle dir
+        # is no longer granted: `workspace-write` restricts writes, not reads, so codex still
+        # reads brief.md there. Beside the output dir it is granted what a commit writes of the
+        # lane's git dirs, and the temp roots are taken out of its sandbox.
         captured: dict = {}
 
         def fake_invoke(leaf, workdir, prompt, **kw):
@@ -160,10 +160,18 @@ class DoBuildConfinement(unittest.TestCase):
         wt = self.tmp / "checkout.pdca-wt"
         self.assertEqual(captured["workdir"], wt)                        # cwd confined (#136)
         extra = captured["extra_argv"]
-        self.assertEqual(extra[:2], ["--add-dir", str(d)])               # bundle dir writable
-        out = captured["env"].get("PDCA_DO_OUTPUT", "")                  # …and its output dir
+        out = captured["env"].get("PDCA_DO_OUTPUT", "")                  # its output dir
         self.assertTrue(out, "the codex builder was given no output directory")
-        self.assertEqual(extra[2:], ["--add-dir", out])
+        self.assertEqual(extra[:2], ["--add-dir", out])
+        self.assertNotIn(str(d), extra)                                  # no bundle grant
+        lane = sp.run(["git", "-C", str(wt), "rev-parse", "--absolute-git-dir"],
+                      capture_output=True, text=True, check=True).stdout.strip()
+        common = (self.primary / ".git").resolve()
+        self.assertEqual(extra[2:], ["--add-dir", str(Path(lane).resolve()),
+                                     "--add-dir", str(common / "objects"),
+                                     "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                                     "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"])
+        self.assertEqual(captured["env"].get("TMPDIR"), str(Path(out) / "tmp"))
         self.assertFalse(Path(out).resolve().is_relative_to(d.resolve()))
         self.assertFalse(Path(out).resolve().is_relative_to(wt.resolve()))
 

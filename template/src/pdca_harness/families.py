@@ -21,6 +21,8 @@ control flow (the determinism contract, docs 01).
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 from dataclasses import dataclass, fields, replace
 
@@ -87,6 +89,19 @@ class FamilyProfile:
     # [name]` is the one that bit) can swallow the seed as its value. "" ⇒ unverified
     # for this family: the spawn keeps the bare seed positional it always had.
     seed_separator: str = ""
+    # Flags that take the system temp dirs out of the CLI's own write sandbox (#1031): codex's
+    # `workspace-write` opens `/tmp` and `$TMPDIR` as writable roots by default, and either can
+    # hold another lane's output directory or an instance's bundles. A codex Do builder is
+    # launched with them, and with `TMPDIR` set to a directory inside its output directory;
+    # its argv reads as confined only with both in it (:func:`codex_argv_unconfined`). Empty ⇒
+    # none. An override must be a list of strings (:func:`resolve`).
+    temp_roots_off_argv: tuple[str, ...] = ()
+
+
+#: The profile keys whose ``[families.*]`` override is checked by :func:`resolve` (#1031): each
+#: must be a list of strings. A bare string would otherwise be split into its characters. The
+#: keys that were there before are passed through as they always were.
+_STRING_LISTS = frozenset({"temp_roots_off_argv"})
 
 
 BUILTIN: dict[str, FamilyProfile] = {
@@ -119,8 +134,12 @@ BUILTIN: dict[str, FamilyProfile] = {
         effort_argv=("-c", "model_reasoning_effort={effort}"),
         # Opens workspace-write's socket/network layer — the ONLY way a codex leaf reaches the
         # docker socket (its denial is seccomp, not filesystem) or api.github.com. The
-        # filesystem stays confined. Verified on codex-cli 0.142.3 (#291).
+        # filesystem stays confined. Verified on codex-cli 0.172.0 (#291, #1031).
         network_argv=("-c", "sandbox_workspace_write.network_access=true"),
+        # Without these, a `workspace-write` command could write under `/tmp` outside its
+        # cwd; with them it is refused (codex-cli 0.172.0, `codex sandbox`, #1031).
+        temp_roots_off_argv=("-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"),
     ),
     "gemini": FamilyProfile(
         name="gemini",
@@ -143,7 +162,8 @@ def resolve(name: str, overrides: dict[str, dict] | None = None) -> FamilyProfil
     Resolution: start from the built-in for ``name`` (or the ``generic`` built-in
     for an unknown/empty name — noted once on stderr so a typo'd family is visible
     but never fatal), then apply the instance's override table for that name, if
-    any. Unknown override keys are ignored (forward compatibility)."""
+    any. Unknown override keys are ignored (forward compatibility). An override of a key in
+    :data:`_STRING_LISTS` that is not a list of strings raises ``ValueError`` (#1031)."""
     key = (name or "").strip().lower()
     base = BUILTIN.get(key)
     table = (overrides or {}).get(key, {})
@@ -161,8 +181,236 @@ def resolve(name: str, overrides: dict[str, dict] | None = None) -> FamilyProfil
     for k, v in table.items():
         if k not in known or k == "name":
             continue
+        if k in _STRING_LISTS and not (isinstance(v, list)
+                                       and all(isinstance(w, str) for w in v)):
+            got = (f"list holding {next(type(w).__name__ for w in v if not isinstance(w, str))}"
+                   if isinstance(v, list) else type(v).__name__)
+            raise ValueError(f"families: [families.{key}] {k} must be a list of strings, "
+                             f"got {got}")
         kwargs[k] = tuple(v) if isinstance(v, list) else v
     return replace(base, **kwargs)
+
+
+# ----------------------------------------------------------------------------
+# The codex Do builder's confinement, read from the argv it is launched with (#1031). Every
+# option below is from `codex exec --help` of codex-cli 0.172.0; `--yolo` is the one hidden
+# alias found by probing (`codex exec <alias> --help`), and clap infers no long-option prefix.
+# ----------------------------------------------------------------------------
+#: Short option → its long name. A short option of these takes a value but ``-h`` / ``-V``.
+_CODEX_SHORT = {"c": "--config", "i": "--image", "m": "--model", "p": "--profile",
+                "s": "--sandbox", "C": "--cd", "o": "--output-last-message",
+                "h": "--help", "V": "--version"}
+#: Long options that take a value: the word after one is that value (``--opt=v`` too).
+_CODEX_VALUED = frozenset({
+    "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--image",
+    "--model", "--local-provider", "--profile", "--sandbox", "--cd", "--add-dir",
+    "--thread-source", "--cyber-access-program", "--output-schema", "--color",
+    "--output-last-message"})
+#: The sandbox modes that confine: every other value (``danger-full-access``) does not.
+_CODEX_CONFINED_MODES = frozenset({"workspace-write", "read-only"})
+#: Options that switch codex's sandbox off or widen what it may do, each with why.
+_CODEX_OFF = {
+    "--dangerously-bypass-approvals-and-sandbox": "runs every command with no sandbox",
+    "--yolo": "runs every command with no sandbox (the hidden alias of "
+              "--dangerously-bypass-approvals-and-sandbox)",
+    "--trust": "saves trust for the project, MCP commands outside the sandbox included",
+    "--dangerously-bypass-hook-trust": "runs hooks without persisted hook trust",
+    "--profile": "layers a config file of its own, which can set any sandbox",
+    "--output-last-message": "writes a file wherever it names, outside the sandbox",
+    "--remote": "runs commands under another server's policy",
+    "--worktree": "moves the working root to a worktree the driver did not name",
+}
+#: Options whose value is a directory codex may then write (``--cd`` moves its working root).
+CODEX_DIR_OPTIONS = ("--add-dir", "--cd")
+#: The temp-root keys a confined argv sets ``true`` (:attr:`FamilyProfile.temp_roots_off_argv`).
+_CODEX_TEMP_KEYS = ("sandbox_workspace_write.exclude_slash_tmp",
+                    "sandbox_workspace_write.exclude_tmpdir_env_var")
+#: A config key under the sandbox that leaves what it may write as it is.
+_CODEX_SANDBOX_OK = frozenset({"sandbox_workspace_write.network_access"})
+#: What marks any other config key as one that can switch the sandbox off or widen it.
+_CODEX_SANDBOX_WORDS = ("sandbox", "permission")
+#: The blanks codex strips around a ``-c`` override's key and value (Rust's ``str::trim``),
+#: only the ASCII ones: a key read here as codex reads it must be one codex reads so too.
+_CODEX_BLANKS = " \t\n\r\x0b\x0c"
+_TOML_ESCAPE = re.compile(r"\\U([0-9A-Fa-f]{8})")
+
+
+def codex_options(argv: list[str] | tuple[str, ...]) -> list[tuple[str, str | None]]:
+    """``argv`` as codex's parser (clap) reads it: each option by its long name, with its
+    value or ``None``, in order. ``--opt v``, ``--opt=v``, ``-o v``, ``-o=v``, ``-ov``; a run of
+    short options (``-hV``) is each of them, up to one that takes a value, which takes the rest.
+    A word that is no option (a positional) is skipped; a valued option followed by an option
+    (or by nothing) has no value, so the option after it is still read. ``--`` is returned as
+    ``("--", <the words after it, joined by blanks>)`` and ends the reading: what follows it
+    is positional."""
+    out: list[tuple[str, str | None]] = []
+    words = [str(w) for w in argv]
+    i = 0
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w == "--":
+            out.append(("--", " ".join(words[i:])))
+            break
+        if w.startswith("--"):
+            name, eq, value = w.partition("=")
+            if not eq and name in _CODEX_VALUED and i < len(words) and \
+                    not words[i].startswith("-"):
+                value, eq, i = words[i], "=", i + 1
+            out.append((name, value if eq else None))
+            continue
+        if not w.startswith("-") or w == "-":
+            continue
+        for j in range(1, len(w)):
+            name = _CODEX_SHORT.get(w[j], f"-{w[j]}")
+            if name in _CODEX_VALUED:
+                value: str | None = w[j + 1:].removeprefix("=") if j + 1 < len(w) else None
+                if value is None and i < len(words) and not words[i].startswith("-"):
+                    value, i = words[i], i + 1
+                out.append((name, value))
+                break
+            out.append((name, None))
+    return out
+
+
+def _unquoted(text: str) -> str:
+    """A TOML key segment or value as it reads unquoted: a basic string (``"…"``) with its
+    escapes read, a literal string (``'…'``) as written, anything else stripped of blanks."""
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] == "'":
+        return s[1:-1]
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        inner = _TOML_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), s[1:-1])
+        try:
+            return json.loads(f'"{inner}"')
+        except ValueError:
+            return s[1:-1]
+    return s
+
+
+def _split_outside_quotes(text: str, sep: str, once: bool) -> list[str]:
+    """``text`` split at ``sep`` where it lies outside a quoted string (once: at the first)."""
+    parts, cur, quote, i = [], [], "", 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            cur.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(text):
+                cur.append(text[i + 1])
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+            cur.append(c)
+        elif c == sep and not (once and parts):
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    return [*parts, "".join(cur)]
+
+
+def codex_config_pair(text: str) -> tuple[str, str]:
+    """A ``-c`` override ``key=value`` as ``(key, value)``: the key a dotted path with each
+    segment unquoted and the blanks around ``=`` and ``.`` dropped (``"sandbox_mode"`` and
+    `` sandbox_mode `` are ``sandbox_mode``), the value unquoted. No ``=``: the value is ``""``.
+    Broader than codex reads a key (:func:`codex_config_as_read`): a key that reads as one here
+    is screened as that key, so it can only make the screen stricter."""
+    head = _split_outside_quotes(text, "=", once=True)
+    key = ".".join(_unquoted(seg) for seg in _split_outside_quotes(head[0], ".", once=False))
+    return key, _unquoted(head[1]) if len(head) > 1 else ""
+
+
+def codex_config_as_read(text: str) -> tuple[str, str]:
+    """A ``-c`` override ``key=value`` as codex reads it: split at its first ``=``, the blanks
+    around each side dropped, and the key then compared as written — its quotes, its case and
+    the blanks around a ``.`` included. On codex-cli 0.172.0 ``"sandbox_mode"=…``,
+    ``SANDBOX_MODE=…`` and ``sandbox_workspace_write . exclude_tmpdir_env_var=…`` set nothing
+    codex reads, while `` sandbox_mode = …`` sets its sandbox mode (#1031). The value is
+    returned as written, for TOML to read."""
+    key, _eq, value = text.partition("=")
+    return key.strip(_CODEX_BLANKS), value.strip(_CODEX_BLANKS)
+
+
+def codex_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
+    """Why codex, launched with ``argv``, does not run confined, or ``""`` (#1031).
+
+    Confined: at least one sandbox-mode signal codex reads — ``-s`` / ``--sandbox`` in every
+    spelling, or ``-c sandbox_mode=…`` in every spelling of ``-c`` / ``--config``, its key as
+    codex reads it (:func:`codex_config_as_read`) — and EVERY sandbox-mode signal
+    ``workspace-write`` or ``read-only``, whatever their order or channel, a key that reads as
+    ``sandbox_mode`` only once TOML-normalised and case-folded (:func:`codex_config_pair`)
+    included; both temp-root keys (:data:`_CODEX_TEMP_KEYS`) set to ``true`` under the key codex
+    reads, and never set otherwise under any spelling; no option of :data:`_CODEX_OFF`; no
+    other config key under the sandbox or naming permissions (``default_permissions``,
+    ``sandbox_permissions``, ``sandbox_workspace_write`` whole or ``.writable_roots``) and no
+    ``profile`` key; and no ``--`` with words after it, which would then be no options (one that
+    ends the argv, an interactive seed's separator, cuts nothing off). So a key codex ignores is
+    never taken for confinement, and one that could be meant as a sandbox key still counts
+    against it. A directory granted by :data:`CODEX_DIR_OPTIONS` is the caller's to judge
+    (:func:`codex_dirs`). Read from argv alone: what codex's config file says (its
+    ``writable_roots``) is not seen."""
+    why: list[str] = []
+    modes: list[str] = []           # every sandbox-mode signal, however its key is spelled
+    read: list[str] = []            # …of them, those codex reads
+    ignored: list[str] = []         # keys that name a sandbox mode or temp root only normalised
+    temp: dict[str, list[str]] = {k: [] for k in _CODEX_TEMP_KEYS}
+    kept = dict.fromkeys(_CODEX_TEMP_KEYS, False)   # set to `true` under the key codex reads
+    for name, value in codex_options(argv):
+        if name == "--":
+            if value:   # an interactive seed's separator ends the argv: nothing is cut off
+                why.append("carries `--` before other words, after which the driver's own "
+                           "flags are no options")
+        elif name == "--sandbox":
+            modes.append(value or "")
+            read.append(value or "")
+        elif name in _CODEX_OFF:
+            why.append(f"carries `{name}`: it {_CODEX_OFF[name]}")
+        elif name == "--config":
+            key, val = codex_config_pair(value or "")
+            folded = key.casefold()
+            exact, raw = codex_config_as_read(value or "")
+            if folded == "sandbox_mode":
+                modes.append(val)
+                if exact == folded:
+                    read.append(val)
+                else:
+                    ignored.append(exact)
+            elif folded in temp:
+                temp[folded].append(val)
+                if exact != folded:
+                    ignored.append(exact)
+                elif raw == "true":
+                    kept[folded] = True
+            elif folded == "profile":
+                why.append(f"overrides `{key}`, which picks a config profile that can set any "
+                           "sandbox")
+            elif folded not in _CODEX_SANDBOX_OK and any(
+                    w in folded for w in _CODEX_SANDBOX_WORDS):
+                why.append(f"overrides `{key}`, which can switch the sandbox off or widen it")
+    if not read:
+        why.insert(0, "carries no sandbox mode codex reads (`-s` / `--sandbox`, or "
+                      "`-c sandbox_mode=`), so codex runs under whatever its config says")
+    for mode in dict.fromkeys(modes):
+        if mode not in _CODEX_CONFINED_MODES:
+            why.append(f"sets the sandbox mode to {json.dumps(mode)}, and only workspace-write "
+                       "or read-only confine it")
+    for key, vals in temp.items():
+        if not kept[key] or any(v != "true" for v in vals):
+            why.append(f"does not keep `{key}=true` as codex reads it, so the system temp dirs "
+                       "stay writable")
+    if why and ignored:
+        why.append(f"codex ignores {', '.join(f'`{k}`' for k in dict.fromkeys(ignored))}: it "
+                   "reads a config key as written, quotes and case included")
+    return "; ".join(dict.fromkeys(why))
+
+
+def codex_dirs(argv: list[str] | tuple[str, ...]) -> list[tuple[str, str]]:
+    """Every ``(option, directory)`` that ``argv`` gives :data:`CODEX_DIR_OPTIONS`, as
+    written; an option given no value is not returned (codex refuses to start then)."""
+    return [(n, v) for n, v in codex_options(argv) if n in CODEX_DIR_OPTIONS and v]
 
 
 def strip_frontmatter(text: str) -> str:
