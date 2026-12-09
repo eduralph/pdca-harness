@@ -305,8 +305,10 @@ class TheBuilderGetsAnOutputDirectoryOfItsOwn(_Case):
         self.assertTrue(status and "patch.diff ✓" in status[0],
                         f"the heartbeat did not see the output directory: {status}")
 
-    # The grants (codex: bundle + output directory; claude: cwd = the output directory,
-    # worktree + what a commit writes of its git dirs) are checked in test_do_confine.py.
+    # The grants (claude: cwd = the output directory, worktree + what a commit writes of its
+    # git dirs; codex: output directory + what a commit writes of its git dirs, never the
+    # bundle, #1031) are checked in test_do_confine.py; codex's, and gemini's (bundle + output
+    # directory, #230), in test_builder_sandbox_codex.py.
 
     def test_the_builder_role_text_names_the_output_directory(self) -> None:
         body = next(TEMPLATE / "agents" / n for n in ("builder.md.jinja", "builder.md")

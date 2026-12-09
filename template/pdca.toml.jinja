@@ -525,10 +525,12 @@ agent = "builder"
 argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
 {% elif builder_family == "codex" -%}
 # `codex exec` edits the target source in the worktree (its cwd) and writes patch.diff /
-# the test / build-notes.md in the bundle dir; `--sandbox workspace-write` lets it run the
-# build+test unattended (verified: no approval prompt). The harness confines cwd to the
-# worktree (#136), grants the bundle dir as an extra writable root so those artifacts land
-# despite the sandbox (#230), and adds the `gh` STOP-shim.
+# the test / build-notes.md in its Do output directory ($PDCA_DO_OUTPUT, #976);
+# `--sandbox workspace-write` lets it run the build+test unattended (verified: no approval
+# prompt). The harness confines cwd to the worktree (#136), grants that output directory and
+# the lane's git dirs (never the bundle, which it still reads: #1031), takes the temp roots
+# out of its sandbox, and adds the `gh` STOP-shim. Each Do reads this argv as spawned, and
+# says when it does not run confined.
 argv = ["codex", "exec", "--sandbox", "workspace-write"]
 {% else -%}
 argv = []
@@ -767,6 +769,11 @@ argv = []
 # native_guard = false                       # true ⇒ skip the driver's gh PATH shim, except
 #                                            # for a cwd_discovery Do builder, whose own hook
 #                                            # is not found from its output dir
+# temp_roots_off_argv = []                   # flags taking /tmp and $TMPDIR out of the CLI's
+#                                            # own sandbox; a list of strings (#1031). codex
+#                                            # ships the two sandbox_workspace_write.exclude_*
+#                                            # = true overrides; a codex Do builder's argv,
+#                                            # these included, is read for its confinement
 #
 # Any leaf may also carry, mapped through its family's profile (explicit argv wins):
 #   agent  = "reviewer"   # role prompt: canonical body is agents/<name>.md. Claude passes

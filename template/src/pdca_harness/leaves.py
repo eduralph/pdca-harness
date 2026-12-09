@@ -140,9 +140,7 @@ def _role_injection(
     if not leaf.agent or cfg is None:
         return [], ""
     if profile.role_injection == "flag":
-        if profile.agent_flag and profile.agent_flag not in leaf.argv:
-            return [profile.agent_flag, leaf.agent], ""
-        return [], ""
+        return _role_argv(cfg, leaf, profile), ""
     if profile.role_injection == "inline":
         # The role prompt's canonical, vendor-neutral source of truth is `agents/<name>.md`;
         # `.claude/agents/<name>.md` is Claude-only packaging (frontmatter + the same body)
@@ -176,6 +174,17 @@ def _role_injection(
     return [], ""
 
 
+def _role_argv(cfg: Config | None, leaf: LeafConfig,
+               profile: families.FamilyProfile) -> list[str]:
+    """The argv :func:`_role_injection` adds for the leaf's role: ``agent_flag <agent>`` for a
+    ``flag`` family, unless the leaf's argv already holds that flag; else nothing. Reads no
+    file, so the codex builder's screen composes it too (:func:`_spawn_argv`, #1031)."""
+    if (not leaf.agent or cfg is None or profile.role_injection != "flag"
+            or not profile.agent_flag or profile.agent_flag in leaf.argv):
+        return []
+    return [profile.agent_flag, leaf.agent]
+
+
 def _mapped_argv(leaf: LeafConfig, profile: families.FamilyProfile,
                  argv: list[str]) -> list[str]:
     """argv additions from the opt-in per-leaf ``model`` / ``effort`` keys, mapped
@@ -191,6 +200,39 @@ def _mapped_argv(leaf: LeafConfig, profile: families.FamilyProfile,
         if not any(probe in a for a in argv):
             extra += rendered
     return extra
+
+
+def _spawn_argv(cfg: Config | None, leaf: LeafConfig, profile: families.FamilyProfile, *,
+                extra_argv: list[str] | None = None, stream_json: bool = False) -> list[str]:
+    """The leaf's own command line as :func:`_invoke` spawns it, up to an interactive leaf's
+    seed, in order: its argv, its role argv (:func:`_role_argv`), the ``model`` / ``effort``
+    mapping (:func:`_mapped_argv`), the caller's ``extra_argv``, then the stream flags when it
+    runs on its stream (:func:`_stream_on`) or, for an interactive leaf, its family's seed
+    separator. A memory bound's wrapper goes in front of it, the seed after it. The one
+    composition, for the spawn and for the codex builder's screen of what it spawns (#1031),
+    so the two cannot read different argvs."""
+    argv = list(leaf.argv) + _role_argv(cfg, leaf, profile)
+    argv += _mapped_argv(leaf, profile, argv)
+    argv += list(extra_argv or [])
+    if _stream_on(leaf, profile, stream_json):
+        argv += list(profile.stream_argv)
+    if leaf.interactive and profile.seed_separator:
+        # End-of-options separator between the instance's argv and the seed (#396): bare, a
+        # trailing optional-value flag (claude's `--remote-control [name]`) eats the whole
+        # seed as its value — RC then fails to start and the REPL opens unseeded. The
+        # separator makes the #313 seed contract argv-independent (POSIX guideline 10: after
+        # `--` everything is positional). Families without a verified separator keep the
+        # bare-positional spawn, byte-identical.
+        argv.append(profile.seed_separator)
+    return argv
+
+
+def _stream_on(leaf: LeafConfig, profile: families.FamilyProfile, stream_json: bool) -> bool:
+    """Whether :func:`_invoke` runs ``leaf`` on its live tool-use stream: a headless leaf that
+    asked for it (``stream_json``), of a family with one in a format :mod:`progress` reads. An
+    interactive leaf keeps the terminal and runs stream-less."""
+    return (not leaf.interactive and stream_json and bool(profile.stream_argv)
+            and profile.stream_format in progress.STREAM_FORMATS)
 
 
 # A single argv string is bounded by the OS, and an oversized interactive SEED overflows it
@@ -769,16 +811,17 @@ def _invoke(
     given ⇒ both spawns are as before.
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
-    role_argv, prompt_prefix = _role_injection(cfg, leaf, profile)
-    argv = list(leaf.argv) + role_argv
-    argv += _mapped_argv(leaf, profile, argv)
-    argv += list(extra_argv or [])
+    prompt_prefix = _role_injection(cfg, leaf, profile)[1]
+    # The leaf's own command line, its stream flags included when it runs on its stream: one
+    # composition, which the codex builder's screen reads too (#1031).
+    argv = _spawn_argv(cfg, leaf, profile, extra_argv=extra_argv, stream_json=stream_json)
+    use_stream = _stream_on(leaf, profile, stream_json)
     # Confine the spawn to its configured memory bound (#420). One decision for BOTH
     # branches below — a bound that covered only the headless leaves would be a lie for
     # half of them. `[]` (unset, or a host that cannot enforce it) leaves argv untouched,
     # so the default spawn is byte-identical to before. Prepended here, ahead of the
-    # per-branch tails (the stream flags, the interactive seed): everything after the
-    # wrapper's `--` is the leaf's own command line, in its original order.
+    # interactive seed: everything after the wrapper's `--` is the leaf's own command line,
+    # in its original order.
     cap = _memory_cap_prefix(leaf, cfg)
     argv = cap + argv
     prompt = prompt_prefix + prompt
@@ -800,21 +843,16 @@ def _invoke(
         # limit (#313). `finally` so a non-zero exit or a raising spawn still cleans up;
         # a SIGKILLed session can still orphan one, which is why the name is gitignored.
         seed, spill = _seed_positional(prompt, workdir)
-        # End-of-options separator between the instance's argv and the seed (#396):
-        # bare, a trailing optional-value flag (claude's `--remote-control [name]`)
-        # eats the whole seed as its value — RC then fails to start and the REPL
-        # opens unseeded. The separator makes the #313 seed contract argv-independent
-        # (POSIX guideline 10: after `--` everything is positional). Families without
-        # a verified separator keep the bare-positional spawn, byte-identical.
-        sep = [profile.seed_separator] if profile.seed_separator else []
+        # argv already ends on the family's end-of-options separator, where it has one
+        # (#396, `_spawn_argv`): the seed goes right after it.
         try:
             if on_spawn is None:
-                subprocess.run(argv + sep + [seed], cwd=workdir, env=run_env)
+                subprocess.run(argv + [seed], cwd=workdir, env=run_env)
             else:
                 # `subprocess.run`, opened up so `on_spawn` is told once the child exists
                 # (#1052): the same wait, and the same kill if that wait is interrupted.
                 with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started), \
-                        subprocess.Popen(spawn + sep + [seed], cwd=workdir, env=run_env,
+                        subprocess.Popen(spawn + [seed], cwd=workdir, env=run_env,
                                          pass_fds=fds) as child:
                     ran = started() is not False   # False: the wrapper never ran the probe
                     try:
@@ -837,14 +875,11 @@ def _invoke(
     # by a variadic --allowedTools) and tick a heartbeat, since `claude -p` prints
     # nothing until it finishes (minutes) and would otherwise look hung.
     # progress.py's stream reader dispatches on the family's stream_format; a family
-    # declaring a format it doesn't recognize runs stream-less (heartbeat Tiers 1+2).
+    # declaring a format it doesn't recognize runs stream-less (heartbeat Tiers 1+2), and
+    # its argv carries no stream flags (`_spawn_argv`, above).
     # tee_stderr regardless: the stream path already tees, and a stream-LESS family
     # (generic, gemini) otherwise captures nothing at all, so its `*.error.log` reads
     # "(no output captured)" — a post-mortem artifact that explains nothing (#286 review).
-    use_stream = (stream_json and bool(profile.stream_argv)
-                  and profile.stream_format in progress.STREAM_FORMATS)
-    if use_stream:
-        argv += list(profile.stream_argv)
     # Observe the scope only when there IS one (`cap`): telemetry against an unwrapped
     # spawn would sample the cgroup the leaf shares with the harness — the whole
     # session's numbers attributed to one leaf, worse than no numbers.
@@ -2825,8 +2860,9 @@ class DoRefused(RuntimeError):
 class _RetryHalt(BaseException):
     """Raised by Do's prompt callback to stop the retry wrapper before it spawns attempt
     ``attempt``: the bundle could not be shown to read as it did at launch
-    (:meth:`_Hold.before_retry`, #920), or a claude builder's seed no longer reads back as the
-    driver wrote it (:func:`_seed_changed`, #1054). A ``BaseException``, so the wrapper's ``except
+    (:meth:`_Hold.before_retry`, #920), a claude builder's seed no longer reads back as the
+    driver wrote it (:func:`_seed_changed`, #1054), or a codex builder's ``TMPDIR`` could not be
+    made afresh (:func:`_fresh_builder_tmp`, #1031). A ``BaseException``, so the wrapper's ``except
     Exception`` neither records it as the builder's failure nor settles the record (its
     retry and settlement rules stay as they are for every caller); :func:`_do_build_command`
     turns it into the one refusal."""
@@ -4869,8 +4905,10 @@ class _Launch(NamedTuple):
     workdir: Path
     extra: list[str]
     unconfined: str                            # "" when a sandbox bounds it, else why none does
-    profile: families.FamilyProfile | None     # what it spawns on, when not its family's own
+    profile: families.FamilyProfile | None     # what it spawns on: claude's built-in, or the one
+                                               # a codex argv was read on (#1031); None: its own
     seed: _Seed | None = None                  # what the driver seeded in its output directory
+    tmp: Path | None = None                    # its TMPDIR, removed once it stops (#1031)
 
 
 def _claude_builder(profile: families.FamilyProfile) -> bool:
@@ -5159,13 +5197,26 @@ def _git_denies(links: _GitLinks | None) -> tuple[list[Path], list[Path]]:
     if lane is None:
         if os.path.lexists(common / "worktrees"):
             denied.append(common / "worktrees")
-        return [common], list(dict.fromkeys(denied))
+        return _git_writes(links), list(dict.fromkeys(denied))
     denied += [common / name for name in ("HEAD", "index") if os.path.lexists(common / name)]
     denied += [Path(e.path) for e in _worktree_entries(common) if not _same(Path(e.path), lane)]
     if links.gitfile is not None:
         denied.append(links.gitfile)
-    shared = [common / name for name in _GIT_SHARED if os.path.isdir(common / name)]
-    return [lane, *shared], list(dict.fromkeys(denied))
+    return _git_writes(links), list(dict.fromkeys(denied))
+
+
+def _git_writes(links: _GitLinks | None) -> list[Path]:
+    """What ``git add`` / ``git commit`` write in the git dirs of the tree the builder edits
+    (:func:`_git_denies`): for a lane its own git dir and, of the common dir, only
+    :data:`_GIT_SHARED`; with no lane, the common dir. Granted to a claude builder, beside its
+    denies, and to a codex one (#1031), whose sandbox takes no deny: what git there reads as a
+    repository's location and settings is checked once it stops either way (#1029)."""
+    if links is None:
+        return []
+    common, lane = links.common, links.lane
+    if lane is None:
+        return [common]
+    return [lane, *(common / name for name in _GIT_SHARED if os.path.isdir(common / name))]
 
 
 def _anchored_rule(rule: str, root: Path) -> list[str]:
@@ -5677,7 +5728,12 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
       unconfined, which its one line says with its family's name. A STOP hook of its own
       (``native_guard``) is not found from there: it gets the ``gh`` PATH shim in its place
       (:func:`_guard_left_behind`), and its line says that too.
-    * any other family: in the tree it edits (#136, #1029), as before."""
+    * codex: in the tree it edits (#136, #1029), granted its output directory and what a
+      commit writes of the tree's git dirs, never the bundle (#1031, :func:`_codex_launch`);
+      the temp roots are taken out of its sandbox, its ``TMPDIR`` is made in its output
+      directory (``env``), and the argv it is spawned with is read for its confinement.
+    * any other family: in the tree it edits (#136, #1029), as before; one with a grounding
+      flag (gemini) is granted its output directory beside the bundle (#230)."""
     if _claude_builder(profile):
         sandboxed = _builder_sandboxed(cfg, profile)
         gits, seeded = _seed_claude_builder(d, cfg, staging, edit_root, links,
@@ -5728,16 +5784,118 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
                            "from the instance root is not found from there, so it gets the "
                            "driver's `gh` PATH shim in that hook's place")
         return _Launch(staging, [flag, str(edit_root)] if flag else [], unconfined, None)
-    # Other command builders (codex, a local agentic CLI) have no cwd-walking agent machinery,
+    if profile.name == "codex":
+        return _codex_launch(d, cfg, builder, profile, staging, edit_root, links, env)
+    # Other command builders (gemini, a local agentic CLI) have no cwd-walking agent machinery,
     # so they are confined by running *in* the tree they edit (cwd): the worktree, or with no
     # worktree the target checkout — never the harness root, where nothing stops them writing
-    # a bundle (#136, #1029). But the builder must ALSO read brief.md in the BUNDLE dir, which
-    # is outside that cwd — and a sandboxing family (codex `--sandbox workspace-write`) can
-    # only write cwd + roots granted with its grounding flag. So the bundle dir stays an extra
-    # writable root (#230) beside the output directory; a family with no grounding flag
-    # (generic) is unsandboxed and reaches both anyway.
+    # a bundle (#136, #1029). A sandboxing family can only write cwd + roots granted with its
+    # grounding flag, so the bundle dir, where brief.md is, stays an extra root (#230) beside
+    # the output directory; a family with no grounding flag (generic) is unsandboxed and
+    # reaches both anyway. A codex builder no longer gets the bundle (#1031, above).
     return _Launch(edit_root, [flag, str(d), flag, str(staging)] if flag else [], unconfined,
                    None)
+
+
+#: Whether Do's builder asks :func:`_invoke` for its live tool-use stream: what its launch
+#: passes (:func:`_do_build_launch`) and what the codex screen composes, from one value (#1031).
+_BUILDER_STREAM = True
+#: The builder's ``TMPDIR`` under its output directory (#1031): no Do-owned name, so copy-in
+#: never takes it, made afresh before each retry or the retry is not spawned
+#: (:func:`_fresh_builder_tmp`), and removed once the builder stops (:func:`_drop_builder_tmp`).
+_BUILDER_TMP = "tmp"
+
+
+def _codex_launch(d: Path, cfg: Config, builder: LeafConfig,
+                  profile: families.FamilyProfile, staging: Path, edit_root: Path,
+                  links: _GitLinks | None, env: dict) -> _Launch:
+    """How a codex Do builder runs (#1031): in the tree it edits (#136, #1029), granted
+    (``--add-dir``) its output directory ``staging`` and what a commit writes of the tree's git
+    dirs (:func:`_git_writes`) — never the bundle: under ``workspace-write`` codex reads
+    everywhere and writes only cwd and those roots, so it still reads its brief. The temp
+    roots are taken out of its sandbox (``temp_roots_off_argv``) and its ``TMPDIR`` is
+    ``<staging>/tmp``, made here. Whether it runs confined is read from the argv it is
+    spawned with, composed by the one composition :func:`_invoke` spawns (:func:`_spawn_argv`)
+    from what the launch hands it — this ``extra`` argv, :data:`_BUILDER_STREAM` and this
+    ``profile``, which it spawns on (:func:`_codex_unconfined`)."""
+    flag = profile.grounding_flag
+    grants = [staging, *(g for g in _git_writes(links) if not _inside(g, edit_root))]
+    extra = [w for p in dict.fromkeys(grants) for w in (flag, str(p))] if flag else []
+    extra += profile.temp_roots_off_argv
+    tmp = staging / _BUILDER_TMP
+    tmp.mkdir()
+    env["TMPDIR"] = str(tmp)
+    spawned = _spawn_argv(cfg, builder, profile, extra_argv=extra, stream_json=_BUILDER_STREAM)
+    return _Launch(edit_root, extra, _codex_unconfined(d, cfg, spawned, staging, edit_root),
+                   profile, tmp=tmp)
+
+
+def _drop_builder_tmp(tmp: Path) -> None:
+    """Remove the builder's ``TMPDIR`` once it has stopped (#1031), never following a link the
+    builder left in its place. Never raises: what is left over keeps the output directory for
+    the report, as anything the builder left there does."""
+    with contextlib.suppress(Exception):
+        if os.path.islink(tmp) or not os.path.isdir(tmp):
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            return
+        shutil.rmtree(tmp)
+
+
+def _fresh_builder_tmp(tmp: Path) -> str:
+    """Make the codex builder's ``TMPDIR`` afresh for a retry (#1031): ``""`` once the one the
+    attempt before had is gone (:func:`_drop_builder_tmp`) and the directory made in its place
+    reads back as a directory, no link, with nothing in it; else why not. The attempt before
+    may have left files there, replaced it or removed it, and ``TMPDIR`` still names it. What
+    the driver cannot remove is never handed on: a retry would take that attempt's scratch for
+    its own, so it is not spawned (``prompt_for``). Never raises."""
+    _drop_builder_tmp(tmp)
+    where = json.dumps(str(tmp))
+    try:
+        if os.path.lexists(tmp):
+            if not stat.S_ISDIR(os.lstat(tmp).st_mode):
+                return f"{where} could not be removed, and is no directory"
+            return (f"{where} could not be removed: it still holds "
+                    f"{json.dumps(sorted(os.listdir(tmp))[:5])}")
+        tmp.mkdir()  # no `exist_ok`: what stands there now is not the driver's
+        if not stat.S_ISDIR(os.lstat(tmp).st_mode) or os.listdir(tmp):
+            return f"{where} does not read back as the empty directory the driver made"
+    except OSError as exc:
+        return f"{where} could not be made afresh ({json.dumps(str(exc))})"
+    return ""
+
+
+def _codex_unconfined(d: Path, cfg: Config, spawned: list[str], staging: Path,
+                      edit_root: Path) -> str:
+    """Why the codex builder runs unconfined, or ``""`` (#1031), read from ``spawned``: the
+    argv :func:`_invoke` spawns it with (:func:`_spawn_argv`) — its argv and role argv, the
+    ``model`` / ``effort`` mapping, the driver's grants and temp-root flags, then the stream
+    flags when it runs headless or its seed separator when it is interactive, any of them from
+    a ``[families.codex]`` override — by :func:`families.codex_argv_unconfined`. A directory it
+    hands ``--add-dir`` / ``-C`` / ``--cd`` (``~`` expanded), when relative, is read against
+    the cwd and against every working root a ``-C`` / ``--cd`` gives: it widens the sandbox
+    when it covers the instance root, the bundle root or this bundle, or lies inside one, or
+    does so for the Do output base anywhere but inside this Do's own output directory — the
+    driver's own grants read as any other. The reason names the family, as the "ran
+    unconfined" line must."""
+    why = [families.codex_argv_unconfined(spawned)]
+    given = [(o, os.path.expanduser(v)) for o, v in families.codex_dirs(spawned)]
+    bases = [edit_root, *(edit_root / v for o, v in given if o == "--cd")]
+    fixed = [("instance root", Path(cfg.root)), ("bundle root", Path(cfg.bundle_root)),
+             ("bundle", d)]
+    base = _output_base(cfg)
+    for option, value in given:
+        for p in ([Path(value)] if os.path.isabs(value) else [b / value for b in bases]):
+            hit = [f"the {label} {json.dumps(str(q))}" for label, q in fixed
+                   if _inside(p, q) or _inside(q, p)]
+            if not _inside(p, staging) and (_inside(p, base) or _inside(base, p)):
+                hit.append(f"the Do output base {json.dumps(str(base))} beyond this Do's own "
+                           "output directory")
+            if hit:
+                why.append(f"grants `{option} {value}`, which reaches {', '.join(hit)}")
+                break
+    found = "; ".join(w for w in why if w)
+    return f"the codex builder's argv {found}" if found else ""
 
 
 def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
@@ -5961,8 +6119,9 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     # directory exists.
     edit_root = _builder_edit_root(d, cfg, wt, target)
     # The builder's output directory (#976), fresh for this Do and shared by its retries. A
-    # claude builder (any cwd-discovery family) RUNS in it (#1054); every other family with a
-    # grounding flag is granted it beside the bundle (:func:`_builder_launch`, below).
+    # claude builder (any cwd-discovery family) RUNS in it (#1054); a codex builder is
+    # granted it, never the bundle (#1031), and every other family with a grounding flag is
+    # granted it beside the bundle (#230) (:func:`_builder_launch`, below).
     out = run["staging"] = _new_output_dir(d, cfg, wt)
     env = {"PDCA_WORKTREE": str(wt)} if wt else {}
     env[DO_OUTPUT_ENV] = str(out)
@@ -5989,7 +6148,9 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     # as it was at launch: what the attempts before it changed there is put back first and
     # what they planted is taken out, or the retry is not spawned (#920). `spent` counts
     # the attempts actually spawned (the wrapper asks for attempt N's prompt right before
-    # spawning it), which is what the failure report names — not the budget.
+    # spawning it), which is what the failure report names — not the budget. A codex
+    # builder's TMPDIR, in the output directory, is made afresh for each retry, or that
+    # retry is not spawned either (`prompt_for`, #1031).
     try:
         # The lane must be detached at launch (#1052), so a commit of the builder's there moves
         # the lane's own HEAD, never a branch every worktree shares — a lane made off a local
@@ -6067,6 +6228,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     lane = (wt, launched) if wt is not None and launched else None
     between: list[Path] = []  # what the check before a retry found (#1052)
     unseeded: list[str] = []  # …and in the seed (#1054)
+    unfresh: list[str] = []   # …and in a codex builder's TMPDIR (#1031)
 
     def prompt_for(attempt: int) -> str:
         nonlocal spent
@@ -6087,6 +6249,12 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # afresh at each spawn. A retry is not spawned on one that reads otherwise.
             if seed is not None and (why := _seed_changed(out, seed)):
                 unseeded[:] = [why]
+                raise _RetryHalt(attempt)
+            # A codex builder's TMPDIR, made afresh for the retry (#1031): the attempt before
+            # may have left it holding its own files, replaced it or removed it, and `TMPDIR`
+            # still names it. A retry is not spawned unless the new one reads back empty.
+            if launch.tmp is not None and (why := _fresh_builder_tmp(launch.tmp)):
+                unfresh[:] = [why]
                 raise _RetryHalt(attempt)
         spent = attempt
         if attempt == 1:
@@ -6110,7 +6278,9 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                 error_log=d / BUILD_ERROR_LOG,
                 label=f"Do {d.name}",
                 status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
-                stream_json=True,  # Tier 3: show the builder's live tool-use
+                # Tier 3: show the builder's live tool-use. The codex screen composed its argv
+                # from this same value (`_codex_launch`, #1031).
+                stream_json=_BUILDER_STREAM,
                 env=env, extra_argv=launch.extra or None, cfg=cfg,
                 profile=launch.profile, on_spawn=started,
             )
@@ -6119,13 +6289,18 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # (copy-in's checks, the gates), what tells git where a repository is gets
             # checked and put back, and an unconfined run says so, once per Do (#1029); so
             # does a lane HEAD the builder attached to a branch or left unreadable (#1052).
+            # A codex builder's TMPDIR goes, before copy-in and any drop of the output
+            # directory, which then read it as if it had never been written (#1031).
+            if launch.tmp is not None:
+                _drop_builder_tmp(launch.tmp)
             redirects = _after_builder(d, unconfined, links, lane)
     except _RetryHalt as halt:
         # What an earlier attempt changed or planted could not all be put back or taken out,
         # a Check or sign-off file is there, the bundle could not be listed, or a Ctrl-C
         # landed inside a put-back (#920) — or the lane held what the check before a retry
-        # refuses (`between`, #1052), or a claude builder's seed no longer read back as the
-        # driver wrote it (`unseeded`, #1054) — so attempt N was not spawned. The refusal is
+        # refuses (`between`, #1052), a claude builder's seed no longer read back as the
+        # driver wrote it (`unseeded`, #1054), or a codex builder's TMPDIR could not be made
+        # afresh (`unfresh`, #1031) — so attempt N was not spawned. The refusal is
         # the driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
         # Exception`, so no record was settled to say the builder failed, and this clean-up
         # and its one line are the only ones. An interrupt that landed inside a put-back
@@ -6135,6 +6310,8 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                "link or could not be checked (named above)" if between else
                "the claude builder's seed no longer reads back as the driver wrote it: "
                f"{unseeded[0]}" if unseeded else
+               "the codex builder's TMPDIR, which each retry gets afresh, "
+               f"{unfresh[0]}" if unfresh else
                "the bundle could not be shown to read as it did at launch")
         how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
                f"{halt.attempt} started" if hold.stopped is not None else
