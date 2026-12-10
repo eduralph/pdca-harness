@@ -4006,6 +4006,16 @@ _GIT_LINKED = ("symbolic link(s) on a path git follows to find a repository and 
                "supported. A link you made yourself (a worktree added through a linked "
                "directory): re-create that worktree from its real path with `git worktree "
                "add`; a link the builder made: remove it")
+#: Why the check once a builder stops goes no further than a directory that no longer stands
+#: as it did when the builder launched (#1089).
+_GIT_MOVED = ("each no longer the directory that stood there when the builder launched "
+              "(another directory or a symbolic link stands there now, or nothing does, or it "
+              "cannot be read), so nothing was put back, removed or run through it, and what "
+              "lies beyond it was left as it is. Look at what stands there (a link: where "
+              "it leads, and what is there), take it out — a link itself, never what it leads "
+              "to — and put back what stood there at launch; for the lane worktree, `git "
+              "worktree prune` from the main checkout once nothing stands at its path does "
+              "too, and the next Do makes the lane again")
 #: A git config section header, alone on its line but for a comment: ``[name]`` or
 #: ``[name "subsection"]``. Git also takes a setting after the header on the same line; such
 #: a line matches nothing here, so a file holding one is never read past
@@ -4164,6 +4174,29 @@ def _lstat_id(p: Path) -> tuple | None:
     except OSError:
         return None
     return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+
+
+def _steps(p: Path) -> list[Path]:
+    """Each step of the way to ``p`` as it is spelled, from the top down: every directory above
+    it and ``p`` itself."""
+    return [*reversed(p.parents), p]
+
+
+def _dir_id(p: Path) -> tuple | None:
+    """What stands at ``p`` as the kernel finds it on its way through (#1089): its device,
+    inode and type, read by ``lstat`` — the steps above it followed, ``p`` itself not — and,
+    for a symbolic link, what it holds and the file it leads to. Not :func:`_lstat_id`: a
+    directory's size and mtime change whenever a file is made in it. None when nothing can be
+    read there. Never raises."""
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISLNK(st.st_mode):
+            return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+        to = os.stat(p)
+        return (st.st_dev, st.st_ino, stat.S_IFLNK, os.readlink(p),
+                to.st_dev, to.st_ino, stat.S_IFMT(to.st_mode))
+    except Exception:  # noqa: BLE001 — never raises: what cannot be read is never the same
+        return None
 
 
 def _plantable(p: Path) -> bool:
@@ -4509,6 +4542,10 @@ class _GitLinks(NamedTuple):
     gitfile: Path | None = None               # the lane worktree's own ``.git`` file
     ids: dict[Path, tuple | None] | None = None  # each ``"?"`` file's :func:`_lstat_id`
     lane: Path | None = None                  # the git dir that ``.git`` names back
+    dirs: dict[Path, tuple | None] | None = None  # each step of the way to the common dir,
+    #                                         # its ``worktrees/`` and each entry there, the
+    #                                         # lane worktree and its git dir: its
+    #                                         # :func:`_dir_id` at launch (:func:`_moved`)
 
 
 def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
@@ -4526,12 +4563,16 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
     (never taken for a pass). ``lane_wt``, when given, is the lane worktree whose git the
     driver runs next, checked as well: its ``.git`` must lead to its own git dir and back
     (:func:`_lane_git`), and that git dir needs its ``commondir`` and a ``config.worktree``
-    that sends its work tree nowhere else. ``made``: ``worktree.ensure`` made that lane, so it
-    must have its ``.git``. ``when`` ends the "was not started" of a refusal line."""
+    that sends its work tree nowhere else. ``made``: this is the record at launch
+    (:func:`_git_links`): ``worktree.ensure`` made that lane, so it must have its ``.git``,
+    and what stands at each step of the way to every directory the check once the builder
+    stops reads, writes or runs git in is recorded too (:attr:`_GitLinks.dirs`), never
+    refused on (#1089). ``when`` ends the "was not started" of a refusal line."""
     if not os.path.lexists(target / ".git"):
         return None  # no git checkout (or no checkout): no git metadata, and no lane git
     links: list[Path] = []
     found: list[Path] = []
+    entries: list[os.DirEntry] = []
     gitfile = lane = common = None
     try:
         common = _static_common(target, links)
@@ -4574,7 +4615,17 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
                          f"{_GIT_LINKED}; then re-run. The builder was not started{when}.")
     if common is None or found:  # no common dir worked out, with no link to blame: the .git
         raise _refuse(d, _not_git_line(found or [target / ".git"], when))
-    return _GitLinks(common, seen, gitfile, ids, lane)
+    dirs: dict[Path, tuple | None] | None = None
+    if made:
+        # `worktrees/` is recorded only if it is there: one made since is new (`_moved`).
+        wts = common / "worktrees"
+        dirs = {}
+        for at in (common, wts if os.path.lexists(wts) else None,
+                   *(Path(e.path) for e in entries), lane_wt, lane):
+            for step in _steps(Path(at)) if at is not None else ():
+                if step not in dirs:
+                    dirs[step] = _dir_id(step)
+    return _GitLinks(common, seen, gitfile, ids, lane, dirs)
 
 
 def _git_hold_before_do(d: Path, cfg: Config, target: Path, *, lane: bool) -> None:
@@ -4598,6 +4649,35 @@ def _git_links(d: Path, wt: Path | None, target: Path) -> _GitLinks | None:
     (:func:`_scan_git`), with the lane ``worktree.ensure`` made — for the check once the
     builder stops (:func:`_git_redirects`). ``None`` for a target that is no git checkout."""
     return _scan_git(d, target, wt, made=True, when="")
+
+
+def _moved(links: _GitLinks, p: Path) -> Path | None:
+    """The first step of the way to directory ``p`` (:func:`_steps`) that no longer stands as
+    it did when the builder launched (#1089), or None when each still does. A step recorded
+    then (:attr:`_GitLinks.dirs`) must be the same file now (:func:`_dir_id`), so a link on
+    the way that was there then is gone through as then; one made since (a new
+    ``worktrees/``, or a new git dir there) must be a directory itself, never a link.
+    Another directory, a link where a directory was or the reverse, nothing, or a step that
+    cannot be read is that step — and with nothing recorded, ``p`` itself. Never raises."""
+    dirs = links.dirs
+    if dirs is None:
+        return p
+    for step in _steps(p):
+        now = _dir_id(step)
+        if (step in dirs and (dirs[step] is None or now != dirs[step])) \
+                or (step not in dirs and (now is None or now[2] != stat.S_IFDIR)):
+            return step
+    return None
+
+
+def _name_moved(links: _GitLinks, p: Path, moved: list[Path]) -> bool:
+    """Whether directory ``p`` is, or lies beyond, one that no longer stands as it did when
+    the builder launched (:func:`_moved`); that one goes into ``moved``, once. The test the
+    check after the builder applies before each put-back and each git it runs (#1089)."""
+    step = _moved(links, p)
+    if step is not None and step not in moved:
+        moved.append(step)
+    return step is not None
 
 
 def _put_back(p: Path, want: bytes | None) -> bool:
@@ -4691,19 +4771,39 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
     * this Do's own lane git dir must still be there.
 
     A link in ``worktrees/`` goes; a ``worktrees/`` that cannot be listed fails the check, so
-    copy-in is refused."""
+    copy-in is refused.
+
+    Nothing is put back or removed in or beyond a directory that no longer stands as it did
+    when the builder launched (:func:`_moved`, #1089): each such directory is named instead,
+    and copy-in is refused. The common dir, the lane worktree and the lane's git dir are held
+    to that whatever is found there, for the driver's git goes through them next, and nothing
+    in a common dir that moved is read; ``worktrees/`` and every other git dir in it, before
+    anything there is listed or read — one replaced by another directory, even one holding
+    the same bytes, is named. One git has removed meanwhile (``git worktree remove`` /
+    ``prune``) holds nothing to read, and is left to git. A link at the last step — the
+    lane's ``.git``, ``worktrees/``, a git dir in it — is still removed or replaced, never
+    followed."""
     if links is None:
         return [], []
-    common, before, gitfile, ids, lane = links
-    ids = ids or {}
+    common, before, gitfile, lane = links.common, links.seen, links.gitfile, links.lane
+    ids = links.ids or {}
     changed: list[Path] = []
     linked: list[Path] = []
+    moved: list[Path] = []
     # What `git worktree add` copies into a git dir it adds: the `config.worktree` of the
     # worktree it runs in, any of them — each as read at launch.
     copies = tuple(v for k, v in before.items()
                    if k.name == "config.worktree" and isinstance(v, bytes))
 
+    def through(where: Path) -> bool:
+        """Whether directory ``where`` is, or lies beyond, one that no longer stands as it did
+        at launch (:func:`_name_moved`): that one is named, and the check goes no further
+        there."""
+        return _name_moved(links, where, moved)
+
     def fix(f: Path, want: bytes | None) -> None:
+        if through(f.parent):  # never written through: the directory is named instead
+            return
         changed.append(f)
         done = ("put back" if want is not None else "removed") if _put_back(f, want) \
             else "it could NOT be put back; move it out by hand before the next Do"
@@ -4711,6 +4811,8 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
               f"and its settings, was changed while the builder ran; {done}.", file=sys.stderr)
 
     def leave(f: Path, what: str) -> None:  # refused, but not this Do's to write
+        if through(f.parent):  # what was read there is not this repository's
+            return
         changed.append(f)
         print(f"leaves: {d.name} — {json.dumps(str(f))} {what}; it was left as it is (not this "
               "Do's lane: its owner may have done it) — check it before git runs there again.",
@@ -4741,16 +4843,31 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
 
     try:
         own, wts = common / "commondir", common / "worktrees"
-        if os.path.lexists(own):  # none at launch (`_scan_git` refused one)
+        # The common dir, where all but the lane's `.git` lies, and the lane worktree, where
+        # that does: neither is written in unless it is the one recorded at launch.
+        in_common = not through(common)
+        if in_common and os.path.lexists(own):  # none at launch (`_scan_git` refused one)
             fix(own, None)
-        if gitfile is not None and _link_state(gitfile) != before.get(gitfile):
+        if gitfile is not None and not through(gitfile.parent) \
+                and _link_state(gitfile) != before.get(gitfile):
             fix(gitfile, before[gitfile] if isinstance(before.get(gitfile), bytes) else None)
-        if not settings_kept(common / "config.worktree", removing=False, copied=False):
+        if in_common and not settings_kept(common / "config.worktree", removing=False,
+                                           copied=False):
             leave(common / "config.worktree", "— the main checkout's own settings — changed "
                   "while the builder ran to a setting that is not sparse checkout's")
-        entries = _worktree_entries(common)  # unlistable: raises, so copy-in is refused below
-        linked = _git_symlinks(common, entries)
-        if os.path.islink(wts):  # not followed, but removed: git in a lane then fails, closed
+        # `worktrees/` and each git dir in it are listed and read only while each is the one
+        # recorded at launch, or one made since that is a directory itself (`git worktree
+        # add`'s): one that is not is named and nothing in it is read. One gone meanwhile —
+        # `git worktree remove` / `prune` delete a git dir, and `worktrees/` once emptied —
+        # holds nothing to read, and is left to git. A link there is removed below.
+        listed = (in_common and os.path.lexists(wts) and not os.path.islink(wts)
+                  and not through(wts))
+        # Unlistable: raises, so copy-in is refused below.
+        entries = [e for e in (_worktree_entries(common) if listed else [])
+                   if not e.is_dir(follow_symlinks=False) or not through(Path(e.path))]
+        linked = _git_symlinks(common, entries) if in_common else []
+        # A link at `worktrees/` is not followed, but removed: git in a lane then fails, closed.
+        if in_common and os.path.islink(wts):
             fix(wts, None)
         for entry in entries:
             p = Path(entry.path)
@@ -4782,22 +4899,28 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
                 leave(f_cw, "changed while the builder ran to a setting that is not sparse "
                             "checkout's nor git's copy of a worktree's own (or, unreadable or "
                             "oversized at launch, is no longer that file)")
-        if lane is not None and not os.path.lexists(lane):
+        if lane is not None and in_common and not through(lane.parent) \
+                and not os.path.lexists(lane):
             # Nothing to put back — its HEAD and index went with it — and git finds no
             # repository in the lane now: the next Do holds until the lane is removed.
             changed.append(lane)
             print(f"leaves: {d.name} — {json.dumps(str(lane))}, the git dir of this Do's lane "
                   "worktree, was deleted while the builder ran; git finds no repository in the "
                   "lane any more.", file=sys.stderr)
+        elif lane is not None and in_common:
+            through(lane)  # another directory in its place: git in the lane would go there
     except Exception as exc:  # noqa: BLE001 — never raises: an unfinished check is a refusal
         print(f"leaves: {d.name} — could not finish checking the git files under "
               f"{json.dumps(str(common))} after the builder stopped ({json.dumps(repr(exc))}).",
               file=sys.stderr)
         changed.append(common)
+    if moved:
+        print(f"leaves: {d.name} — {json.dumps([str(p) for p in moved])}: {_GIT_MOVED}.",
+              file=sys.stderr)
     if linked:
         print(f"leaves: {d.name} — {json.dumps([str(p) for p in linked])}: {_GIT_LINKED}.",
               file=sys.stderr)
-    return changed, linked
+    return list(dict.fromkeys([*moved, *changed])), linked
 
 
 # ----------------------------------------------------------------------------
@@ -6085,7 +6208,9 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     :func:`_lane_head_kept` — after :func:`_git_redirects`, whatever that found and put
     back, so a branch the builder pointed the lane's HEAD at is taken off however else it
     tampered there. ``settle``: False between two attempts of one Do, when a retry may still
-    be spawned in the lane, so its launch record stays (#1052). Never raises."""
+    be spawned in the lane, so its launch record stays (#1052). Neither goes through a
+    directory that no longer stands as it did at launch (:func:`_moved`, #1089); a path both
+    name is returned once. Never raises."""
     if unconfined:
         with contextlib.suppress(Exception):
             print(f"leaves: {d.name} — the Do builder ran unconfined ({unconfined}): no "
@@ -6093,7 +6218,8 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
                   "after it stopped stood between them.", file=sys.stderr, flush=True)
     changed, linked = _git_redirects(d, links)
     if lane is not None:
-        changed = [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]
+        changed = list(dict.fromkeys(
+            [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]))
     return changed, linked
 
 
@@ -6118,10 +6244,29 @@ def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *
     git can read — found so, or put back so — the launch record (``worktree.record_launch``)
     is settled, unless ``settle`` is False (a retry may still be spawned there); a HEAD that
     could not be put back leaves it, so the next Do never takes the branch it names for one
-    the lane held. Never raises."""
+    the lane held. Never raises.
+
+    Git goes through the lane worktree, its git dir and the common dir alone: each git here
+    is handed the common dir recorded at launch, so the checkout the lane was made beside is
+    not asked (``worktree._lane_git_paths``). While one of those three, or a directory on the
+    way to it, no longer stands as it did at launch (:func:`_name_moved`, #1089), none of
+    this runs — no git, no read, no put-back, no settling: what moved is named and returned,
+    and the launch record stays."""
+    moved: list[Path] = [wt] if links is None else []  # nothing recorded: nothing to go by
+    for p in ((wt, links.lane, links.common) if links is not None else ()):
+        if p is not None:
+            _name_moved(links, p, moved)
+    if moved:
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — the HEAD of this Do's lane {json.dumps(str(wt))} was not "
+                  "checked, and its launch record stays: no git runs in the lane while "
+                  f"{json.dumps([str(p) for p in moved])} no longer stands as it did when the "
+                  "builder launched.", file=sys.stderr)
+        return moved
+    common = links.common
     try:
-        now = worktree.attached(wt)
-        at = worktree.head(wt) if now == "" else None
+        now = worktree.attached(wt, common=common)
+        at = worktree.head(wt, common=common) if now == "" else None
     except Exception:  # noqa: BLE001 — never raises: what cannot be read is put back
         now = at = None
     if now == "" and at is not None:
@@ -6131,15 +6276,16 @@ def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *
     head_file = links.lane / "HEAD" if links is not None and links.lane is not None else None
     done = False
     with contextlib.suppress(Exception):
-        done = worktree.detach_at(wt, launched)
+        done = worktree.detach_at(wt, launched, common=common)
         if not done:
             # A HEAD git cannot read at all, which git then takes for no repository: put back
             # as its file (the whole HEAD, unless refs lie in a reftable), in the git dir the
             # lane's files lead to, never through a link — or, with them astray, not at all.
-            found = worktree._lane_git_paths(wt)
+            found = worktree._lane_git_paths(wt, common=common)
             done = (found is not None
                     and _put_back(Path(found[0]) / "HEAD", f"{launched}\n".encode()))
-        done = done and worktree.attached(wt) == "" and worktree.head(wt) == launched
+        done = (done and worktree.attached(wt, common=common) == ""
+                and worktree.head(wt, common=common) == launched)
     if done and settle:
         _settle_launch(wt)
     named = [head_file or wt / ".git"]
@@ -6418,7 +6564,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # and its commit would move a branch the HEAD names.
             changed, linked = _after_builder(d, "", links, lane, settle=False)
             if changed or linked:
-                between[:] = [*changed, *linked]
+                between[:] = list(dict.fromkeys([*changed, *linked]))  # each named once
                 raise _RetryHalt(attempt)
             if not hold.before_retry(d, before, owned):
                 raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
@@ -6532,7 +6678,8 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # — put back or not: nothing the driver ran since went through it (#1029) — or
         # attached its lane's HEAD to a branch (#1052).
         changed, linked = redirects
-        why = (f"while the builder ran, {json.dumps([str(p) for p in [*changed, *linked]])} "
+        why = (f"while the builder ran, "
+               f"{json.dumps([str(p) for p in dict.fromkeys([*changed, *linked])])} "
                "— what tells git where a repository and its settings are, or which branch a "
                "reset moves — changed, held a symbolic link or could not be checked (named "
                "above)" if changed or linked else "")
