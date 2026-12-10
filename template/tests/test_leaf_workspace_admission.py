@@ -886,6 +886,44 @@ def _fds_to(path: Path):
             os.close(copy)
 
 
+def _make_sandbox_layout(parent: Path) -> tuple[Path, Path]:
+    """A stand-in system ``bwrap`` in ``parent/usr-bin`` and the installer's layout beside
+    it: ``parent/sandbox-bin`` (0755) holding only an identical, executable ``bwrap``. As
+    ``_make_layout`` in test_leaf_sandbox_install.py (tests/ is no package to import from)."""
+    sys_bin = parent / "usr-bin"
+    sys_bin.mkdir(parents=True)
+    d = parent / "sandbox-bin"
+    d.mkdir()
+    os.chmod(d, 0o755)
+    for bwrap in (sys_bin / "bwrap", d / "bwrap"):
+        bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(bwrap, 0o755)
+    return sys_bin, d
+
+
+class _FakeSandboxOwner:
+    """``os.stat`` that reports uid 0 as the owner of the sandbox-bin directory and its
+    ``bwrap`` and the truth for everything else, so the real trust check runs. As
+    ``_FakeOwner`` in test_leaf_sandbox_install.py."""
+
+    def __init__(self, bin_dir: Path) -> None:
+        self.paths = {bin_dir, bin_dir / "bwrap"}
+        self.real = os.stat
+
+    def __call__(self, path, *args, **kwargs):
+        st = self.real(path, *args, **kwargs)
+        if not (isinstance(path, (str, os.PathLike)) and Path(path) in self.paths):
+            return st
+        fields = list(st[:10])
+        fields[4] = 0
+        return os.stat_result(fields)
+
+    def patch(self, case: unittest.TestCase) -> None:
+        p = mock.patch("os.stat", side_effect=self)
+        p.start()
+        case.addCleanup(p.stop)
+
+
 class PublisherLeafEnvironment(unittest.TestCase):
     """Real spawns: ``leaves._invoke`` is NEVER replaced in this class."""
 
@@ -1483,6 +1521,41 @@ class PublisherLeafEnvironment(unittest.TestCase):
                                             "the leaf was not started on a new git")
                             continue
                         self._assert_not_started(rec, out, bin_dir / "git")
+
+    def test_publisher_git_check_asks_with_the_sandbox_bin_path_the_leaf_gets(self) -> None:
+        """#1066: a claude leaf is spawned with a trusted sandbox-bin directory first on its
+        PATH (#950), so the git the check asks, and the copy's git, are looked up on that
+        same PATH. On any host: the layout is faked here and only its uid-0 owner is
+        faked, so the real trust check (``leaves.sandbox_bin_dir``) passes and decides. A
+        codex leaf never gets that entry, so neither does its check."""
+        sys_bin, sandbox = _make_sandbox_layout(self.tmp / "sandbox-layout")
+        for name, value in (("SANDBOX_BIN_DIR", sandbox), ("SYSTEM_BWRAP", sys_bin / "bwrap")):
+            p = mock.patch.object(leaves, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        _FakeSandboxOwner(sandbox).patch(self)
+        for family, prepended in (("claude", True), ("codex", False)):
+            with self.subTest(family=family):
+                if family == "codex":
+                    self._with_gh_shim()
+                asked = self.tmp / f"asked-{next(self._n)}.jsonl"
+                bin_dir = self._fake_git("git version 2.53.0", record=asked)
+                rec, _, _ = self._real_publish(
+                    family,
+                    environ={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"})
+                self.assertTrue(rec["env"], "the leaf was not started on a new git")
+                calls = (asked.read_text(encoding="utf-8").splitlines()
+                         if asked.is_file() else [])
+                self.assertEqual(len(calls), 1, "the driver did not ask the leaf's git its "
+                                                "version once before the spawn")
+                # PATH entries only: never the whole environment of the suite's runner.
+                probe = json.loads(calls[0]).get("PATH", "").split(os.pathsep)
+                leaf = rec["env"].get("PATH", "").split(os.pathsep)
+                self.assertEqual(probe, leaf,
+                                 "git --version was asked on another PATH than the leaf's")
+                for name, path in (("the check", probe), ("the leaf", leaf)):
+                    self.assertEqual(str(sandbox) in path, prepended,
+                                     f"sandbox-bin on {name}'s PATH: {str(sandbox) in path}")
 
     def test_publish_stops_with_the_texts_missing_on_an_old_git(self) -> None:
         cfg = self._cfg()
