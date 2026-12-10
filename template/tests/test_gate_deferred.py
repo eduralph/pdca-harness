@@ -19,9 +19,9 @@ Proves, with real gate commands and real bundle directories (no Claude / Docker 
   `publish.publish_gates`): a deferral is a hand-off, never a waiver;
 * the declaration rules are the marker family's (#329/#428): a non-zero exit fails whatever
   it printed, a mid-line quotation is relayed text, `unverifiable` wins when both declare;
-* `assemble` does NOT lift it into §6 (the one deliberate difference from `unverifiable`)
-  while §5 still shows it with its reason — so sign-off can accept without a checkbox
-  nobody can act on;
+* `assemble` does NOT lift it into §6 (one deliberate difference from `unverifiable`; #1060
+  adds another, in `overall`) while §5 still shows it with its reason — so sign-off can
+  accept without a checkbox nobody can act on;
 * end to end: the REAL `cli._contribcheck`, run as the gate command over a bundle that has
   `patch.diff` and no `pr-description.md`, produces a `deferred` row whose evidence names
   the publish re-gate — while a bundle whose artifacts ARE drafted still records the
@@ -187,7 +187,8 @@ class DeferredIsAGateDeclaredNonGatingResult(_GateCase):
 
 
 class DeferredIsNotLiftedIntoSection6(_GateCase):
-    """The one deliberate difference from `unverifiable` — and the point of the change."""
+    """One deliberate difference from `unverifiable` (#1060 adds another, in `overall`) — and
+    the point of the change."""
 
     def _assembled(self, iid: str, gate: dict) -> Path:
         d, _result = self._gated(iid, gate)

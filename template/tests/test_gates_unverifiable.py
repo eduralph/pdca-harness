@@ -87,14 +87,14 @@ class UnverifiableGate(unittest.TestCase):
     def test_exit_77_is_unverifiable_not_fail(self) -> None:
         result = gates.run_gates(self._gated_bundle("RC", _UNVERIFIABLE_RC), self.cfg)
         self.assertEqual(self._c4_row(result)["result"], "unverifiable")
-        self.assertEqual(result["overall"], "pass")  # gating row, but not a failure
+        self.assertEqual(result["overall"], "unverifiable")  # not a failure, nor green (#1060)
 
     def test_marker_line_wins_over_exit_zero(self) -> None:
         result = gates.run_gates(self._gated_bundle("MARK", _UNVERIFIABLE_MARKER), self.cfg)
         row = self._c4_row(result)
         self.assertEqual(row["result"], "unverifiable")
         self.assertIn("test-only change", row["path_line"])  # reason after the marker
-        self.assertEqual(result["overall"], "pass")
+        self.assertEqual(result["overall"], "unverifiable")
 
     def test_real_fail_still_fails(self) -> None:
         result = gates.run_gates(self._gated_bundle("FAIL", _FAIL), self.cfg)
@@ -131,8 +131,9 @@ class UnverifiableGate(unittest.TestCase):
         """#428 — the exit-0 half of the substring hole #329 closed for non-zero exits. The
         verdict is the GATE's to declare; a line it merely relayed from what it ran (a child's
         log, an assertion diff, a source comment a test read back) declares nothing. Recording
-        it `unverifiable` drops a genuine green out of `overall` — it does not count toward it
-        — and would launder a genuine red into "defer to the human" just as readily."""
+        it `unverifiable` drops a genuine green out of `overall` — a gating one now rolls it up
+        to `unverifiable` (#1060) — and would launder a genuine red into "defer to the human"
+        just as readily."""
         result = gates.run_gates(self._gated_bundle("RELAY", _RELAYED), self.cfg)
         row = self._c4_row(result)
         self.assertEqual(row["result"], "pass")
@@ -155,7 +156,7 @@ class UnverifiableGate(unittest.TestCase):
         row = self._c4_row(result)
         self.assertEqual(row["result"], "unverifiable")
         self.assertIn("no prod file to revert", row["path_line"])
-        self.assertEqual(result["overall"], "pass")
+        self.assertEqual(result["overall"], "unverifiable")
 
     def test_pass_still_passes(self) -> None:
         result = gates.run_gates(self._gated_bundle("PASS", _PASS), self.cfg)

@@ -963,7 +963,8 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   even GitHub's "Update branch", is unreviewed: reset or delete the branch
   to that head, or open a PR for the rest, and re-issue), it merges onto the
   line without error, and, with `[driver].regate_between_waves`, the carried
-  line's re-gate is not red. A finished prerequisite that is not
+  line's re-gate passes: a re-gate that reaches no verdict holds it as a red
+  one does. A finished prerequisite that is not
   clean holds the bundles whose plain `Depends on` names it, and is named on one
   line with the reason and what to do; the rest of the run goes on. One judged
   not clean before the fold, by the no-PR check or from its PR state and head,
@@ -1118,7 +1119,8 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   the edge before the re-run, as the prerequisite's own line above asks, skips
   this check, which is why that line gives the delete step too. When the run did
   not check that line for the merge (it has no recorded tip, the carry or fold
-  failed, the line was not trusted, or a re-gate was red), the step says that line
+  failed, the line was not trusted, or a re-gate was red or reached no verdict),
+  the step says that line
   was not checked and to delete it if it is there. It does so for a dependent that
   is on the run's line, by any seam (a `Conflicts with` edge to a finished id the
   run names is one), whether or not it is held for anything else, and for one kept
@@ -1223,9 +1225,10 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   UTF-8, or holds a control character, never stops a fold: it is printed on one
   line, a byte that is not UTF-8 shown as a replacement character.
 
-  With `[driver].regate_between_waves`, a red re-gate of a line the carry
-  merged your base into holds each carried prerequisite with a line that says
-  so and that your base itself may be red, and tells you to delete the line on
+  With `[driver].regate_between_waves`, a re-gate of a line the carry merged
+  your base into that is red, or reaches no verdict, holds each carried
+  prerequisite with a line that says which and that your base itself may be
+  red, and tells you to delete the line on
   origin unless this run's own fold already replaced it. Only the carry merges
   your base in: a fold between waves, merge mode and `wave_mode = "none"`
   never do.
@@ -1493,7 +1496,10 @@ chose), nor does a `publish.json` that cannot be read.
 `[driver].regate_between_waves` (default `false`) optionally re-runs your
 repo-scoped gates over each folded integration tip before the next wave builds
 on it — catching a combination that's red even though every fix in it was green
-alone. Wyrd runs `wave_mode = "stack"` with `merge_method = "merge"` for when a
+alone. A re-gate that reaches no verdict (no gating row failed, but one was
+`unverifiable`) stops the run too, under its own `UNVERIFIABLE` line: a tip
+nothing could check is not one to build on. Wyrd runs `wave_mode = "stack"`
+with `merge_method = "merge"` for when a
 human merges the stack — again since 2026-10-01, after two months in `"merge"`
 mode in which one red check on a non-final wave's PR stopped the whole run at
 that wave boundary (its `docs/INTEGRATION.md` §2 keeps the history). The

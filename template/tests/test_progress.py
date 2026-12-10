@@ -384,7 +384,8 @@ class GateTimeoutRow(unittest.TestCase):
     """``timeout_secs`` on a ``[[gates.checks]]`` row + the ``[gates]
     default_timeout_secs`` fallback (issue #368): a row that times out is recorded
     ``unverifiable`` — the oracle did not answer (#46) — with the bound named in the
-    evidence line, and it never fails ``overall`` (it routes to §6 instead)."""
+    evidence line. It never fails ``overall``, nor leaves it green: a gating timeout rolls
+    ``overall`` up to ``unverifiable`` (#1060), and the row routes to §6."""
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -410,7 +411,7 @@ class GateTimeoutRow(unittest.TestCase):
         row = self._c4_row(result)
         self.assertEqual(row["result"], "unverifiable")  # not `fail` — no verdict reached
         self.assertIn("exceeded its 1s timeout", row["path_line"])  # the bound, named
-        self.assertEqual(result["overall"], "pass")  # kept out of the gating verdict
+        self.assertEqual(result["overall"], "unverifiable")  # no verdict ≠ green (#1060)
 
     def test_default_timeout_secs_is_the_fallback(self) -> None:
         self.cfg.gates_default_timeout_secs = 1

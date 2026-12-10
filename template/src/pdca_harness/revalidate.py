@@ -13,7 +13,9 @@ engine and records an **additive, dated** stamp ``revalidation-<date>.json`` rec
 each row's ``old → new`` result. It **never** mutates ``check-gates.json`` /
 ``check-gates.md`` or ``SUMMARY.md`` §9 — the original decision stands. A changed result
 in *either* direction is a delta; a frozen ``PASS`` now ``FAIL`` is a real regression
-signal.
+signal, and a frozen gating ``PASS`` now ``UNVERIFIABLE`` on a row that still gates is a
+loss of verification (``lost_verification``, #1060): the gate no longer reaches a verdict
+on what it passed.
 """
 
 from __future__ import annotations
@@ -71,6 +73,15 @@ def revalidate(cfg: Config, d: Path, date: str) -> dict:
         # A gating row that was PASS and is now FAIL is the load-bearing signal.
         "regression": any(r["gating"] and r["old"] == "pass" and r["new"] == "fail"
                           for r in rows),
+        # A gating row that was PASS and now reaches no verdict (#1060): the current engine
+        # can no longer verify what the frozen record says passed. Not a PASS→FAIL
+        # `regression` (whose meaning Act relies on), and not a mere delta either. Gating
+        # when it froze, too: the row's `gating` is today's bit (the one `regression` reads),
+        # and a row promoted since its advisory PASS froze no gating PASS to lose.
+        "lost_verification": any(r["gating"] and r["old"] == "pass"
+                                 and r["new"] == "unverifiable"
+                                 and old_by[k].get("gating", False)
+                                 for k, r in zip(keys, rows)),
         "rows": rows,
     }
     (d / f"revalidation-{date}.json").write_text(
@@ -90,6 +101,8 @@ def render_md(result: dict) -> str:
     head = f"# Revalidation — {result['bundle']} — {result['date']}"
     rev = f" (engine {result['engine_rev']})" if result.get("engine_rev") else ""
     verdict = ("REGRESSION — a frozen PASS is now FAIL" if result["regression"]
+               else "LOST VERIFICATION — a frozen gating PASS is now UNVERIFIABLE"
+               if result.get("lost_verification")
                else "deltas found" if result["changed"]
                else "no change — frozen record confirmed against the current engine")
     lines = [head + rev, "", f"**{verdict}.** The frozen check-gates.json is unchanged.",
