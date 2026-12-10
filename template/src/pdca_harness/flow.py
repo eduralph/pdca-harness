@@ -1162,9 +1162,10 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
     that hold, and, when the bundle is cut from a line of this run that lacks the merge
     (:func:`_line_lacks_merge`), to delete that line too, since with the edge gone nothing
     checks it. Where no such line was judged (no recorded tip, the carry or fold failed, the
-    line was not trusted, a red re-gate) but a re-run may continue one — the bundle is on the
-    run's line by any seam, or held for a prerequisite this run left unbuilt — it is told that
-    line was not checked, and to delete it if it is there, held for anything else or not (#911).
+    line was not trusted, a re-gate red or with no verdict, #1060) but a re-run may continue
+    one — the bundle is on the run's line by any seam, or held for a prerequisite this run
+    left unbuilt — it is told that line was not checked, and to delete it if it is there,
+    held for anything else or not (#911).
     "Not judged" and "not on the line" are separate facts. It is told the same
     of the line of a re-run naming a prerequisite it is told to name, which is another line.
     The lines it names are those of the re-run the run's advice prescribes (#912): ``rerun``,
@@ -1371,8 +1372,9 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
                             stale.append((p.name, *lack))
                     else:
                         unjudged = True
-                        # No recorded tip, a failed carry or fold, an untrusted line, a red
-                        # re-gate: d is on a line this run did not check (#911).
+                        # No recorded tip, a failed carry or fold, an untrusted line, a re-gate
+                        # red or with no verdict (#1060): d is on a line this run did not
+                        # check (#911).
                         unchecked = unchecked or here
                     continue
                 # Its PR is another patch's (#865): a carry would fold that older head, and a
@@ -2201,7 +2203,8 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
                 rerun: integrate.Rerun | None = None,
                 refresh: set[tuple[str, str]] | None = None,
                 ) -> tuple[dict[tuple[str, str], tuple[str, Path | None]],
-                           dict[tuple[str, str], str | None], tuple[str, str] | None]:
+                           dict[tuple[str, str], str | None],
+                           tuple[tuple[str, str], str | None] | None]:
     """ONE :func:`integrate.fold` of ``bundles`` and, with ``[driver].regate_between_waves``,
     the re-gate of each line it pushed, under ONE lock scope (#297 review round 10): the
     locks stack keeps every target's integ lock held from the fold through the tip read and
@@ -2235,9 +2238,16 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
     the line it continued did not; the in-run folds pass none, so they never take it in.
 
     Returns ``(folded, tips, red)``: the fold's result, each folded target's pushed tip
-    (None in a dry-run, which pushes nothing), and the first target whose re-gate is red
-    (None: none is, or none ran). An :class:`integrate.IntegrationError` from the fold or
-    the tip read propagates."""
+    (None in a dry-run, which pushes nothing), and ``(target, overall)`` for the target whose
+    re-gate is not green (None: every re-gate passed, or none ran). ``overall`` is the
+    re-gate's verdict as :func:`gates.run_integration` rolled it up: ``"fail"``, or
+    ``"unverifiable"`` when a gating row reached no verdict (#1060) — not green either, so
+    the caller stops on it as on a failure, under its own message. Across targets the
+    verdicts rank as :func:`gates._finalize` ranks rows, ``fail`` > ``unverifiable``: the
+    first target that failed, else the first that reached no verdict, so a red combination
+    is never reported as one with no verdict. Fail closed: any value other than ``"pass"``
+    is not green, and any other than ``"unverifiable"`` ranks as a failure. An
+    :class:`integrate.IntegrationError` from the fold or the tip read propagates."""
     with contextlib.ExitStack() as locks:
         folded = integrate.fold(cfg, bundles, dry_run=dry, locks=locks,
                                 folded_this_run=folded_this_run, batch=batch, skipped=skipped,
@@ -2248,11 +2258,22 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
         tips = {tgt: integrate.pushed_tip(wt) if wt is not None else None
                 for tgt, (_branch, wt) in folded.items()}
         # hold_lock=False: the locks stack already holds each tree's lock (re-acquiring
-        # would deadlock on our own flock).
-        red = next((tgt for tgt, (_branch, wt) in folded.items()
-                    if cfg.regate_between_waves and not dry and wt is not None
-                    and gates.run_integration(cfg, wt, hold_lock=False)
-                    .get("overall") == "fail"), None)
+        # would deadlock on our own flock). The first failed re-gate ends the scan, as it
+        # always has. An "unverifiable" one (#1060) does not: it reached no verdict on its
+        # combination, so no later wave may build on it, but a later target's failure
+        # outranks it (fail > unverifiable), and those re-gates ran before #1060 too.
+        red: tuple[tuple[str, str], str | None] | None = None
+        if cfg.regate_between_waves and not dry:
+            for tgt, (_branch, wt) in folded.items():
+                if wt is None:
+                    continue
+                overall = gates.run_integration(cfg, wt, hold_lock=False).get("overall")
+                if overall == "pass":
+                    continue
+                if overall != "unverifiable":   # a failure (fail closed): nothing outranks it
+                    red = (tgt, overall)
+                    break
+                red = red or (tgt, overall)     # the first with no verdict, unless one fails
     return folded, tips, red
 
 
@@ -2735,15 +2756,16 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
     finished ids with no patch (#728, below); then every carryable
     finished id of THAT target is judged, in the order asked for. Clean — its PR state
     clean (:func:`_finished_head`), origin's line holding nothing else it cannot account for
-    (:func:`integrate.foreign_commit`), merged without error, re-gate not red — it is folded
+    (:func:`integrate.foreign_commit`), merged without error, re-gate passed — it is folded
     by ONE fold per target (:func:`_fold_lines`), which continues origin's line from the
     tip checked here (no force; refused if it moved) or starts it when absent. A line it
     continues then takes the base in, as that fold's last merge (#893,
     :func:`integrate.fold`'s ``refresh``), unless the merge conflicts or would remove work
     on the line: then the line is pushed without it and one stderr line says why, with the
-    step. A red re-gate of a line the fold put the base on says so on each carried id's
-    line, with the ``line`` hint: the base itself may be red. The target
-    is then seeded into ``integ`` / ``folded_tips``: wave 0 is pointed at the line and every
+    step. A re-gate that is red, or that reached no verdict (#1060), holds each carried id,
+    its stderr line saying which; when the fold put the base on the line, that stderr line
+    also says the base itself may be red, with the ``line`` hint. Otherwise the target is
+    seeded into ``integ`` / ``folded_tips``: wave 0 is pointed at the line and every
     later fold continues it. Any other finished id goes into ``held``, so its plain
     ``Depends on`` dependents wait (:func:`_runnable`), named with its reason on ONE stderr
     line; the run goes on. One judged not clean BEFORE the fold, from its PR state and head,
@@ -2924,7 +2946,10 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
             took_base = tgt in based
             said = (f" (this run merged {base_ref} into {line} before the re-gate — {base_ref} "
                     f"itself may be red)" if took_base else "")
-            why.update({name: (f"the re-gate of {line} carrying it is red{said}",
+            # A re-gate that reached no verdict (#1060) is not green either, so the carry
+            # holds the same way, under words that do not call the line red.
+            verdict = ("reached no verdict" if red[1] == "unverifiable" else "is red")
+            why.update({name: (f"the re-gate of {line} carrying it {verdict}{said}",
                                "line" if took_base else "open") for name in carried})
         elif tgt in folded:
             integ[tgt], folded_tips[tgt] = folded[tgt][0], tips[tgt]
@@ -4652,8 +4677,9 @@ def _drive_and_act(
                                    else ({}, set()))
     requested = set(named) | {cfg.bundle(str(i).removeprefix("issue_")).name
                               for i in (batch or ())}
-    # The loop stopped on a fold error or a red re-gate: that run already ends non-zero, and
-    # a rewrite the fold refused is reported there — so no end-of-run check (#695).
+    # The loop stopped on a fold error or a re-gate red or with no verdict (#1060): that run
+    # already ends non-zero, and a rewrite the fold refused is reported there — so no
+    # end-of-run check (#695).
     line_stopped = False
     # Bundles held before they were built because their own base could not be built (#738),
     # each named on stderr with the cause and the fix: never COMPLETE, so their dependents
@@ -4930,11 +4956,18 @@ def _drive_and_act(
                     # Update, not replace: a target only the carry folded keeps its line.
                     integ.update({tgt: branch for tgt, (branch, _wt) in folded.items()})
                 # Optional re-gate (#wave-model): EACH folded combination is validated over
-                # its integration tip before the next wave builds on it; any red ⇒ STOP.
+                # its integration tip before the next wave builds on it; any red ⇒ STOP. So
+                # does a re-gate that reached no verdict (#1060): not green, so no later wave
+                # builds on it, under its own message.
                 if red:
-                    print(f"flow: wave {k} integration re-gate FAILED — a "
-                          f"combination is red though each fix was green alone; "
-                          f"STOPPING (later waves not run).", file=sys.stderr)
+                    if red[1] == "unverifiable":
+                        print(f"flow: wave {k} integration re-gate UNVERIFIABLE — the "
+                              f"re-gate of a combination reached no verdict; STOPPING "
+                              f"(later waves not run).", file=sys.stderr)
+                    else:
+                        print(f"flow: wave {k} integration re-gate FAILED — a "
+                              f"combination is red though each fix was green alone; "
+                              f"STOPPING (later waves not run).", file=sys.stderr)
                     line_stopped = True
                     break
 

@@ -1185,7 +1185,12 @@ def _queue(cfg: Config) -> int:
 
 
 def _gates(cfg: Config, args: argparse.Namespace) -> int:
-    """Run gates; print the table; exit nonzero iff a gating row failed.
+    """Run gates; print the table; exit by the gating ``overall``: 0 on ``pass``, 1 on
+    ``fail``, ``gates.UNVERIFIABLE_RC`` (77) on ``unverifiable`` (#1060).
+
+    A gating row that reached no verdict is never a green exit, so a CI step on
+    ``pdca gates --working-tree`` goes red on it as on a failure, while the distinct code
+    still tells "could not verify" from "failed". Any other value fails closed (1).
 
     The single-sourced entry point: the driver runs gates per bundle during Do,
     CI runs ``pdca gates --working-tree`` on the PR — same impl, same pdca.toml.
@@ -1204,7 +1209,10 @@ def _gates(cfg: Config, args: argparse.Namespace) -> int:
             return 1
         result = gates.run_gates(d, cfg)
     print(gates.render_md(result))
-    return 1 if result["overall"] == "fail" else 0
+    overall = result.get("overall")
+    if overall == "pass":
+        return 0
+    return gates.UNVERIFIABLE_RC if overall == "unverifiable" else 1
 
 
 def _gates_promotions(cfg: Config) -> int:

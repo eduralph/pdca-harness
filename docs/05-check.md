@@ -535,8 +535,12 @@ The three mechanisms — gates, reviewer, assembly — run in that order, next.
 
 Gates are deterministic Check commands with a pass/fail result, each tagged
 **gating** (blocks a sign-off) or **advisory** (informs only). `Overall
-(gating)` is the AND of every gating row; any advisory row can fail without
-touching it. That split is the whole point: it's why a pre-existing
+(gating)` is rolled up from the gating rows alone: `fail` if any of them
+failed, else `unverifiable` if any of them reached no verdict, else `pass` (a
+`deferred` row doesn't count). So a gating row that couldn't run is never read
+as green, not by `pdca gates`' exit code (77) and not by the flow's re-gate
+between waves, which stops on it. Any advisory row can fail without
+touching `Overall (gating)`. That split is the whole point: it's why a pre-existing
 environmental failure never blocks a correct fix, and why a real regression
 still can't slip through as an advisory footnote — a **gating** row that
 hard-FAILS also lands in §6 (issue #166), covered under the C6 guard below.

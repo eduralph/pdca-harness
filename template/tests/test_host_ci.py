@@ -315,7 +315,7 @@ class HostCiCheckLeg(unittest.TestCase):
         self.assertEqual(row["result"], "unverifiable")
         self.assertEqual(row["element"], "T4")
         self.assertTrue(row["gating"])
-        self.assertEqual(result["overall"], "pass")   # unverifiable ≠ fail (→ §6 instead)
+        self.assertEqual(result["overall"], "unverifiable")   # ≠ fail, ≠ pass (#1060; → §6)
 
     def test_no_bundle_skips_host_ci(self) -> None:
         # The CI working-tree re-gate has no patch context — and the host's own CI runs

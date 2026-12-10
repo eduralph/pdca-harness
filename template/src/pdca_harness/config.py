@@ -418,7 +418,8 @@ class Config:
     # Optional integration re-gate (#wave-model): after each wave folds onto the
     # integration branch, run the repo-scoped gates over that tip before the next wave
     # builds on it, so a combination that is red though each fix was green alone STOPs the
-    # run. Off by default (needs the project's repo-scoped gates). [driver].regate_between_waves.
+    # run, as does a re-gate that reaches no verdict (#1060). Off by default (needs the
+    # project's repo-scoped gates). [driver].regate_between_waves.
     regate_between_waves: bool = False
     # Footprint sweep (issue #297): what the flow does with the harness's sibling
     # worktrees once a run's waves complete (the publish/freeze boundary). "clean"

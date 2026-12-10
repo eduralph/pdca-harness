@@ -152,15 +152,16 @@ status: active
 - **Unverifiable** — a gate result for a check that genuinely *cannot run* (exit 77, or a line
   the gate *starts* with `PDCA-UNVERIFIABLE:` while exiting 0 or 77 — a non-zero exit is a fail
   whatever it printed, and a marker quoted mid-line is text the gate relayed, not a declaration).
-  Not a pass, not a fail: routed to §6 NEEDS-HUMAN so C6 makes the human clear it
-  (docs 04 §Gate result vocabulary, 06 §C5a).
+  Not a pass, not a fail: routed to §6 NEEDS-HUMAN so C6 makes the human clear it, and a
+  **gating** one makes `overall` `unverifiable` unless a gating row failed, so `pdca gates`
+  exits 77 on it (docs 04 §Gate result vocabulary, 06 §C5a).
 - **Deferred** — a gate result for a check that *ran* and found its subject **absent by
   design**, its substantive verdict owed to a later gate (a line the gate *starts* with
   `PDCA-DEFERRED:` while exiting 0 — the Check-time T4 contribution row, whose artifacts
-  `publish` drafts afterwards). Not a pass, not a fail, and — the one difference from
-  *unverifiable* — **not** routed to §6: nothing is owed to the human, so no checkbox.
-  Permitted only for a row the publish re-gate actually re-runs, so a deferral is a
-  hand-off, never a waiver (docs 04 §Gate result vocabulary, 06 §C5b).
+  `publish` drafts afterwards). Not a pass, not a fail, and, unlike *unverifiable*, **not**
+  routed to §6 (nothing is owed to the human, so no checkbox) and never counted toward
+  `overall`, gating or not. Permitted only for a row the publish re-gate actually re-runs,
+  so a deferral is a hand-off, never a waiver (docs 04 §Gate result vocabulary, 06 §C5b).
 - **Advisory** — a non-blocking signal (the reviewer, and anything `gating = false`); it
   annotates, never gates.
 - **Judgment cell** — C5, T5, and Validation — the three cells no gate can decide; they
@@ -303,7 +304,8 @@ status: active
   shared file but declared no `Conflicts with` — a likely planner omission ([09](09-parallel-lanes.md)).
 - **regate_between_waves** — opt-in (`[driver].regate_between_waves`): re-run the repo-scoped
   gates over the folded integration tip before the next wave builds, so a combination red though
-  each fix was green *alone* STOPs the run ([09](09-parallel-lanes.md)).
+  each fix was green *alone* STOPs the run, as does a re-gate that reaches no verdict
+  ([09](09-parallel-lanes.md)).
 
 ## Discipline and guardrails
 

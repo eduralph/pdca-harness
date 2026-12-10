@@ -225,7 +225,8 @@ merge_wait_secs = 300
 # expected_checks = ["dco", "e2e"]
 # Optional integration re-gate (#wave-model). After each wave folds (stack mode), run the
 # repo-scoped gates over the folded integration tip before the next wave builds on it, so a
-# combination that is red though each fix was green ALONE stops the run. Off by default
+# combination that is red though each fix was green ALONE stops the run, and so does a
+# re-gate that reaches no verdict (a gating row unverifiable, #1060). Off by default
 # (needs your repo-scoped gates). It has NO effect in merge mode (it applies to the stack
 # fold only): there the check at the merge boundary is each PR's own CI, which
 # merge_requires = "all" reads on a head brought up to date with its base.
