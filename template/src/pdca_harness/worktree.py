@@ -189,21 +189,28 @@ def _line(p: str) -> bytes | None:
     return data.rstrip(b"\r\n") if isinstance(data, bytes) else None
 
 
-def _lane_git_paths(wt: Path) -> tuple[str, str] | None:
+def _lane_git_paths(wt: Path, *, common: str | os.PathLike | None = None
+                    ) -> tuple[str, str] | None:
     """``(git dir, common dir)`` of lane ``wt`` as the files alone say it, no git run in the
     lane (#1052); None unless the lane's ``.git`` leads into ``worktrees/`` of the git dir of
     the checkout the lane was made beside (:func:`_wt_dir`; asked of that checkout, never of
     the lane), that git dir's ``commondir`` leads back to it, and its ``gitdir`` names this
-    lane's ``.git``. Both are real paths: a link on the way leads elsewhere, and fails."""
+    lane's ``.git``. Both are real paths: a link on the way leads elsewhere, and fails.
+    ``common``: that checkout's common dir as the caller recorded it and has checked it
+    since, so no git runs in the checkout either — a builder may have put another directory
+    or a link in its place (``leaves._lane_head_kept``, #1089)."""
     name, suffix, slot = wt.name.rpartition(WT_SUFFIX)
     if not (name and suffix and re.fullmatch(r"(-l[0-9]+)?", slot)):
         return None
     primary = wt.parent / name
     try:
-        rc, top = _git_out(primary, "rev-parse", "--git-common-dir")
-        if rc != 0 or not top.strip():
-            return None
-        common = os.path.realpath(os.path.join(primary, os.fsdecode(top.strip())))
+        if common is not None:
+            common = os.path.realpath(common)
+        else:
+            rc, top = _git_out(primary, "rev-parse", "--git-common-dir")
+            if rc != 0 or not top.strip():
+                return None
+            common = os.path.realpath(os.path.join(primary, os.fsdecode(top.strip())))
         dotgit = _line(os.path.join(wt, ".git"))
         if dotgit is None or not dotgit.startswith(b"gitdir: "):
             return None
@@ -260,12 +267,12 @@ def _added_refused(wt: Path) -> str:
             "checkout)")
 
 
-def _lane_git_dir(wt: Path) -> str | None:
+def _lane_git_dir(wt: Path, *, common: str | os.PathLike | None = None) -> str | None:
     """Lane ``wt``'s own git dir, or None unless its files lead there and back
-    (:func:`_lane_git_paths`), its ``HEAD`` is a regular file, a ``reftable`` there is a
-    directory, its ``config.worktree`` sets nothing beyond sparse checkout's own keys
-    (:func:`_lane_settings_ok`), and git, asked only then, finds the same git dir and common
-    dir (#1052).
+    (:func:`_lane_git_paths`, handed ``common``), its ``HEAD`` is a regular file, a
+    ``reftable`` there is a directory, its ``config.worktree`` sets nothing beyond sparse
+    checkout's own keys (:func:`_lane_settings_ok`), and git, asked only then, finds the same
+    git dir and common dir (#1052).
 
     A builder writes the lane's ``.git`` and its git dir, and may make a repository wherever
     it writes. Git sent there would run what that repository's config names (a
@@ -278,7 +285,7 @@ def _lane_git_dir(wt: Path) -> str | None:
     checkout's ``reftable/`` has the lane read that checkout's ``HEAD`` and an ``update-ref``
     in the lane write it. So the driver looks at those files itself first, running no git in
     the lane."""
-    found = _lane_git_paths(wt)
+    found = _lane_git_paths(wt, common=common)
     if found is None:
         return None
     gitdir, common = found
@@ -324,12 +331,14 @@ def _clear_head_log(gitdir: str) -> bool:
     return True
 
 
-def detach_at(wt: Path, base: str, *, gitdir: str | None = None) -> bool:
+def detach_at(wt: Path, base: str, *, gitdir: str | None = None,
+              common: str | os.PathLike | None = None) -> bool:
     """Point lane ``wt``'s HEAD straight at the commit ``base`` names, whatever HEAD names now:
     ``update-ref --no-deref`` writes HEAD itself and moves no ref (#1052), and logs it in the
     lane's own ``logs/HEAD`` alone (:func:`_clear_head_log`). ``gitdir``: the lane's git dir,
-    when the caller has just checked it (:func:`_lane_git_dir`). True when done."""
-    gitdir = gitdir or _lane_git_dir(wt)
+    when the caller has just checked it (:func:`_lane_git_dir`); ``common``: as
+    :func:`_lane_git_paths` takes it. True when done."""
+    gitdir = gitdir or _lane_git_dir(wt, common=common)
     return (gitdir is not None and _clear_head_log(gitdir)
             and _git(wt, "update-ref", "--no-deref", "HEAD", base) == 0)
 
@@ -1198,11 +1207,12 @@ def ensure(d: Path, cfg: Config, *, record: dict | None = None) -> Path | None:
         return None
 
 
-def attached(wt: Path) -> str | None:
+def attached(wt: Path, *, common: str | os.PathLike | None = None) -> str | None:
     """The branch lane ``wt``'s HEAD names, as a full ref name (#1052); ``""`` when its HEAD is
     detached; None when there is no lane there, its ``.git`` and git dir do not lead to each
-    other (:func:`_lane_git_dir`, so no git runs there), or git cannot read its HEAD."""
-    if not os.path.lexists(wt / ".git") or _lane_git_dir(wt) is None:
+    other (:func:`_lane_git_dir`, so no git runs there), or git cannot read its HEAD.
+    ``common``: as :func:`_lane_git_paths` takes it."""
+    if not os.path.lexists(wt / ".git") or _lane_git_dir(wt, common=common) is None:
         return None
     rc, out = _git_out(wt, "symbolic-ref", "--quiet", "HEAD")
     if rc == 0:
@@ -1210,10 +1220,10 @@ def attached(wt: Path) -> str | None:
     return "" if rc == 1 else None
 
 
-def head(wt: Path) -> str | None:
+def head(wt: Path, *, common: str | os.PathLike | None = None) -> str | None:
     """The commit lane ``wt``'s HEAD is at, or None when git cannot say (or the lane's ``.git``
-    and git dir do not lead to each other)."""
-    return _commit_id(wt, "HEAD") if _lane_git_dir(wt) is not None else None
+    and git dir do not lead to each other). ``common``: as :func:`_lane_git_paths` takes it."""
+    return _commit_id(wt, "HEAD") if _lane_git_dir(wt, common=common) is not None else None
 
 
 def reattach(wt: Path, ref: str, *, was: str | None = None) -> bool:
