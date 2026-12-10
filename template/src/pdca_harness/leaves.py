@@ -10252,10 +10252,13 @@ def run_publish(d: Path, cfg: Config) -> None:
             # clone, checkout and fetch for it would read the operator's config, hooks and
             # credential helper too. The git checked is each one the leaf's shell would run
             # for `git`, asked from `workdir` with the environment the leaf starts with:
-            # _leaf_env is what _invoke builds the spawn's environment with, here given the
-            # same overlay and drop, and nothing in between changes this process's own.
-            # All but PDCA_TARGET, which names the copy, so it is set once this passes.
-            leaf_env = _leaf_env(merged, drop)
+            # the composition _invoke builds the spawn's environment with, here given the
+            # same overlay, drop and profile, sandbox-bin's PATH entry included (#950,
+            # #1066), and nothing in between changes this process's own. Not closed: the
+            # spawn reads sandbox_bin_dir() again, so an install or bubblewrap upgrade
+            # landing in between can still change its PATH. All but PDCA_TARGET, which
+            # names the copy, so it is set once this passes.
+            leaf_env = _with_sandbox_bin(_leaf_env(merged, drop), profile)
             refusal = _publisher_git_refusal(leaf_env, workdir)
             if refusal:
                 print(f"leaves: the publisher leaf is not started: {refusal}. Upgrade git, "
