@@ -194,8 +194,8 @@ oracles). Here is Wyrd's real config, trimmed to the shape.
 
 A leaf is a point inside a beat where a model runs. There are four beats and
 more leaves than beats: Plan has the planner, Do the builder, Check the
-reviewer, the sign-off and the publisher, and Act its own. Every cycle uses
-those six. The sizer, the splitter and the two pools of advisory reviewers are
+reviewer, the sign-off and the publisher, and Act its own. Those six
+are the standard leaves; Act runs across cycles, at its cadence. The sizer, the splitter and the two pools of advisory reviewers are
 optional leaves beside them ([09](09-configuration-reference.md#leaves)).
 
 ```toml

@@ -7,7 +7,7 @@ change — `Plan → Do → Check (gates → review → sign-off → publish) �
 only where a human belongs.
 
 The driver is deterministic (state machine + gates + the C6 accept-guard are plain
-code); a model is invoked only at the **leaves**, six in every cycle. See
+code); a model is invoked only at the **leaves**, six standard roles. See
 [PCDA/quality-cycle.md](PCDA/quality-cycle.md) for the model and
 [docs/INTEGRATION.md](docs/INTEGRATION.md) for this project's concretizations.
 
@@ -68,8 +68,8 @@ steps *within* Check):
    via `--from-csv`) and, with you, writes `{{ bundle_root }}/issue_<id>/brief.md`.
    An unbriefed id is auto-planned; already-briefed ids go straight to Do.
 2. **Do** (headless) — Claude implements the brief: `patch.diff`, the test, `build-notes.md`.
-   The builder writes them outside the bundle and the driver copies them in, so a build
-   cannot write the gate results or the summary it is judged by.
+   The builder writes them outside the bundle and the driver copies them in, and refuses a
+   build after which the gate results or the summary it is judged by appeared there.
 3. **Check** — the deterministic gates run (`→ … still working` heartbeats while
    they do), then a headless advisory reviewer.
 4. **Sign-off** (Check step, interactive) — Claude reviews the result *with* you; you

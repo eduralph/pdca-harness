@@ -1410,7 +1410,9 @@ dependency waves ([09 parallel lanes in the spec](../template/PCDA/quality-cycle
 mechanics in [step 07](07-crosscutting.md#waves-in-execution)); in the default
 `stack` mode each wave's published PR branches are folded onto a run-scoped
 integration branch, each dependent is built on a base holding only the
-prerequisites it declares, and it opens a **stacked** draft PR against the real
+prerequisites it declares (at a seam, such as a prerequisite carried from an
+earlier run, on the run's whole line, so its PR carries every earlier-wave
+branch), and it opens a **stacked** draft PR against the real
 base — the harness still never merges, so you review and merge the stack
 bottom-up yourself, with merge commits. That is how #885 and #886 landed.
 `[driver].wave_mode = "none"` keeps the wave order but stacks nothing: each

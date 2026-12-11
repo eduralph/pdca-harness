@@ -42,8 +42,9 @@ several leaves, and a leaf fills an artifact; it never decides what happens next
 | publisher | Check, publish | interactive | `commit-msg.txt`, `pr-description.md`; the driver pushes and opens the PR | `[leaves.publisher]` |
 | act | Act | interactive | proposed process deltas | `[leaves.act]` |
 
-The six leaves every cycle uses are planner, builder, reviewer, sign-off, publisher and act;
-"the six leaves" elsewhere means these. Each is set to `mode = stub | command`. Stub mode
+The six standard leaves are planner, builder, reviewer, sign-off, publisher and act;
+"the six leaves" elsewhere means these. Act runs across cycles, at `act_cadence`, not once
+per cycle. Each is set to `mode = stub | command`. Stub mode
 runs the whole machine without a model, which is how the offline suite and `flow --rehearse`
 work. Interactive leaves hand the terminal to a person; headless leaves run unattended.
 
@@ -121,7 +122,9 @@ Batches are levelled into waves by declared edges; lanes run bundles in parallel
 
 The invariants 0.60 settled for stack mode, which step 6 (#715) turns into property tests:
 
-- A PR holds its own work and the work it declares, nothing else from the run (#727).
+- A PR holds its own work and the work it declares, nothing else from the run (#727). At a
+  seam the bundle stays on the run's line, and its PR carries every earlier-wave branch
+  there.
 - A fold never puts on the line work that would undo other work there, and never keeps the
   commits of a closed or skipped bundle (#623, #673, #672).
 - A branch the line took is held to the head it was taken at; a rewrite stops the run (#633,

@@ -265,7 +265,7 @@ The reviewer attempts causal adequacy (correctness step 5) advisory, and may fla
 
 How this is enforced mechanically by the driver is the subject of [03 - Cycle Automation](03-cycle-automation.md) §Independence is enforced by the orchestrator.
 
-**Ownership, beside independence.** The annotations in the layout below — (you), (builder), (gates), (reviewer), (publisher), (driver) — are enforced, not descriptive: each bundle file has one owner beat, and a file its owner did not write is not evidence. A builder cannot produce `check-gates.json`, `check-review.md` or `SUMMARY.md`, and cannot change `brief.md`; the driver refuses the build and restores the bundle ([03 - Cycle Automation](03-cycle-automation.md) §Evidence is owned by the beat that wrote it).
+**Ownership, beside independence.** The annotations in the layout below — (you), (builder), (gates), (reviewer), (publisher), (driver) — are enforced, not descriptive: each bundle file has one owner beat, and a file its owner did not write is not evidence. A build after which `check-gates.json`, `check-review.md` or `SUMMARY.md` appeared in the bundle, or `brief.md` changed, is refused, and the driver puts back what it can. A confined builder cannot make those writes in the first place; the files carry no provenance of their own yet ([03 - Cycle Automation](03-cycle-automation.md) §Evidence is owned by the beat that wrote it).
 
 ---
 

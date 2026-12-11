@@ -45,8 +45,8 @@ status: active
 
 - **Leaf / model leaf** — a point where a model is invoked. The leaves fill *artifacts*;
   they never decide control flow. There are **eight** roles, all steps within beats: six
-  in every cycle (planner, builder, reviewer, signoff, publisher, act) and two optional
-  ones (sizer, splitter).
+  standard ones (planner, builder, reviewer, signoff, publisher, act; Act runs across
+  cycles, at its cadence, not once per cycle) and two optional ones (sizer, splitter).
   - **planner** — Plan (interactive): turns the human's documents into `brief.md`; also
     the one that runs `pdca split` on itself when a brief is really several slices
     (issue #358; see splitter, below).

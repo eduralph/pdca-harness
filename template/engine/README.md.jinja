@@ -67,8 +67,8 @@ driver) and in CI (`{{ cli_name }} gates --working-tree`) — single-sourced, no
     no test ran is `UNVERIFIABLE` (exit 77 → §6 NEEDS-HUMAN), not a pass and
     not a fail. A gate never turns "no evidence" into a verdict.
   - **`UNVERIFIABLE` is not a failure, and not a pass either (issue #1060).** A gating
-    row with no verdict makes the overall result `unverifiable` unless another gating row
-    failed: `{{ cli_name }} gates` then exits 77, CI is not green, and a re-gate between
+    row that is `UNVERIFIABLE` makes the overall result `unverifiable` unless another gating
+    row failed (a deferred row counts neither way): `{{ cli_name }} gates` then exits 77, CI is not green, and a re-gate between
     waves stops rather than build on a tree nothing checked. So a gating check that cannot
     run where it is invoked (a tool missing on the CI runner) fails that step: install the
     tool there, or make the check advisory.

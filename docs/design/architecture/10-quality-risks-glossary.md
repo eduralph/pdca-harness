@@ -55,7 +55,7 @@ tags:
 | Beat | One of Plan, Do, Check, Act. There are exactly four. |
 | Step | A stage within a beat. Check has four: gates, review, sign-off, publish. |
 | Bundle | One contribution's directory, `results/issue_<id>/`; its files are its state. |
-| Leaf | A point where a model runs inside a beat. Six run in every cycle (planner, builder, reviewer, sign-off, publisher, act); the sizer, the splitter and the two advisory pools are optional. |
+| Leaf | A point where a model runs inside a beat. Six are standard (planner, builder, reviewer, sign-off, publisher, act; act runs at its cadence, not once per cycle); the sizer, the splitter and the two advisory pools are optional. |
 | Brief | `brief.md`, the spec every later step is measured against. |
 | Evidence owner | The one beat allowed to write a given bundle file (`state.EVIDENCE_OWNERS`). |
 | Output directory | Where one Do's builder writes, in `<instance>.pdca-do/`, outside the bundle and the worktree (`$PDCA_DO_OUTPUT`). |

@@ -87,7 +87,8 @@ Read by leaf, the same table is:
   success criterion, the test file the gate will run, the invariant C5 is judged against.
 - **plan advisory** leaves (optional) — attack C1 before any code is written.
 - **builder** — supplies C3 and the test behind C2 and C4. It decides none of them: it
-  writes outside the bundle, so it cannot write the gate results or the review. A gate
+  writes outside the bundle, and a build after which gate results or a review appeared
+  there is refused. A gate
   element that fails comes back to it on iterate.
 - **reviewer** — writes one advisory row for all eleven elements, so nothing is silently
   skipped. Its weight is on C5 and T5; on the gate elements it re-derives what the gates
