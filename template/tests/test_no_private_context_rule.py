@@ -36,8 +36,9 @@ AGENTS = TEMPLATE / "agents"
 FAMILY_ANSWERS = ("builder_family", "reviewer_family", "interactive_family")
 
 NAMED = re.compile(r"\*\*No private context\.\*\*")
-#: A fenced block is an example, not an instruction: text in it does not state the rule.
-FENCED = re.compile(r"(?ms)^(```|~~~).*?^\1[^\n]*$")
+#: A fenced block or an HTML comment is an example or a note, not an instruction: text in
+#: it does not state the rule. (A fence nested in a longer fence is not told apart.)
+FENCED = re.compile(r"(?ms)^(```|~~~).*?^\1[^\n]*$|<!--.*?-->")
 #: What the rule tells a leaf to leave out: each file must name these, not only the title.
 LEFT_OUT = (re.compile(r"(?i)\b(an)?other checkout\b"),
             re.compile(r"(?i)\bprivate repository or instance\b"),
@@ -74,8 +75,11 @@ def rule_paragraphs(path: Path) -> list[str]:
     is judged at the rule's own name, not at the start of its paragraph: an ``{% if %}``
     opened on the line above, with no blank line between, would otherwise hide it."""
     text = FENCED.sub(lambda m: " " * len(m.group()), path.read_text(encoding="utf-8"))
-    return [block_at(text, m.start()) for m in NAMED.finditer(text)
-            if not inside_a_conditional(text, m.start())]
+    blocks = [block_at(text, m.start()) for m in NAMED.finditer(text)
+              if not inside_a_conditional(text, m.start())]
+    # A tag inside the block could put part of the rule under a condition, leaving only
+    # its name unconditional: such a block does not count.
+    return [block for block in blocks if "{%" not in block]
 
 
 def role_prompts() -> list[Path]:
@@ -85,7 +89,8 @@ def role_prompts() -> list[Path]:
 
 def codex_leaf_rendered() -> bool | None:
     """Whether this instance was rendered with a codex leaf, from its copier answers;
-    ``None`` when there are no answers to read."""
+    ``None`` when there are none to read under the default name (an instance may keep
+    them elsewhere, ``copier copy --answers-file``)."""
     answers = TEMPLATE / ".copier-answers.yml"
     if not answers.is_file():
         return None
@@ -118,8 +123,11 @@ class NoPrivateContextRule(unittest.TestCase):
                 self.assert_states_the_rule(path)
 
     def test_a_fenced_example_does_not_state_the_rule(self) -> None:
-        fenced = "```\n**No private context.** an example\n```\n"
-        self.assertEqual(NAMED.findall(FENCED.sub(lambda m: " " * len(m.group()), fenced)), [])
+        for quoted in ("```\n**No private context.** an example\n```\n",
+                       "<!-- **No private context.** a note -->\n"):
+            with self.subTest(quoted=quoted[:4]):
+                self.assertEqual(
+                    NAMED.findall(FENCED.sub(lambda m: " " * len(m.group()), quoted)), [])
 
     def test_the_shared_context_states_the_rule(self) -> None:
         claude = shipped(TEMPLATE, "CLAUDE")
@@ -139,11 +147,11 @@ class NoPrivateContextRule(unittest.TestCase):
             self.assertFalse(
                 (TEMPLATE / "CLAUDE.md.jinja").is_file(),
                 "the template checkout does not ship AGENTS.md.jinja")
-            self.assertIs(
-                codex_leaf_rendered(), False,
-                "AGENTS.md is missing, and the copier answers do not say this instance "
-                "was rendered without a codex leaf")
-            self.skipTest("rendered with no codex leaf, so AGENTS.md is not shipped")
+            self.assertIsNot(
+                codex_leaf_rendered(), True,
+                "AGENTS.md is missing, though the copier answers name a codex leaf")
+            self.skipTest("no codex leaf in this instance's answers (or no answers under "
+                          "the default name), so AGENTS.md is not expected")
         said = self.assert_states_the_rule(agents).removeprefix("- ")
         self.assertEqual(
             said, self.assert_states_the_rule(shipped(TEMPLATE, "CLAUDE")),
