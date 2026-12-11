@@ -96,9 +96,11 @@ reviewer configured on the builder's vendor (#710).
 ## 8.6 STOP discipline
 
 No leaf marks a PR ready, merges it or approves it; those are the human's. The rule binds
-every leaf. It is enforced for the two that work unattended, the builder and the publisher:
-the `builder_guard` PreToolUse hook for a claude one, a `gh` shim for any other. The
-interactive leaves run with a human at the keyboard and the written rule. Since 0.60 nothing
+every leaf. Two safeguards back it for the builder and the publisher: the `builder_guard`
+PreToolUse hook for a claude one, a `gh` shim on `PATH` for any other. They block the
+`gh pr ready` and `gh pr merge` command paths; they are not an authorization boundary, and
+the shim is skipped when the hook file or `gh` is not found. The other leaves run under the
+written rule and the human at the keyboard. Since 0.60 nothing
 a claude builder loads can switch the hook off ([§8.10](#810-security)). That holds for an
 instance rendered with the guard, the default; one rendered with `ship_merge_guard = false` ships no hook and relies on
 the host's own governance. A builder may still push a feature branch and
@@ -160,7 +162,7 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 
 | Leaf | What confines it |
 |---|---|
-| builder (claude) | Runs in its output directory under a sandbox policy the driver writes and reads back before every launch. Every ambient settings source and MCP server is off. It writes only to the tree it edits, its lane's git dir and its output directory (#1054). |
+| builder (claude) | Runs in its output directory under a sandbox policy the driver writes and reads back before every launch. Every ambient settings source and MCP server is off. Its sandboxed commands write only to the tree it edits, its lane's git dir and its output directory (#1054). A command the instance lists in `[leaves.sandbox].unsandboxed_commands` is exempt here too, not only in Check. |
 | builder (codex) | `--sandbox workspace-write` with cwd in the worktree; it is granted its output directory and the lane's git dirs, never the bundle (#1031). |
 | builder (gemini) | The driver holds its sandbox on against a leftover environment variable or `.env`, and reports an `--include-directories` that widens it (#1098, #1099). |
 | any builder | The output directory is where a builder is told to write; it is a barrier only where the sandbox withholds the bundle (claude, codex). A gemini builder is granted the bundle, so there the comparison after the build is what refuses a planted file. A builder that runs unconfined says so on every Do, and such a build is refused when another bundle changed under it (#1038). Lane git state a builder could have written is never trusted (#1052, #1089). |

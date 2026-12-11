@@ -46,7 +46,9 @@ opens a **draft** PR. Act runs when its cadence is due, over frozen bundles.
 
 1. The pre-dispatch guards run: the dependency guard, and with `size_guard` on the sizer,
    which may leave only `sizing.json` behind (#918).
-2. Do does not start while a file only Check or sign-off writes is in the bundle. It also
+2. Do does not start while a file only Check or sign-off writes is in the bundle. Files that
+   survive an iterate on purpose (`commit-msg.txt`, `pr-description.md`, the driver's
+   ledgers) do not hold it; the builder still may not change them. It also
    refuses a brief with no `Repo + branch target`: there is no tree to build in (#1029).
 3. The driver lists the bundle, keeps the bytes of every file another beat owns, checks the
    lane's git metadata and creates an output directory in `<instance>.pdca-do/`.

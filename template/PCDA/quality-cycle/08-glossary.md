@@ -360,10 +360,11 @@ status: active
 - **builder_guard** — the per-subagent PreToolUse hook (`.claude/hooks/builder_guard.py`)
   that mechanically blocks `gh pr ready` / `gh pr merge` for the builder (and publisher),
   not a global deny.
-- **Seeded policy** — the sandbox settings the driver writes for a Claude leaf and reads back
-  before every launch: sandbox on and failing closed, the credential locations it names denied
-  to sandboxed commands. A leaf whose policy cannot be seeded or read back does not start; a
-  command the instance exempts from the sandbox is outside the policy.
+- **Seeded policy** — the sandbox settings the driver writes for a Claude leaf before every
+  launch: sandbox on and failing closed, the credential locations it names denied to sandboxed
+  commands. A leaf whose policy cannot be built or written does not start. For the builder
+  the driver also reads the file back before the launch and refuses a Do whose settings
+  differ. A command the instance exempts from the sandbox is outside the policy.
 - **Reviewer sandbox posture** — the `pdca doctor` row for each Check leaf: pass under the
   seeded policy, fail for a leaf that rests on a weaker sandbox until the instance records
   why that is accepted.
