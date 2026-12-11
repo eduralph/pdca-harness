@@ -12,7 +12,7 @@ status: active
 
 A working reference for the **PDCA quality cycle** used in this project, and portable to any project where one contribution turns one cycle. Written for the human who authors specs (Plan) and improves the process (Act), for future Claude instances running the contribution work (Do and most of Check), and for anyone wanting to adopt the same cycle elsewhere.
 
-**Built today.** Docs 01–02 describe the *model* and the *artifacts*; doc 03 describes the *automation*. The automation now **ships and runs**: the deterministic driver, the continuous `pdca flow`, the gate runner, the eight model leaves, the sign-off queue, and the Act tooling are all `[built]` (see the maturity legend at the top of [03 - Cycle Automation](03-cycle-automation.md)). What each project still supplies is the tracker-specific Plan scaffolding, the real gate check rows (the status-today column in [04 - Validation Tooling](04-validation-tooling.md)'s tier matrix), and the real leaf commands. The model holds; the orchestration is built.
+**Built today.** Docs 01–02 describe the *model* and the *artifacts*; doc 03 describes the *automation*. The automation now **ships and runs**: the deterministic driver, the continuous `pdca flow`, the gate runner, the eight model leaves, the sign-off queue, the dependency waves, the builder's confinement and the Act tooling are all `[built]` (see the maturity legend at the top of [03 - Cycle Automation](03-cycle-automation.md)). What each project still supplies is the tracker-specific Plan scaffolding, the real gate check rows (the status-today column in [04 - Validation Tooling](04-validation-tooling.md)'s tier matrix), and the real leaf commands. The model holds; the orchestration is built.
 
 ## The cycle in one paragraph
 
@@ -74,6 +74,10 @@ examples:
 ## Changelog
 
 - 2026-06-02 — initial documentation set built from Folds2 source.
+- 2026-12-11 — brought up to harness 0.60: the builder as code under review and evidence
+  ownership (03, 02), leaves without the operator's credentials (03), per-bundle bases, holds
+  and the flow exit status (09, 03), `Merges with` and the `none` wave mode's hold (09), the
+  5/5/1 mapped to the leaves (04), and the matching glossary terms (08).
 
 
 <hr class="__chatgpt_plugin">

@@ -52,6 +52,13 @@ builder's framing must not anchor the reviewer; this is enforced by what the
 driver *does not pass*, not by prompt wording. `build-notes.md` joins the
 human's audit packet at sign-off, beside the independent verdict.
 
+Independence protects the review; **ownership** protects the evidence. Each bundle
+file belongs to one beat, and a file its owner did not write is not evidence. The
+builder writes into an output directory outside the bundle and the driver copies
+in Do's files only, so a builder cannot write the gate results or the summary it
+is judged by. Leaves that read contribution text hold none of the operator's
+logins: the publisher drafts on a copy with no remote, and the driver pushes.
+
 ## The driver — a state machine over files
 
 An issue's state *is* the files in its bundle (`results/issue_<id>/`):
@@ -69,6 +76,12 @@ brief.md                PLANNED            → Do: patch.diff + test + build-not
 
 Properties: **resumable** (crash resumes from file state), **inspectable**
 (`pdca status` is a directory listing), **no model in control flow**.
+
+A batch runs as **dependency waves**: a brief declares `Depends on` and
+`Conflicts with`, the scheduler orders the builds, and `wave_mode` says how one
+wave's accepted work reaches the next (`stack`, `merge` or `none`). A run that
+cannot carry an accepted bundle forward **holds** that bundle, goes on with the
+rest and exits 3 ([Parallel Lanes](quality-cycle/09-parallel-lanes.md)).
 
 ## Maturity ladder — build in order
 
