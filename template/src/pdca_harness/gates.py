@@ -46,20 +46,23 @@ written, the row instead carries ``log_error`` (the reason) so a persistence fai
 never silent — the verdict itself is unaffected either way. ``result`` ∈
 ``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``none``. A ``none`` row is a
 judgment cell decided by the reviewer + human (docs 04 §judgment cell); it is listed for
-matrix alignment and never gates. An ``unverifiable`` row does **not** count toward
-``overall`` (it is not a failure); the driver routes it into SUMMARY §6 NEEDS-HUMAN,
-where the C6 accept-guard forces the human to clear it before sign-off.
+matrix alignment and never gates. A **gating** ``unverifiable`` row is not a failure, but
+it is not a green either: unless a gating row failed, it makes ``overall``
+``unverifiable`` (``fail`` > ``unverifiable`` > ``pass``, :func:`_finalize`, #1060), so no
+reader of ``overall`` takes a verdict the gate never reached for a pass. The driver also
+routes the row into SUMMARY §6 NEEDS-HUMAN, where the C6 accept-guard forces the human to
+clear it before sign-off.
 
 A **``deferred``** row (issue #401) is the fourth member: the gate RAN and found its
 subject **absent by design**, because the artifacts it audits are drafted later — the
 Check-time run of a bundle-scoped T4 contribution row, whose ``commit-msg.txt`` /
 ``pr-description.md`` do not exist until publish. It is declared the same way
 ``unverifiable`` is — a line the gate STARTS with :data:`DEFERRED_MARKER`
-(``PDCA-DEFERRED: <reason>``) while exiting 0 — and, like ``unverifiable``, it does not
-count toward ``overall``. Unlike ``unverifiable`` it is **not** lifted into SUMMARY §6:
-the condition is by-design and its substantive verdict is owed to a later gate, so a §6
-checkbox on every cycle trains the human to tick §6 unread — the guard C6 depends on.
-The deferral is honoured only for a row that is genuinely **re-gated later**
+(``PDCA-DEFERRED: <reason>``) while exiting 0 — but, unlike ``unverifiable``, it does not
+count toward ``overall`` (a gating ``deferred`` row leaves it ``pass``), nor is it lifted
+into SUMMARY §6: the condition is by-design and its substantive verdict is owed to a later
+gate, so a §6 checkbox on every cycle trains the human to tick §6 unread — the guard C6
+depends on. The deferral is honoured only for a row that is genuinely **re-gated later**
 (:func:`_deferrable` → ``publish.publish_gates``); a row nothing re-runs has no later
 verdict to defer to and keeps its pass/fail.
 """
@@ -81,7 +84,9 @@ from .config import Config
 
 # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
 # exit 77 (automake SKIP convention) or a marker line. The marker takes precedence —
-# a gate may exit 0 and still defer to the human. Neither is a failure (see _finalize).
+# a gate may exit 0 and still defer to the human. Neither makes the ROW a failure, but a
+# gating row with no verdict is not green either: it rolls `overall` up to "unverifiable"
+# (see _finalize, #1060), and `pdca gates` exits with this same code for it.
 UNVERIFIABLE_RC = 77
 UNVERIFIABLE_MARKER = "PDCA-UNVERIFIABLE:"
 
@@ -239,7 +244,8 @@ def run_integration(cfg: Config, worktree_path: Path, *, hold_lock: bool = True)
     integration tip the *next* wave will build on. The gate commands run from it and see it
     as ``$PDCA_WORKTREE``, so a project's repo-scoped gate validates the *combination* of
     the waves so far: a result that is red though each fix was green alone means the
-    caller STOPs before building the next wave on it. Never writes a frozen record.
+    caller STOPs before building the next wave on it, and so does one with no verdict
+    (``overall`` ``unverifiable``, #1060). Never writes a frozen record.
 
     Runs under the tree's lifecycle lock (#297 review round 6): a concurrent
     ``pdca sweep`` — or another flow's publish-boundary sweep — must not remove the
@@ -658,8 +664,9 @@ def _attempt(cmd: str, *, cwd: Path, env: dict | None, label: str, bound: int | 
         )
         if rc == progress.TIMEOUT_RC:
             # The oracle did not answer (#368): a timed-out gate is `unverifiable`
-            # (the #46 outcome — routed to SUMMARY §6 NEEDS-HUMAN, kept out of the
-            # gating verdict), never a pass/fail verdict the command did not reach.
+            # (the #46 outcome — routed to SUMMARY §6 NEEDS-HUMAN; a gating one rolls
+            # `overall` up to `unverifiable`, #1060), never a pass/fail verdict the
+            # command did not reach.
             result, evidence = "unverifiable", [f"gate exceeded its {bound}s timeout"]
         else:
             result, evidence = _classify(rc, output, deferrable=deferrable)
@@ -926,11 +933,18 @@ def _merged_env(extra: dict | None) -> dict | None:
 
 # ----------------------------------------------------------------------------
 def _finalize(rows: list[dict], *, name: str, write_to: Path | None) -> dict:
-    # Only a hard `fail` gates. `unverifiable` (#46) and `deferred` (#401) are verdicts the
-    # gate did NOT reach — neither a green nor a gating red — so neither counts toward
-    # `overall`; each has its own downstream route (§6 NEEDS-HUMAN / the later re-gate).
-    gating_fail = any(r["gating"] and r["result"] == "fail" for r in rows)
-    result = {"issue_dir": name, "overall": "fail" if gating_fail else "pass", "rows": rows}
+    # `overall` is the conjunction over the GATING rows of a three-valued verdict,
+    # fail > unverifiable > pass (#1060). `unverifiable` (#46) is a verdict the gate did NOT
+    # reach — neither a green nor a gating red — so it rolls up as its own value, never as
+    # green: a reader of `overall` with no §6 in its path (the CLI's exit code, the flow's
+    # between-waves re-gate) must see that no verdict was reached; the row is also routed to
+    # §6 NEEDS-HUMAN. `deferred` (#401) owes its verdict to the later re-gate that re-runs
+    # the row, so it does not count; nor do `none` rows or advisory rows.
+    gating = {r["result"] for r in rows if r["gating"]}
+    overall = ("fail" if "fail" in gating
+               else "unverifiable" if "unverifiable" in gating
+               else "pass")
+    result = {"issue_dir": name, "overall": overall, "rows": rows}
     if write_to is not None:
         (write_to / "check-gates.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         (write_to / "check-gates.md").write_text(render_md(result), encoding="utf-8")

@@ -23,7 +23,8 @@ installed.
 - **Exit codes** are a contract: **0** did what it says; **1** a bundle or a
   check did not pass, or the command refused to act; **2** bad input (config, an
   unknown id, an unschedulable graph). `pdca flow` adds **3**, a run that held a
-  bundle — see below.
+  bundle, and `pdca gates` adds **77**, a gating row that reached no verdict —
+  see below.
 - **`<id>`** is a tracker issue id as it appears in `results/issue_<id>/`.
   Several commands take none and then act on every bundle that fits.
 
@@ -274,8 +275,11 @@ The same code the driver and CI call. With an id, that bundle's full gate set
 is run and printed, nothing recorded. `--working-tree` runs the repo-scoped
 rows only — the CI merge re-gate. `--promotions` lists the advisory rows that
 have passed in their `promote_after` most recent frozen cycles and so have
-earned promotion to gating (you flip `gating = true` yourself). Exit 1 when the
-gating overall is `fail`, else 0. Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
+earned promotion to gating (you flip `gating = true` yourself). The exit code
+is the gating overall's: 0 on `pass`, 1 on `fail`, and 77 on `unverifiable`,
+when no gating row failed but one could not reach a verdict (a timeout, a
+missing tool, a declared `PDCA-UNVERIFIABLE`). That is not a green exit, so a
+CI step running `--working-tree` goes red on it too. Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
 [05](05-check.md#the-gates-run-automatically).
 
 ### `pdca registry-check` — a manifest line must point at a touched path
@@ -314,7 +318,10 @@ Re-runs the same gate set over a `COMPLETE` bundle and writes an additive,
 dated stamp `revalidation-<date>.json` recording each row's old → new result.
 It never touches `check-gates.json`, `check-gates.md` or §9: the original
 decision stands, and a changed result in either direction is a signal, not a
-verdict.
+verdict. A gating row that was `pass` and is now `fail` is a `regression`; one
+that was already gating when it passed and is now `unverifiable` is
+`lost_verification`, with its own verdict line: the gate can no longer verify
+what the frozen record says passed.
 
 ### `pdca drift` — which published patches no longer apply
 
