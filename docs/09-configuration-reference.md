@@ -44,7 +44,7 @@ The run's shape. Covered in [07](07-crosscutting.md) unless noted.
 
 | Key | Default | What it does |
 |---|---|---|
-| `lanes` | `1` | Worker-pool size for the unattended Do + Check band; Plan, sign-off, publish and Act stay serial. `PDCA_LANES` or `--lanes` override for one run. Gates see their slot as `$PDCA_LANE`. |
+| `lanes` | `1` | Worker-pool size for the unattended Do + Check band; Plan, sign-off, publish and Act stay serial. `PDCA_LANES` or `--lanes` override for one run. Gates see their slot as `$PDCA_LANE`. Keep `1` while the Do builder runs unconfined: such a Do is refused when anything else writes the bundle root while it runs, another lane's included, so a wave of them can be refused on every pass until `max_passes` ([04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)). |
 | `max_passes` | `20` | Build → sign-off passes a wave gets before the driver stops driving a bundle; also sizes the run's pass pool. Never silent: the bundle is named with a resume hint. |
 | `auto_iterate` | `false` | Record `iterate-do` and rebuild while §6 carries implementation findings; human-judgment findings are deferred to the handover. Never accepts. `PDCA_AUTO_ITERATE` or `--auto-iterate` override. |
 | `max_auto_iters` | `3` | Hard cap on automatic rounds per bundle, clamped below `max_passes`. `PDCA_MAX_AUTO_ITERS` overrides. |
@@ -163,7 +163,7 @@ default). Keys every leaf table takes:
 
 | Key | Default | What it does |
 |---|---|---|
-| `sandbox` | `true` | A claude builder (and a variant or escalation rung of family `claude`) runs in its Do output directory under the seed the driver writes there, with Claude Code's sandbox on and fail-closed; Do refuses to launch it on a host where that sandbox cannot start ([04](04-do.md#where-the-claude-builder-runs-issue-1054)). `false` is the opt-out for such a host: no `sandbox` block is seeded, everything else stays, and every Do prints one line saying the builder ran unconfined. Only the boolean `false` turns it off; any other value keeps it on, with a note. |
+| `sandbox` | `true` | A claude builder (and a variant or escalation rung of family `claude`) runs in its Do output directory under the seed the driver writes there, with Claude Code's sandbox on and fail-closed; Do refuses to launch it on a host where that sandbox cannot start ([04](04-do.md#where-the-claude-builder-runs-issue-1054)). `false` is the opt-out for such a host: no `sandbox` block is seeded, everything else stays, and every Do prints one line saying the builder ran unconfined. Such a Do is refused when anything else writes the bundle root while it runs, so run it serially (`[driver].lanes = 1`). It is also refused before launch while a symbolic link to a directory (a linked `completed/`) stands there. Only the boolean `false` turns it off; any other value keeps it on, with a note. |
 
 Array tables that extend a leaf:
 
