@@ -95,6 +95,11 @@ template repo. Bug fixes for the latest release are patch tags, `vX.Y.Z`.
 `copier update --vcs-ref vX.Y.Z` moves to a specific release rather than the
 newest tag.
 
+A release may be preceded by candidates, `vX.Y.0-rcN`. `copier update` treats
+them as pre-releases and skips them, so an instance moves onto a candidate only
+when asked: `copier update --vcs-ref vX.Y.0-rcN`. Updating from a candidate to
+the final `vX.Y.0` is an ordinary `copier update`.
+
 **Merge mode refuses fork PRs (issue #806).** An operator who used
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on
 is now refused, and merges those PRs by hand.
