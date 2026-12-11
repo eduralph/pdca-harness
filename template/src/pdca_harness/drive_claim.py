@@ -43,8 +43,10 @@ adoption) and on merge mode's merge of a prerequisite before wave 0 (#839):
 What the claim does NOT cover is writing to a bundle that nobody is driving: a CSV batch's
 Plan session runs before that batch claims anything, so the planner — or a ``pdca split
 --accept`` it runs — can still rewrite or split a bundle another live run holds, and the
-single-step verbs (``pdca run`` / ``signoff`` / ``publish``) take no claim at all. Stated
-where an operator meets it, in ``docs/07-crosscutting.md`` (§Lanes).
+single-step verbs (``pdca run`` / ``signoff`` / ``publish``) take no claim at all — save
+``pdca run`` settling a round's ``pending`` gate rows, which takes one first and settles
+nothing when it is refused (#1040, ``cli._settle_backstop``). Stated where an operator meets
+it, in ``docs/07-crosscutting.md`` (§Lanes).
 """
 
 from __future__ import annotations

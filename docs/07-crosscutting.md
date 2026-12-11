@@ -600,7 +600,10 @@ The claim covers *driving*, not every write to a bundle, and there is one known
 gap in that: a CSV batch's Plan session runs **before** the batch claims
 anything, so the planner in it — or a `pdca split --accept` it runs — can still
 rewrite the brief of, or split, a bundle another live run holds. Single-step
-verbs (`pdca run`, `signoff`, `publish`) take no claim either.
+verbs (`pdca run`, `signoff`, `publish`) take no claim either, with one exception:
+`pdca run` takes the claim, without waiting, before it settles a round's `pending`
+gate rows (`rounds = "settled"`, [docs 05](05-check.md)), and settles nothing while
+a live run holds it.
 
 Each cycle's Do+Check runs in a dedicated git worktree off the target's base
 (`[driver].worktree`, default `true`) so the primary checkout is never mutated

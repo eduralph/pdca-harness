@@ -65,12 +65,22 @@ gate, so a §6 checkbox on every cycle trains the human to tick §6 unread — t
 depends on. The deferral is honoured only for a row that is genuinely **re-gated later**
 (:func:`_deferrable` → ``publish.publish_gates``); a row nothing re-runs has no later
 verdict to defer to and keeps its pass/fail.
+
+A **``pending``** row (issue #1040) was NOT RUN this round, by design: it declares
+``rounds = "settled"``, and the wave's auto-iterating Check (:func:`run_gates` with
+``defer_settled``) skips it on each round the loop may rebuild. The round that stops for the
+human runs it once (:func:`run_settled`) on the tree that round PINNED — a byte snapshot of
+``patch.diff`` (:data:`SETTLE_PATCH`), the lane's base commit, the verifier's base commit. A
+gating ``pending`` row rolls ``overall`` up as ``unverifiable``; it, the in-progress marker
+(:data:`SETTLE_MARKER`) or a patch that is not the snapshot refuses accept
+(:func:`settle_blockers`).
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -79,7 +89,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import brief, lane, progress, state, worktree
+from . import brief, lane, merged, progress, state, worktree
 from .config import Config
 
 # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
@@ -107,6 +117,16 @@ DEFERRED_MARKER = "PDCA-DEFERRED:"
 # Defined in `state` (next to the archive list that moves it per round) — re-exported
 # here because gates is the writer.
 GATE_LOGS_DIR = state.GATE_LOGS_DIR
+
+# The settled round (issue #1040): a deferred row is recorded PENDING with PENDING_EVIDENCE,
+# and the round's pin goes under SETTLE_KEY (`lane_base`, `verify_base`, `patch_sha256`). The
+# two files are named in `state`, beside the archive list that moves them.
+PENDING = "pending"
+PENDING_EVIDENCE = ('NOT RUN by design — rounds = "settled": runs once, on the round handed to '
+                    "the human (expected; not a finding)")
+SETTLE_KEY = "settle"
+SETTLE_PATCH = state.SETTLE_PATCH
+SETTLE_MARKER = state.SETTLE_MARKER
 
 
 # ----------------------------------------------------------------------------
@@ -191,17 +211,249 @@ def promotion_candidates(cfg: Config) -> list[dict]:
     return out
 
 
-def run_gates(d: Path, cfg: Config) -> dict:
+def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
     """Run every gate for bundle ``d`` (both repo- and bundle-scoped); write JSON.
 
     The FULL output of each check is persisted to ``<d>/gate-logs/<rule_id>.log``
     (issue #370): the 120-char ``path_line`` is the right *summary*, but it must not be
     the entire *record* — a gating red that parks the bundle needs its whole basis
     reconstructable from bundle files alone (the state-is-files doctrine). One file per
-    rule id, overwritten per Check run."""
+    rule id, overwritten per Check run.
+
+    ``defer_settled`` (issue #1040) is passed only by the wave's auto-iterating Check
+    (``driver.advance`` reads ``cfg.defer_settled_rows``): each applicable ``rounds =
+    "settled"`` row (:func:`_settled_ids`, read on every call, so a bad one is always named)
+    is then recorded ``pending`` and the round pinned under :data:`SETTLE_KEY`. A Check that
+    pins nothing over a round that did (``pdca gates``) cannot clear the accept refusal: it
+    keeps the pin — its digest only if its own rows read exactly those bytes (:func:`_attests`),
+    none when the record it replaces lost the pin — and, over the record SUMMARY was assembled
+    from, writes :data:`SETTLE_MARKER` first, so accept waits for SUMMARY to be re-assembled
+    from its rows (``driver.settle``). A snapshot no record or SUMMARY used is a round that died
+    before writing its record: a fresh Check drops it."""
+    settled = _settled_ids(cfg)
+    if not (d / GATES_JSON).exists() and not (d / "SUMMARY.md").exists():
+        with contextlib.suppress(OSError):
+            (d / SETTLE_PATCH).unlink(missing_ok=True)
+    prior, seen = _gates_record(d), _identity(d)
+    pinned = (d / SETTLE_PATCH).exists() or (isinstance(prior, dict) and SETTLE_KEY in prior)
+    if pinned and state.state(d) == state.AWAITING_SIGNOFF:
+        (d / SETTLE_MARKER).write_text("the gate rows were re-run after SUMMARY was assembled "
+                                       "(`pdca gates`, issue #1040)\n", encoding="utf-8")
+    record: dict = {}
     rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
-                       log_dir=d / GATE_LOGS_DIR, confirm=True)
-    return _finalize(rows, name=d.name, write_to=d)
+                       log_dir=d / GATE_LOGS_DIR, confirm=True,
+                       settled=settled if defer_settled else frozenset(), record=record)
+    if not record and pinned:
+        old = prior.get(SETTLE_KEY) if isinstance(prior, dict) else None
+        old = old if isinstance(old, dict) else {}
+        digest = old.get("patch_sha256")
+        record = {**old, "patch_sha256": digest if _attests(d, seen, digest) else None}
+        # A settled row's result here postdates the round's review, as a spliced one's does.
+        rows = [{**r, "settled": True} if r.get("rule_id") in settled else r for r in rows]
+    return _finalize(rows, name=d.name, write_to=d, settle=record or None)
+
+
+def _settled_ids(cfg: Config) -> frozenset[str]:
+    """The ids of the ``[[gates.checks]]`` rows declaring ``rounds = "settled"`` (#1040), read
+    trimmed and case-insensitively. Any value but those two, or a ``"settled"`` row whose
+    ``id`` is empty or shared (:func:`run_settled` finds a row by it; ``config.py:607`` does not
+    uniquify it), runs every round with a stderr line naming the row: the safe side, as for a
+    malformed ``confirm_gating_fail`` (``config.py:620-624``). ``host_ci`` rows never defer."""
+    ids = [c.get("id") for c in [*cfg.gates_checks, *cfg.host_ci_checks]]
+    out: set[str] = set()
+    for chk in cfg.gates_checks:
+        if "rounds" not in chk:
+            continue
+        raw, rid = chk["rounds"], chk.get("id", "")
+        word = raw.strip().lower() if isinstance(raw, str) else None
+        if word == "every":
+            continue
+        if word != "settled":
+            print(f"gates: row {rid!r} declares rounds = {raw!r}, which is neither \"every\" "
+                  "nor \"settled\" — running it every round", file=sys.stderr, flush=True)
+        elif not isinstance(rid, str) or not rid.strip() or ids.count(rid) > 1:
+            print(f"gates: row {rid!r} declares rounds = \"settled\" but its id is empty or "
+                  "shared with another configured row — running it every round (the settled "
+                  "round finds a row by its id)", file=sys.stderr, flush=True)
+        else:
+            out.add(rid)
+    return frozenset(out)
+
+
+def run_settled(d: Path, cfg: Config) -> dict | None:
+    """Settle a round that deferred rows (issue #1040): run each ``pending`` row of ``d``'s
+    ``check-gates.json`` once, on the tree the round pinned, and splice the results over them
+    in ONE write (:func:`_finalize`), so a run that dies part-way leaves them all ``pending``.
+
+    No ref is read: with a lane the tree is rebuilt from the recorded ``lane_base`` and
+    :data:`SETTLE_PATCH` (only while that still holds the recorded bytes), and the verifier gets
+    the recorded ``verify_base``; with none (``lane_base`` null) the rows run in the primary
+    checkout, as every round does there. A row reads ``$PDCA_BUNDLE/patch.diff`` itself, so
+    nothing runs while that is not the recorded bytes (:func:`snapshot_mismatch`), and a write
+    to either file while the rows run, even one putting the same bytes back, discards their
+    results: the rows stay ``pending``. Otherwise every pending id is resolved, so no caller
+    loops on one. A tree that cannot be rebuilt, or a pin that cannot be read, gives the
+    gating ``worktree-mismatch`` red (:func:`_mismatch_row`) and each row ``unverifiable``, as
+    does an id no longer configured (or now shared). Any other runs as configured now, with
+    ``confirm=True``; one whose ``target`` no longer applies is dropped. ``gate-logs/`` is
+    kept, and spliced rows carry ``settled: true``. Returns the record as written, or as found
+    when nothing was spliced; None when it cannot be read."""
+    rec = _gates_record(d)
+    if not isinstance(rec, dict) or not isinstance(rec.get("rows"), list):
+        return None
+    rows = [r for r in rec["rows"] if isinstance(r, dict)]
+    pending = [i for i, r in enumerate(rows) if r.get("result") == PENDING]
+    seen = _identity(d)   # before a byte is read: any write from here on shows
+    if not pending or _mismatch(d, rec) is not None:
+        return rec
+    pin = rec.get(SETTLE_KEY)
+    if not (isinstance(pin, dict) and all(isinstance(pin.get(k), (str, type(None)))
+                                          for k in ("lane_base", "verify_base"))):
+        pin = None
+    lane = pin is not None and pin.get("lane_base") is not None
+    tree = contextlib.ExitStack()
+    run = broken = None
+    try:
+        if pin is None:
+            raise worktree.WorktreeError(
+                f"{d.name}: the round's pin ({SETTLE_KEY!r}) is missing from {GATES_JSON} or "
+                "cannot be read, so the tree its rows ran on cannot be rebuilt")
+        if lane and merged.patch_hash(d, SETTLE_PATCH) != pin.get("patch_sha256"):
+            raise worktree.WorktreeError(
+                f"{d.name}: {SETTLE_PATCH} is missing or is not the bytes the round "
+                "recorded, so the tree its rows ran on cannot be rebuilt")
+        wt, run = tree.enter_context(_rows_on(
+            cfg, d, None, build=lane, log_dir=d / GATE_LOGS_DIR, confirm=True,
+            **({"patch_file": d / SETTLE_PATCH, "base_commit": pin["lane_base"]} if lane
+               else {})))
+        if lane and wt is None:
+            raise worktree.WorktreeError(f"{d.name}: no lane can be rebuilt any more for "
+                                         "the round's rows, which ran on one")
+    except (worktree.WorktreeError, OSError, ValueError) as exc:
+        tree.close()
+        broken = exc
+        print(f"gates: {exc} — failing closed, no settled row was run", file=sys.stderr)
+    labels = _bundle_target(d, cfg.gate_target_match, cfg.gate_target_default,
+                            cfg.gate_target_flags)
+    ran: dict[int, dict | None] = {}   # index of a pending row → its result (None: dropped)
+    with tree:
+        for i in pending:
+            found = [c for c in cfg.gates_checks if c.get("id") == rows[i].get("rule_id")]
+            if broken is not None or len(found) != 1:
+                why = (_reason(broken) if broken is not None
+                       else "row no longer configured" if not found
+                       else "row id now shared by several configured rows")
+                ran[i] = {**rows[i], "result": "unverifiable",
+                          "path_line": f"settled round could not run it: {why}"[:160]}
+            elif not _applies(found[0], ("repo", "bundle"), labels):
+                ran[i] = None   # its `target` no longer applies: skipped, as a skip is today
+            else:
+                ran[i] = run(found[0], cfg.root, pin.get("verify_base"))
+    if _identity(d) != seen or _mismatch(d, rec) is not None:
+        print(f"gates: {d.name}: patch.diff or {SETTLE_PATCH} was written while the settled "
+              "round's rows ran — their results are discarded and the rows stay pending",
+              file=sys.stderr, flush=True)
+        return rec
+    configured: list[dict] = []
+    for i, r in enumerate(rows):
+        if i in ran:
+            if ran[i] is not None:
+                configured.append({**ran[i], "settled": True})
+        elif r.get("result") != "none" or r.get("rule_id"):   # `_assemble_matrix` re-adds
+            configured.append(r)                              # its own placeholders
+    if broken is not None:
+        configured.append(_mismatch_row(broken))
+    # The pin is kept as the round recorded it, readable or not: the accept guard compares the
+    # patch with it (:func:`snapshot_mismatch`), and an unreadable one must still refuse.
+    return _finalize(_assemble_matrix(configured, stub=False), name=d.name, write_to=d,
+                     settle=rec.get(SETTLE_KEY))
+
+
+def _pending_in(rec: object) -> list[dict]:
+    """The rows a ``check-gates.json`` record holds ``pending`` (#1040) — none when it cannot
+    be read (:func:`settle_blockers` refuses that case itself)."""
+    rows = rec.get("rows") if isinstance(rec, dict) else None
+    return ([r for r in rows if isinstance(r, dict) and r.get("result") == PENDING]
+            if isinstance(rows, list) else [])
+
+
+def pending_item(d: Path, row: dict) -> str:
+    """The one wording of a ``pending`` row (#1040) as a §6 item and as an accept blocker, so
+    the blocker ``flow.accept_blockers`` puts into §6 is the row assembly already rendered."""
+    return (f"{row.get('check', '')} NOT RUN on this patch — gate `{row.get('rule_id') or '?'}` "
+            "is `pending` (rounds = \"settled\"): accept is refused until it runs. Run "
+            f"`pdca run {d.name.removeprefix('issue_')}`.")
+
+
+def unsettled(d: Path) -> bool:
+    """Does bundle ``d`` still owe its settled round (#1040) — a ``pending`` row, or the marker
+    of a SUMMARY not yet re-assembled from the rows on record (a settling run that has not
+    finished, or a ``pdca gates`` re-run)? Read by the wave's settle step and sign-off filter
+    and by the ``pdca run`` backstop; the files are the state."""
+    return bool(_pending_in(_gates_record(d))) or (d / SETTLE_MARKER).exists()
+
+
+def snapshot_mismatch(d: Path) -> str | None:
+    """Why bundle ``d``'s ``patch.diff`` is not the bytes its round's rows ran on (#1040), or
+    None when it is or no round pinned it (:func:`_mismatch`)."""
+    return _mismatch(d, _gates_record(d))
+
+
+def settle_due(d: Path) -> tuple[bool, str | None]:
+    """:func:`unsettled` and :func:`snapshot_mismatch` of bundle ``d`` from ONE read of its
+    record, so ``driver.settle`` decides on one view of it."""
+    rec = _gates_record(d)
+    return bool(_pending_in(rec)) or (d / SETTLE_MARKER).exists(), _mismatch(d, rec)
+
+
+def _mismatch(d: Path, rec: object) -> str | None:
+    """:func:`snapshot_mismatch` of the record ``rec`` already read from ``d``, compared as
+    :func:`merged._is_this_patch` compares, so an unreadable patch never matches; nor does an
+    unreadable pin, one with no digest (its rows read other bytes), or none at all beside a
+    surviving :data:`SETTLE_PATCH` (the round's record lost it). Copying the snapshot back is
+    offered only while it still holds the recorded bytes."""
+    if not isinstance(rec, dict) or (SETTLE_KEY not in rec and not (d / SETTLE_PATCH).exists()):
+        return None
+    pin = rec.get(SETTLE_KEY)
+    digest = pin.get("patch_sha256") if isinstance(pin, dict) else None
+    if merged._is_this_patch(d, digest):
+        return None
+    iterate = (f"`pdca signoff {d.name.removeprefix('issue_')} --iterate-do` so the patch is "
+               "Checked again")
+    if digest is None:
+        return ("the gate rows on record attest no one patch.diff (rounds = \"settled\"): it was "
+                "written while they ran, they were re-run (`pdca gates`) on other bytes, or the "
+                f"round's record of it was lost or cannot be read — {iterate}")
+    restore = (f"copy {SETTLE_PATCH} (those bytes) back over patch.diff, or "
+               if merged.patch_hash(d, SETTLE_PATCH) == digest else "")
+    return (f"patch.diff is not the patch the gate rows ran on (rounds = \"settled\") — "
+            f"{restore}{iterate}")
+
+
+def settle_blockers(d: Path) -> list[str]:
+    """Why accept is refused on bundle ``d`` whatever §6 says (#1040): each ``pending`` row,
+    the marker of a SUMMARY not yet assembled from the rows on record, a ``patch.diff`` that is
+    not the snapshot the round's rows ran on, and — failing closed — a ``check-gates.json`` that
+    cannot be read while a snapshot exists. Read from the files alone, so no §6 tick clears one
+    — the record once, each file's digest at most once. Empty for a bundle no round deferred a
+    row of."""
+    iid = d.name.removeprefix("issue_")
+    rec = _gates_record(d)
+    out: list[str] = []
+    if not isinstance(rec, dict) or not isinstance(rec.get("rows"), list):
+        if (d / SETTLE_PATCH).exists():
+            out.append(f"{GATES_JSON} cannot be read while {SETTLE_PATCH} exists, so it cannot "
+                       "be shown that every gate row ran on this patch — `pdca signoff "
+                       f"{iid} --iterate-do` so it is Checked again")
+    else:
+        out.extend(pending_item(d, r) for r in _pending_in(rec))
+    if (d / SETTLE_MARKER).exists():
+        out.append(f"{SETTLE_MARKER}: SUMMARY.md is not yet assembled from the gate rows on "
+                   "record (a run settling them did not finish, or `pdca gates` re-ran them) — "
+                   f"`pdca run {iid}` assembles it")
+    if (why := _mismatch(d, rec)) is not None:
+        out.append(why)
+    return out
 
 
 def _close_matrix_rows() -> list[dict]:
@@ -347,7 +599,9 @@ def _applies(chk: dict, scopes: tuple[str, ...], labels: frozenset[str] | None) 
 
 def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[str, ...],
                 worktree_override: Path | None = None,
-                log_dir: Path | None = None, confirm: bool = False) -> list[dict]:
+                log_dir: Path | None = None, confirm: bool = False,
+                settled: frozenset[str] = frozenset(),
+                record: dict | None = None) -> list[dict]:
     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
     # working-tree and integration re-gates keep one run per row, so a red there blocks
@@ -359,6 +613,24 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
         return _assemble_matrix([], stub=True)
 
     labels = _bundle_target(bundle, cfg.gate_target_match, cfg.gate_target_default, cfg.gate_target_flags)
+    # The settled round (issue #1040): ``settled`` names the rows the caller defers
+    # (:func:`run_gates`). Each one that applies here is recorded `pending` instead of run,
+    # and the round's tree is PINNED for the run that settles it (:func:`run_settled`): the
+    # rows run on a byte snapshot of patch.diff, and ``record`` gets the lane's base commit
+    # (resolved by the gate read itself, after its own fetch — never a separate earlier
+    # read), the commit the per-fix verifier resets to, and the snapshot's digest — none when
+    # either file was written while the rows ran (:func:`_attests`). A round that defers
+    # nothing — every caller but the wave's auto-iterating Check — takes today's path: no
+    # snapshot, no record, the verifier's symbolic base ref.
+    defer = frozenset(
+        chk.get("id") for chk in cfg.gates_checks
+        if isinstance(chk.get("id"), str) and chk.get("id") in settled
+        and _applies(chk, scopes, labels)
+    ) if bundle is not None and worktree_override is None else frozenset()
+    snap = _snapshot_patch(bundle) if defer else None
+    if snap is None:
+        defer = frozenset()   # no snapshot, no pin: run every row (fail toward running it)
+    pin: dict = {}
     # Worktree isolation (issue #94): if Do ran in an isolated worktree, gates test THAT
     # tree — expose it as $PDCA_WORKTREE so a gate cmd targets it, not the host checkout.
     # ``worktree_override`` (the wave integration re-gate, #wave-model) points the
@@ -367,38 +639,43 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
     # as base + patch.diff on every gating read — the lane is a warm checkout cache, never a
     # trusted content cache — and, when a DIFFERENT bundle owns the lane, spills to an
     # ephemeral OVERFLOW tree (when `[driver].overflow` > 0) instead. An overflow tree
-    # (`ovf_primary` not None) is torn down in the finally once the gates run. A tree that
+    # is torn down by :func:`_rows_on` once the gates run. A tree that
     # cannot be made to match patch.diff raises WorktreeError: fail CLOSED with a synthetic
     # gating red — never run gates over mismatched content, never emit green for it (#296).
     # The lane lock (#296 review) is entered via `hold` and kept for the WHOLE gate run,
     # not just the reconstruction — so a concurrent reconstruction can't clean this run's
-    # outputs mid-command; released in the finally. A busy lane (an in-flight Do, another
+    # outputs mid-command; released by :func:`_rows_on`. A busy lane (an in-flight Do, another
     # gate run) raises WorktreeError → the same fail-closed red as a mismatched tree.
-    hold = contextlib.ExitStack()
-    if worktree_override is not None:
-        wt, ovf_primary = worktree_override, None
-    elif bundle is not None:
-        try:
-            wt, ovf_primary = worktree.for_gate(bundle, cfg, hold=hold)
-        except worktree.WorktreeError as exc:
-            hold.close()
-            print(f"gates: {exc} — failing closed, no gate was run", file=sys.stderr)
-            return _assemble_matrix([_row(
-                "C4 Verification (worktree mismatch)", "fail",
-                oracle="worktree reconstruction (base + patch.diff)",
-                rule_id="worktree-mismatch", path_line=str(exc).splitlines()[0][:160],
-                gating=True, element="C4")], stub=False)
-    else:
-        wt, ovf_primary = None, None
-    if log_dir is not None:
-        # One evidence set per Check run (issue #370): clear the previous run's logs, so
-        # gate-logs/ holds exactly THIS run's files — a check since removed from the
-        # config leaves no stale log masquerading as current evidence. A non-directory
-        # squatting on the path survives this (ignore_errors) and is surfaced per row as
-        # ``log_error`` by _write_gate_log — visibly, never silently (#370 iteration 2).
-        shutil.rmtree(log_dir, ignore_errors=True)
-    configured: list[dict] = []
+    rows_on = contextlib.ExitStack()
     try:
+        wt, run = rows_on.enter_context(_rows_on(
+            cfg, bundle, worktree_override,
+            build=worktree_override is None and bundle is not None, log_dir=log_dir,
+            confirm=confirm,
+            **({"patch_file": bundle / SETTLE_PATCH, "record": pin} if defer else {})))
+    except worktree.WorktreeError as exc:
+        if snap is not None:
+            with contextlib.suppress(OSError):  # nothing ran, so nothing was deferred
+                (bundle / SETTLE_PATCH).unlink(missing_ok=True)
+        print(f"gates: {exc} — failing closed, no gate was run", file=sys.stderr)
+        return _assemble_matrix([_mismatch_row(exc)], stub=False)
+    configured: list[dict] = []
+    verify_pin = None
+    with rows_on:   # from here on, whatever raises releases the lane and any overflow tree
+        if defer and any(_verifies_base(c) for c in cfg.gates_checks
+                         if _applies(c, scopes, labels)):
+            # After the tree is built, before any row runs (#1040): the commit the verifier's
+            # ladder ref names now. Exported in place of the ref in both of the round's passes,
+            # so the verifier resets to one base however far the ref moves meanwhile. A ref
+            # that does not resolve (no git target) is not pinned: the verifier gets the ref.
+            verify_pin = worktree.commit_of(bundle, cfg, _base_ladder(cfg, bundle)[1])
+        if log_dir is not None:
+            # One evidence set per Check run (issue #370): clear the previous run's logs, so
+            # gate-logs/ holds exactly THIS run's files — a check since removed from the
+            # config leaves no stale log masquerading as current evidence. A non-directory
+            # squatting on the path survives this (ignore_errors) and is surfaced per row as
+            # ``log_error`` by _write_gate_log — visibly, never silently (#370 iteration 2).
+            shutil.rmtree(log_dir, ignore_errors=True)
         for chk in cfg.gates_checks:
             if not _applies(chk, scopes, labels):
                 if chk.get("scope", "repo") in scopes and chk.get("target") and labels is not None:
@@ -406,11 +683,12 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
                           f"(target={chk.get('target')}, bundle labels {set(labels)})",
                           file=sys.stderr, flush=True)
                 continue
-            configured.append(_run_one(chk, cfg=cfg, cwd=cwd, bundle=bundle,
-                                       runner=cfg.gates_runner,
-                                       worktree_path=wt,
-                                       default_timeout=cfg.gates_default_timeout_secs,
-                                       log_dir=log_dir, confirm=confirm))
+            if defer and isinstance(chk.get("id"), str) and chk.get("id") in defer:
+                print(f"  · gate {chk.get('id')} scheduled for the settled round "
+                      "(rounds = \"settled\") — recorded pending", file=sys.stderr, flush=True)
+                configured.append(_pending_row(chk))
+                continue
+            configured.append(run(chk, cwd, verify_pin))
         # Host-only CI parity rows ([gates] host_ci, issue #311): commands the host's CI
         # runs on every PR but the delegated gate runner does not cover (a spell-checker,
         # a docs lint). Unlike the rows above (cwd=cfg.root; each command must target
@@ -435,16 +713,111 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
                         gating=bool(chk.get("gating", True)),
                         element=chk.get("tier", "T4")))
                 else:
-                    configured.append(_run_one(chk, cfg=cfg, cwd=wt, bundle=bundle,
-                                               runner=cfg.gates_runner, worktree_path=wt,
-                                               default_timeout=cfg.gates_default_timeout_secs,
-                                               log_dir=log_dir, confirm=confirm))
-    finally:
-        if ovf_primary is not None and wt is not None:
-            worktree.overflow_remove(ovf_primary, wt)
-        hold.close()
+                    configured.append(run(chk, wt))
+    if defer and record is not None:
+        digest, seen = snap
+        if not _attests(bundle, seen, digest):
+            print(f"gates: {bundle.name}: patch.diff or {SETTLE_PATCH} was written while the "
+                  "round's rows ran — this round attests no one patch (rounds = \"settled\")",
+                  file=sys.stderr, flush=True)
+            digest = None
+        record.update({"lane_base": pin.get("base"), "verify_base": verify_pin,
+                       "patch_sha256": digest})
     # Overlay the configured gate results onto the complete 5/5/1 matrix.
     return _assemble_matrix(configured, stub=False)
+
+
+@contextlib.contextmanager
+def _rows_on(cfg: Config, bundle: Path | None, tree: Path | None, *, build: bool,
+             log_dir: Path | None, confirm: bool, **pin):
+    """Hold the tree a Check's rows read and run them on it, the one way: a round's rows and
+    the settled round's (#1040) run only through here, so neither drifts from the other.
+    ``build``: :func:`worktree.for_gate` builds it (``pin``: a snapshot and a commit) under
+    the lane lock, held until the rows are done, then an overflow tree is removed; one it
+    cannot build raises ``WorktreeError``, nothing held. Otherwise ``tree`` is used as it is.
+    Yields ``(tree, run)``: ``run(chk, cwd, base_pin=None)`` runs one row on it."""
+    with contextlib.ExitStack() as hold:
+        ovf = None
+        if build:
+            tree, ovf = worktree.for_gate(bundle, cfg, hold=hold, **pin)
+
+        def run(chk: dict, cwd: Path, base_pin: str | None = None) -> dict:
+            return _run_one(chk, cfg=cfg, cwd=cwd, bundle=bundle, runner=cfg.gates_runner,
+                            worktree_path=tree, default_timeout=cfg.gates_default_timeout_secs,
+                            log_dir=log_dir, confirm=confirm, base_pin=base_pin)
+        try:
+            yield tree, run
+        finally:
+            if ovf is not None and tree is not None:
+                worktree.overflow_remove(ovf, tree)
+
+
+def _mismatch_row(exc: BaseException) -> dict:
+    """The synthetic gating red for a tree that could not be made to match the patch (#296):
+    no gate ran, so nothing may read green. Shared by the Check run and the run that settles
+    a round (:func:`run_settled`, #1040)."""
+    return _row("C4 Verification (worktree mismatch)", "fail",
+                oracle="worktree reconstruction (base + patch.diff)",
+                rule_id="worktree-mismatch", path_line=_reason(exc)[:160],
+                gating=True, element="C4")
+
+
+def _reason(exc: BaseException) -> str:
+    """The first line of ``exc``'s message, or its type's name when it has none: the one read
+    of an error into a row's evidence, so an empty message cannot raise there (#1040)."""
+    return next((ln for ln in str(exc).splitlines() if ln.strip()), type(exc).__name__)
+
+
+def _pending_row(chk: dict) -> dict:
+    """A ``rounds = "settled"`` row this round did not run (#1040), built as the host-CI
+    ``unverifiable`` row is, with the row's own rule id, gating, element and label."""
+    return _row(f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}", PENDING,
+                oracle=chk.get("cmd", "") or chk.get("subcmd", ""), rule_id=chk.get("id", ""),
+                path_line=PENDING_EVIDENCE, gating=bool(chk.get("gating", True)),
+                element=chk.get("tier", ""))
+
+
+def _snapshot_patch(d: Path) -> tuple[str, tuple] | None:
+    """Copy ``d``'s ``patch.diff`` byte for byte to :data:`SETTLE_PATCH` — the patch a round
+    that defers a row builds its tree from (#1040). Returns the copy's digest and the two
+    files' :func:`_identity`, patch.diff's taken before it is read so that a write racing the
+    copy shows; None when it cannot be copied, which defers nothing."""
+    before, snapshot = _identity(d)[0], d / SETTLE_PATCH
+    try:
+        snapshot.write_bytes((d / "patch.diff").read_bytes())
+        seen = (before, _identity(d)[1])
+        digest = merged.patch_hash(d, SETTLE_PATCH)
+        if digest is None:
+            raise OSError("the copy cannot be read back")
+    except OSError as exc:
+        print(f"gates: {d.name}: could not snapshot patch.diff to {SETTLE_PATCH} ({exc}) — "
+              "running every row this round", file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError):
+            snapshot.unlink(missing_ok=True)
+        return None
+    return digest, seen
+
+
+def _identity(d: Path) -> tuple:
+    """What any write to ``d``'s ``patch.diff`` or :data:`SETTLE_PATCH` changes, one that puts
+    the same bytes back included (#1040): each file's inode, size and timestamps. A write
+    moves the ctime, and nothing can set that back. None for a file that is not there."""
+    out: list[tuple | None] = []
+    for name in ("patch.diff", SETTLE_PATCH):
+        try:
+            st = (d / name).stat()
+        except OSError:
+            out.append(None)
+        else:
+            out.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(out)
+
+
+def _attests(d: Path, seen: tuple, digest: object) -> bool:
+    """Did every row that ran since ``seen`` (:func:`_identity`) read the bytes ``digest``
+    names (#1040)? Only if neither file was written meanwhile — the bytes at either end
+    would miss an edit put back before the last row ended — and patch.diff is those bytes."""
+    return _identity(d) == seen and merged._is_this_patch(d, digest)
 
 
 def _delegated_cmd(chk: dict, runner: str) -> tuple[str, str]:
@@ -508,10 +881,28 @@ def _verifies_base(chk: dict) -> bool:
     return bool(chk.get("verifies_base", chk.get("tier") == "C4"))
 
 
+def _base_ladder(cfg: Config, bundle: Path) -> tuple[str, str]:
+    """``(variable, ref)``: the one base export the per-fix verifier gets — the ladder
+    :func:`_run_one` documents, resolved in its order. Read there and by the settled round's
+    pin (#1040), so the commit a round pins is the one this ref names."""
+    onto = brief.onto_branch(bundle / "brief.md")
+    if onto is not None:
+        return "PDCA_BASE", f"{onto[0]}/{onto[1]}"
+    from . import publish  # lazy: publish imports leaves→gates; avoid an import cycle
+    # The stack base publish applies (#927): none under `[driver].wave_mode = "none"`,
+    # where publish commits onto the brief's base, so the gate is told that (rung 3).
+    stack_base = publish.applied_stack_base(cfg, bundle).branch()
+    if stack_base:
+        return "PDCA_VERIFY_BASE", f"origin/{stack_base}"
+    base = brief.base_branch(bundle / "brief.md", cfg.default_branch)
+    return "PDCA_BRIEF_BASE", f"{cfg.base_remote}/{base}"
+
+
 def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: str = "",
              worktree_path: Path | None = None,
              default_timeout: int | None = None,
-             log_dir: Path | None = None, confirm: bool = False) -> dict:
+             log_dir: Path | None = None, confirm: bool = False,
+             base_pin: str | None = None) -> dict:
     # ``cfg`` is required (issue #387): the bundle-scoped base export resolves the brief's
     # own base as `<cfg.base_remote>/<branch or cfg.default_branch>` — the same ref publish
     # commits against — so it cannot be derived from the check row alone.
@@ -565,20 +956,15 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
     # whole-suite row, a docs-lint row, or ANY OTHER bundle-scoped row (scope does not
     # separate them — this project's own T3 row is bundle-scoped too) never asked to
     # reconstruct a base and must not observe one (see :func:`_verifies_base`).
+    #
+    # ``base_pin`` (issue #1040): in a round that defers a `rounds = "settled"` row, the
+    # commit that ref resolved to when the round's tree was built, exported in the same
+    # variable in place of the ref — in both of the round's passes, so the verifier resets to
+    # one base however far the ref moves between them. A commit id is a valid reset target
+    # for the shipped `run-verify.sh`. Unset (every other round), the symbolic ref, as before.
     if bundle is not None and _verifies_base(chk):
-        onto = brief.onto_branch(bundle / "brief.md")
-        if onto is not None:
-            env = {**(env or {}), "PDCA_BASE": f"{onto[0]}/{onto[1]}"}
-        else:
-            from . import publish  # lazy: publish imports leaves→gates; avoid an import cycle
-            # The stack base publish applies (#927): none under `[driver].wave_mode = "none"`,
-            # where publish commits onto the brief's base, so the gate is told that (rung 3).
-            stack_base = publish.applied_stack_base(cfg, bundle).branch()
-            if stack_base:
-                env = {**(env or {}), "PDCA_VERIFY_BASE": f"origin/{stack_base}"}
-            else:
-                base = brief.base_branch(bundle / "brief.md", cfg.default_branch)
-                env = {**(env or {}), "PDCA_BRIEF_BASE": f"{cfg.base_remote}/{base}"}
+        var, ref = _base_ladder(cfg, bundle)
+        env = {**(env or {}), var: base_pin or ref}
     # Under in-driver lane concurrency, expose the worker-slot id so a gate command can
     # scope its checkout / container name / port / scratch per lane (docs 09). Absent
     # (serial driver) → no PDCA_LANE, so gates run exactly as before.
@@ -932,22 +1318,39 @@ def _merged_env(extra: dict | None) -> dict | None:
 
 
 # ----------------------------------------------------------------------------
-def _finalize(rows: list[dict], *, name: str, write_to: Path | None) -> dict:
+def _finalize(rows: list[dict], *, name: str, write_to: Path | None,
+              settle: dict | None = None) -> dict:
     # `overall` is the conjunction over the GATING rows of a three-valued verdict,
     # fail > unverifiable > pass (#1060). `unverifiable` (#46) is a verdict the gate did NOT
     # reach — neither a green nor a gating red — so it rolls up as its own value, never as
     # green: a reader of `overall` with no §6 in its path (the CLI's exit code, the flow's
     # between-waves re-gate) must see that no verdict was reached; the row is also routed to
     # §6 NEEDS-HUMAN. `deferred` (#401) owes its verdict to the later re-gate that re-runs
-    # the row, so it does not count; nor do `none` rows or advisory rows.
+    # the row, so it does not count; nor do `none` rows or advisory rows. A gating `pending`
+    # row (#1040) has not reached a verdict either, so it rolls up as `unverifiable` — no new
+    # value for a reader of `overall` to learn — and never as a pass.
     gating = {r["result"] for r in rows if r["gating"]}
     overall = ("fail" if "fail" in gating
-               else "unverifiable" if "unverifiable" in gating
+               else "unverifiable" if gating & {"unverifiable", PENDING}
                else "pass")
     result = {"issue_dir": name, "overall": overall, "rows": rows}
+    if settle is not None:
+        result[SETTLE_KEY] = settle   # the round's pin (#1040), kept for the accept guard
     if write_to is not None:
-        (write_to / "check-gates.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        (write_to / "check-gates.md").write_text(render_md(result), encoding="utf-8")
+        # Each file is replaced in one step (temp sibling + os.replace, as
+        # autoiterate._write_ledger does), JSON last: a write that dies part-way leaves the
+        # previous record whole, never a torn one. The run that settles a round resumes from
+        # it (#1040), and a torn record would strand the rows it still owes.
+        for fname, text in (("check-gates.md", render_md(result)),
+                            (GATES_JSON, json.dumps(result, indent=2) + "\n")):
+            tmp = write_to / f".{fname}.{os.getpid()}.tmp"
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, write_to / fname)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
     return result
 
 
@@ -1033,8 +1436,12 @@ def render_md(result: dict) -> str:
                       "| Check | Result | Oracle | Rule | Evidence | Gating |",
                       "|---|---|---|---|---|---|"])
         for r in rows:
+            # A `pending` row (#1040) did not run, by design — shown so, for the reviewer and
+            # the human alike, rather than as a result a reader might take for a verdict.
+            shown = ("NOT RUN — scheduled for the settled round (expected; not a finding)"
+                     if r["result"] == PENDING else r["result"])
             lines.append(
-                f"| {r['check']} | {r['result']} | {r['oracle']} | "
+                f"| {r['check']} | {shown} | {r['oracle']} | "
                 f"{r['rule_id'] or '—'} | {r['path_line'] or '—'} | "
                 f"{'yes' if r['gating'] else 'no'} |"
             )

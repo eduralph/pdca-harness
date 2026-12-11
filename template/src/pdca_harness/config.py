@@ -352,6 +352,13 @@ class Config:
     # ``test_an_adopted_wave_only_gets_what_is_left_of_the_run_budget``). A run that adopts
     # nothing cannot reach the pool at all, so the clamp holds there exactly as before.
     max_auto_iters: int = 3
+    # RUNTIME ONLY, never read from pdca.toml (issue #1040): True while the wave driver
+    # (``flow._drive_wave``) runs an auto-iterating build-all, so the Check it drives records
+    # the `rounds = "settled"` gate rows `pending` and the round handed to the human runs them
+    # once (``gates.run_settled``). Set and cleared there with try/finally; every other Check
+    # — ``pdca run``, ``pdca gates``, ``flow.flow``, the publish and integration re-gates —
+    # reads False and runs every row, as before.
+    defer_settled_rows: bool = field(default=False, init=False, repr=False, compare=False)
     # Worktree isolation (issue #94): run a cycle's Do/Check in a dedicated git worktree
     # off the target's base, so the host's primary checkout is never mutated in place.
     # On by default; ``[driver].worktree = false`` disables (then Do/Check edit the

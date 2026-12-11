@@ -228,6 +228,7 @@ A Check leaf the harness confines ignores its table, with a note on stderr
 | `scope` | `"repo"` (whole tree; what `gates --working-tree` re-runs in CI) or `"bundle"` (needs `$PDCA_BUNDLE`; local only). |
 | `target` | A label or list; the row runs only when its labels are a subset of the bundle's. |
 | `timeout_secs` | This row's wall clock; `0` opts out of the default. |
+| `rounds` | `"every"` (default) runs the row on every Check round. `"settled"` lets a `pdca flow` wave that auto-iterates skip it on each round the loop may rebuild (recorded `pending`), and run it once, on the round that stops for you, on that round's pinned tree ([05](05-check.md#settled-rows)). Any other value, or a `"settled"` row whose `id` is empty or shared, runs every round, with a warning. |
 | `promote_after` | `N` passing frozen cycles earn the row a listing in `gates --promotions`. |
 | `verifies_base` | `true` marks the row that resets to the bundle's base and receives the base ladder (`PDCA_BASE`, `PDCA_VERIFY_BASE`, `PDCA_BRIEF_BASE`). Undeclared, a `C4` row is assumed to be it. Every row that resets to the base needs it, not only one (the mistake behind Wyrd's diff-coverage finding in [06](06-act.md#the-779-findings-one-review-later)). |
 | `at_publish` | Whether `publish` re-runs the row before pushing. Defaults from `scope`: a bundle-scoped T4 row does, a repo-scoped one does not. Set `false` on a model-backed review row Check already paid for. |

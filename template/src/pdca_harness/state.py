@@ -133,6 +133,18 @@ _QUOTED_SUFFIX = "(quoted from the leaf's own output — not the harness's marke
 # writer) and the archive list below share one spelling.
 GATE_LOGS_DIR = "gate-logs"
 
+# The settled round of gate rows (issue #1040). A `[[gates.checks]]` row may declare
+# `rounds = "settled"`: a wave-driven Check that auto-iterates records it `pending` instead of
+# running it, and the round handed to the human runs it once (``gates.run_settled``) on the
+# same tree that round's other rows ran on. SETTLE_PATCH is the byte copy of patch.diff that
+# tree was built from; SETTLE_MARKER exists from the start of that settling run (or of a
+# `pdca gates` re-run of the round's rows) until the SUMMARY re-assembled from them is
+# written, so a run that died part-way is resumed, not trusted.
+# Named here, like GATE_LOGS_DIR, so the writers (``gates``, ``driver``) and the archive list
+# below share one spelling.
+SETTLE_PATCH = "check-settle.patch"
+SETTLE_MARKER = "check-settle.inprogress"
+
 # Everything Do and Check write, i.e. everything downstream of brief.md. Includes the
 # close marker (issue #60) so an iterate archives it too — reopening a close bundle to a
 # fix path then clears the marker and runs the real Do+Check band.
@@ -179,6 +191,10 @@ DOWNSTREAM_OF_BRIEF = [
     # A refused accept's record (#782): about THIS attempt's patch, so it goes with it, and
     # the count of sessions offered since starts over for the rebuilt attempt.
     SAME_WAVE_REFUSAL,
+    # The settled round's snapshot and its in-progress marker (#1040): both are about THIS
+    # attempt's round, so an iterate archives them with the `pending` rows they belong to.
+    SETTLE_PATCH,
+    SETTLE_MARKER,
 ]
 
 # Cycle artifacts matched by pattern rather than name. ONE definition, read by both
@@ -257,7 +273,8 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "stack-base-tip": OWNER_DRIVER,
     "iteration-v*": OWNER_DRIVER,
     "publish.json": OWNER_DRIVER,
-    # Check: gates, reviewers and their logs, the size measured, the dependency verdict, SUMMARY.
+    # Check: gates, reviewers and their logs, the size measured, the dependency verdict, the
+    # settled round's snapshot and marker (#1040), SUMMARY.
     "check-gates.json": OWNER_CHECK,
     "check-gates.md": OWNER_CHECK,
     GATE_LOGS_DIR: OWNER_CHECK,
@@ -267,6 +284,8 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "check-*.memory.jsonl": OWNER_CHECK,
     "size-signal.json": OWNER_CHECK,
     DEPENDENCY_ADJUDICATION: OWNER_CHECK,
+    SETTLE_PATCH: OWNER_CHECK,
+    SETTLE_MARKER: OWNER_CHECK,
     "SUMMARY.md": OWNER_CHECK,
     # Sign-off and after: the decision (applied with no human present when found), its
     # carry-forward, merge-mode remarks, a refused accept's record (#782), the tracker

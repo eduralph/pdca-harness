@@ -17,7 +17,7 @@ from typing import NamedTuple
 
 from . import brief, doctor, size_signal, state
 from .config import Config
-from .gates import canonical_elements
+from .gates import PENDING, canonical_elements, pending_item
 
 # The two kinds of §6 item (issue #264).
 #   IMPL  — an implementation defect the BUILDER can fix by iterating Do.
@@ -423,6 +423,11 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check
     # runs the gates again, and the next §6 carries it exactly while it still cannot run.
     items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _unverifiable_items(gates_json)]
+    # A row a deferring round recorded `pending` (#1040) has no verdict yet either — the round
+    # handed to the human runs it (`driver.settle`) — so it is the same no-verdict HUMAN item,
+    # telling the human what is owed and what settles it. It is not what refuses accept:
+    # `flow.accept_blockers` reads the row from check-gates.json, so a tick here waives nothing.
+    items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _pending_items(d, gates_json)]
     # A gating row that failed and then passed its one confirm re-run (#371) is recorded
     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
@@ -634,6 +639,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
             "",
             review_text.strip(),
             advisory_block,
+            *_settled_review_note(gates),
             "",
             "## 6. NEEDS-HUMAN — items the human must clear before sign-off",
             _needs_human_block(needs_human),
@@ -745,6 +751,27 @@ def _unverifiable_items(gates: dict) -> list[str]:
         for r in gates["rows"]
         if r.get("result") == "unverifiable"
     ]
+
+
+def _pending_items(d: Path, gates: dict) -> list[str]:
+    """Gate rows recorded ``pending`` (issue #1040) → §6 items naming each row and the command
+    that settles it (``gates.pending_item``). A ``rounds = "settled"`` row a deferring round did
+    not run has no verdict on this patch yet; ``flow.accept_blockers`` refuses accept while it
+    is ``pending``, from the file, whatever this row's box says."""
+    return [pending_item(d, r) for r in gates["rows"] if r.get("result") == PENDING]
+
+
+def _settled_review_note(gates: dict) -> list[str]:
+    """One §5 line when a settled row run after the round's review (#1040, ``settled: true`` —
+    by the settled round, or by a ``pdca gates`` re-run) is not green: the advisory review
+    above did not see its result. No line otherwise, so every other SUMMARY is unchanged."""
+    late = [r.get("rule_id") or r["check"] for r in gates["rows"]
+            if r.get("settled") and r.get("result") not in ("pass", "deferred")]
+    if not late:
+        return []
+    return ["", f"> Note: the review above predates the settled-round gate row(s) "
+                f"{', '.join(late)} (rounds = \"settled\"), which ran after it and are not "
+                "green — it did not see their result; see §3/§4 and §6."]
 
 
 def _flaky_items(gates: dict) -> list[str]:

@@ -17,8 +17,11 @@
 #       row — this script, wired as tier "C4" above — and NONE for any other configured
 #       gate (issue #474): the test base must never diverge from the base publish will
 #       commit to, and only the row that resets to it has any use for it. Each is already
-#       a fully-qualified remote-tracking ref (`<remote>/<branch>`) — use it as-is,
-#       never `origin/$VAR` (that doubles the remote).
+#       a fully-qualified remote-tracking ref (`<remote>/<branch>`), or — in a Check round
+#       that defers a `rounds = "settled"` row (issue #1040) — the commit id that ref
+#       resolved to, so both of that round's passes reset to one base. Either is a valid
+#       reset target: use it as-is, never `origin/$VAR` (that doubles the remote), and
+#       never parse a remote or a branch out of it.
 #         * $PDCA_BASE (issue #54) — the brief's `Onto branch`. Publish appends the fix as a
 #           commit to that existing PR head, so the gate must prove red->green on IT.
 #         * $PDCA_VERIFY_BASE (issue #273) — the wave's folded integration branch
