@@ -45,7 +45,7 @@ LEFT_OUT = (re.compile(r"(?i)\b(an)?other checkout\b"),
             re.compile(r"(?i)\baccount\b"),
             re.compile(r"(?i)\bpersonal detail\b"))
 #: The rule says how a file IS named, so a leaf does not read it as a ban on citing files.
-PATH_IN_TARGET = re.compile(r"(?i)\bpath in the target\b|\bpath outside the target\b")
+PATH_IN_TARGET = re.compile(r"(?i)\bpath in the target\b")
 
 
 def shipped(directory: Path, stem: str) -> Path | None:

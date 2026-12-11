@@ -102,6 +102,8 @@ is the deterministic `{{ cli_name }} publish` step; marking it ready/merge is th
 
 **No private context.** Both files go to the target's host, where everyone who can read
 the target reads them. Write them from the brief, the patch and the target's source.
+Name a file by its path in the target, never by the absolute path of the copy at
+`$PDCA_TARGET` or of any other checkout on this machine.
 Whichever of your inputs it comes from, none of this goes in: no path outside the target,
 no other checkout, no private repository or instance, no account or personal detail,
 nothing about how the operator runs or tests things, and no quote from or link to this
