@@ -74,7 +74,7 @@ Act — without modification; only the Plan-side artifact differs.
 
 ## DO → `patch.diff` + the test + `build-notes.md`
 
-Authored by the **builder** (e.g. Claude Code), production only — implement, nothing else.
+Authored by the **builder** (e.g. Claude Code), production only — implement, nothing else. The builder writes all three into its own output directory, outside the bundle; the driver copies them into the bundle once the builder has exited cleanly ([03 - Cycle Automation](03-cycle-automation.md) §Evidence is owned by the beat that wrote it).
 
 - **`patch.diff`** — the change. MAY be committed and pushed to a feature/draft branch; MUST NOT be merged. A draft PR against the brief's branch target MAY be opened to let CI exercise the patch.
 - **the test** — shipped in the same change, at the location the brief named.
@@ -265,6 +265,8 @@ The reviewer attempts causal adequacy (correctness step 5) advisory, and may fla
 
 How this is enforced mechanically by the driver is the subject of [03 - Cycle Automation](03-cycle-automation.md) §Independence is enforced by the orchestrator.
 
+**Ownership, beside independence.** The annotations in the layout below — (you), (builder), (gates), (reviewer), (publisher), (driver) — are enforced, not descriptive: each bundle file has one owner beat, and a file its owner did not write is not evidence. A build after which `check-gates.json`, `check-review.md` or `SUMMARY.md` appeared in the bundle, or `brief.md` changed, is refused, and the driver puts back what it can. A Claude or Codex builder's sandbox does not grant it the bundle, so it cannot make those writes in the first place; a Gemini builder's does, and there the driver's comparison is what catches them. The files carry no provenance of their own yet ([03 - Cycle Automation](03-cycle-automation.md) §Evidence is owned by the beat that wrote it).
+
 ---
 
 ## Bundle layout
@@ -280,6 +282,7 @@ results/issue_<id>/
                          #         brief.md on iterate-to-Plan); only
                          #         present once an iterate fired (see [03 -
                          #         Cycle Automation](03-cycle-automation.md) §Driver skeleton)
+  sizing.json            # DO    — the sizer's verdict, if enabled    (sizer)
   patch.diff             # DO    — the change                        (builder)
   <test file>            # DO    — ships with the patch              (builder)
   build-notes.md         # DO    — rationale, withheld from reviewer (builder)

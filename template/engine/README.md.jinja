@@ -36,8 +36,8 @@ driver) and in CI (`{{ cli_name }} gates --working-tree`) — single-sourced, no
     translation manifests, file-registration lists, generated assets (e.g.
     `po/POTFILES.{in,skip}`). Treat those as **non-production**: a patch whose only
     non-test change is such a file has nothing to revert that would go red, so
-    `run-verify` must take the **`UNVERIFIABLE` (exit 77)** branch (→ §6 NEEDS-HUMAN,
-    non-gating), not a red→green it is guaranteed to fail. Otherwise a verify-first
+    `run-verify` must take the **`UNVERIFIABLE` (exit 77)** branch (→ §6 NEEDS-HUMAN;
+    not a failure, see below), not a red→green it is guaranteed to fail. Otherwise a verify-first
     bundle (bug already fixed upstream; the patch ships only the regression test + its
     required manifest entry) gets a **false C4 fail**. Keep the non-production set as a
     config list of path globs in your run-verify classification.
@@ -64,8 +64,14 @@ driver) and in CI (`{{ cli_name }} gates --working-tree`) — single-sourced, no
     nothing was selected` vs `runner exited <rc>: the test did not build/import`) — they
     have different causes and the human reading §6 needs different things from each. The
     rule generalises to **every** verification step, not just C4's red leg: a step in which
-    no test ran is `UNVERIFIABLE` (exit 77 → §6 NEEDS-HUMAN, non-gating), not a pass and
+    no test ran is `UNVERIFIABLE` (exit 77 → §6 NEEDS-HUMAN), not a pass and
     not a fail. A gate never turns "no evidence" into a verdict.
+  - **`UNVERIFIABLE` is not a failure, and not a pass either (issue #1060).** A gating
+    row that is `UNVERIFIABLE` makes the overall result `unverifiable` unless another gating
+    row failed (a deferred row counts neither way): `{{ cli_name }} gates` then exits 77, CI is not green, and a re-gate between
+    waves stops rather than build on a tree nothing checked. So a gating check that cannot
+    run where it is invoked (a tool missing on the CI runner) fails that step: install the
+    tool there, or make the check advisory.
 - **Everything else is advisory by default** — `gating = false`. Runtime
   (whole-suite T3), conformance (T1/T2/T4), and interface/E2E tiers all audit code
   the *current* fix did not introduce, so gating them on pre-existing/legacy

@@ -7,7 +7,7 @@ change — `Plan → Do → Check (gates → review → sign-off → publish) �
 only where a human belongs.
 
 The driver is deterministic (state machine + gates + the C6 accept-guard are plain
-code); a model is invoked only at the five **leaves**. See
+code); a model is invoked only at the **leaves**, six standard roles. See
 [PCDA/quality-cycle.md](PCDA/quality-cycle.md) for the model and
 [docs/INTEGRATION.md](docs/INTEGRATION.md) for this project's concretizations.
 
@@ -28,6 +28,9 @@ toolchain is only checked if you declare it — see the last bullet.)
   `codex` — for a *live* `flow`; the `--rehearse` / stub slice needs none. `make install`
   auto-installs a backend with an official installer (currently `claude`); for others (e.g.
   `codex`) it reports the CLI as missing with a hint, and you install it yourself.
+- on Linux, **bubblewrap** and **socat** — the sandbox a Claude builder and a Claude Check
+  leaf run in. `{{ cli_name }} doctor` reports them; where AppArmor blocks the sandbox (Ubuntu
+  24.04 and later), run `sudo make sandbox-install` once.
 - whatever your **gates** shell out to (`pdca.toml` `[[gates.checks]]`) — provision it via
   `[install].extra_bootstrap` (survives `copier update`). Note `make install-check` doesn't run
   that command; declare the tools as `[[doctor.checks]]` rows so `{{ cli_name }} doctor` verifies them.
@@ -65,13 +68,16 @@ steps *within* Check):
    via `--from-csv`) and, with you, writes `{{ bundle_root }}/issue_<id>/brief.md`.
    An unbriefed id is auto-planned; already-briefed ids go straight to Do.
 2. **Do** (headless) — Claude implements the brief: `patch.diff`, the test, `build-notes.md`.
+   The builder writes them outside the bundle and the driver copies them in, and refuses a
+   build after which the gate results or the summary it is judged by appeared there.
 3. **Check** — the deterministic gates run (`→ … still working` heartbeats while
    they do), then a headless advisory reviewer.
 4. **Sign-off** (Check step, interactive) — Claude reviews the result *with* you; you
    clear the §6 items and decide `accept` / `iterate-do` / `iterate-plan`. The driver
    records §9 under the C6 guard.
 5. **Publish** (Check step, interactive, on accept) — Claude drafts the contribution
-   artifacts (commit-msg + PR description) and the driver opens a **draft PR** — the
+   artifacts (commit-msg + PR description), without the forge and git logins the driver removes from its environment
+   and on a copy of the target that has no remote; the driver pushes the branch and opens a **draft PR** — the
    closing work of Check. `--no-publish` skips it; `--rehearse` dry-runs it.
 6. **Act** (interactive, on by default after COMPLETE; `--no-act` to skip) — Claude
    reviews the frozen cycle and suggests process improvements if any are warranted.
@@ -91,6 +97,8 @@ Run the cycle through `{{ cli_name }}` (the console script). `make` is bootstrap
 | `{{ cli_name }} flow <id> … --rehearse` | Dry-run the *same* control flow on stub leaves + stub gates in an isolated bundle root — **no Claude, no live gates, instant**. |
 | `{{ cli_name }} flow <id> … --from-briefs DIR` | Init any missing bundle from `DIR/<id>.md` before driving. |
 | `{{ cli_name }} status` / `queue` | List bundle states / the cheap-first sign-off burn-down. |
+| `{{ cli_name }} waves <id> <id> …` | Preview the dependency waves a batch would run in, without building. |
+| `{{ cli_name }} doctor` | Report every prerequisite, the leaf sandbox included; changes nothing. |
 | `{{ cli_name }} publish <id> [--dry-run]` | Re-publish an accepted bundle as a draft PR (the flow does this on accept). |
 | `{{ cli_name }} signoff <id> --accept` | Record the human Check sign-off (refused while §6 NEEDS-HUMAN is open). |
 | `{{ cli_name }} try <id>` | Launch the patched build from the bundle's worktree so you can hands-on test it during Check (needs `[manual_test].cmd` + `[driver].worktree`). |
@@ -99,6 +107,7 @@ Run the cycle through `{{ cli_name }}` (the console script). `make` is bootstrap
 | `{{ cli_name }} record [<id> …]` | Commit finished result bundles to this repo as one batch commit (needs `[records]` enabled; `pr` mode opens one draft PR). |
 | `make` / `make check` | Self-test (full / fast offline). |
 | `make install` / `make setup` | Bootstrap: console script in `.venv/` / Claude read-permissions. |
+| `sudo make sandbox-install` | Opt-in: let the leaf sandbox start on a host whose AppArmor blocks it. |
 
 If something looks stuck, it isn't — a headless `claude -p` and a long gate print
 nothing until they finish, so the flow shows a `… still working (NmSSs elapsed)`
@@ -130,21 +139,30 @@ feature is a design proposal — it's the exception, authored at Plan.
 
 ```
 src/pdca_harness/   the deterministic driver (state machine, gates, leaves, flow)
+agents/             the leaf role prompts, one per leaf (vendor-neutral)
 engine/             your verification engine — the gate runners gates invoke (you fill in)
 templates/          brief / design-proposal / SUMMARY templates
 {{ bundle_root }}/issue_<id>/  one bundle per issue — the state IS the files here
 pdca.toml           project config: leaves, gates, tracker, paths
 docs/INTEGRATION.md this project's concretizations
 PCDA/               the generic model (reference docs)
-.claude/agents/     the five leaf agents (planner, builder, reviewer, signoff, act)
+.claude/agents/     the leaf agents (planner, builder, reviewer, signoff, publisher, act, …)
 ```
 
 ## Notes
 
 - **Iteration is built in.** `iterate-do` rebuilds against the same brief;
   `iterate-plan` re-opens Plan. The flow loops until `COMPLETE` (bounded).
-- **Nothing is pushed for you.** The builder may open a *draft* PR for CI but can
-  never mark it ready/merge — enforced by `.claude/hooks/builder_guard.py`.
+- **Nothing is merged for you.** Publish pushes a branch and opens a *draft* PR; marking
+  it ready and merging it stay yours. The builder may open a *draft* PR for CI but can
+  never mark it ready/merge — enforced by `.claude/hooks/builder_guard.py`. The one
+  exception is `[driver].wave_mode = "merge"`, which merges the PRs of a batch's earlier
+  waves so the next wave builds on them.
+- **A batch runs in dependency waves.** Briefs declare `Depends on` / `Conflicts with`;
+  `[driver].wave_mode` (`stack`, `merge` or `none`) says how one wave's accepted work
+  reaches the next. A bundle the run cannot carry forward is held and named, the rest
+  goes on, and `{{ cli_name }} flow` then exits 3 (0 all done, or with one id stopped for sign-off; 1 a bundle failed, which
+  wins over 3; 2 bad input).
 - **Rendered from a template.** This project was generated from a Copier PDCA
   template; run `copier update` to pull upstream harness improvements.
 

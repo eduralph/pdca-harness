@@ -119,7 +119,10 @@ overflow = 0
 # / `Conflicts with`): a wave's bundles build in parallel, then its accepted work reaches
 # the NEXT wave's base one of two ways, or (`none`) not at all.
 #   wave_mode = "stack"  (default) — merge each wave's accepted, published PR branches onto a
-#       run-scoped integration branch the next wave builds on; every PR targets the real
+#       run-scoped integration branch; a later-wave bundle is built on a base of its own
+#       that holds only the prerequisites it declares, an earlier-wave `Conflicts with`
+#       partner included (<line>-b<id>; your base when it declares none; the line itself
+#       at a seam, docs 07); every PR targets the real
 #       base. This is PUSH-ONLY (a fork has push), keeps the STOP discipline (the harness
 #       never merges into your target; you merge the PR stack bottom-up with a merge commit,
 #       not squash or rebase), and completes a dependent batch in one run. Each batch gets

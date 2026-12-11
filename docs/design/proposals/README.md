@@ -38,6 +38,14 @@ Recorded here because accepted proposals are not edited:
 - **The §6 parser bugs** #606, #608, #634 and #644 moved to 0.62 to land with step 1; #642
   stays in 0.61.
 
+## Changes since acceptance
+
+- **The milestones of 0002's sequencing table no longer hold** (2026-12-08). 0.61 became
+  security and evidence provenance, and steps 1 and 2 (#712, #711) moved to 0.70. The §6
+  parser bugs no longer wait for step 1: #606 is on 0.61.5, #608 and #634 on 0.61.6, #644
+  on 0.63. The steps, their dependencies and their exit gates are unchanged; the current
+  order is in [architecture §9](../architecture/09-build-order-and-roadmap.md).
+
 ## Candidates
 
 Documents written elsewhere that belong here once someone moves them: wyrd-pdca's

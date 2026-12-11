@@ -37,9 +37,9 @@ python3 -m http.server -d build 8000                   # preview at http://local
 ```
 
 The renderer only fetches `mermaid.min.js` (pinned, into `./.cache/`) if a page
-actually contains a ```mermaid fence — there are none today, so a normal build is
-fully offline. Set `MERMAID_JS` to a local file to skip the download if you add
-one. The scripts are standalone (stdlib + the two deps), no project install
+actually contains a ```mermaid fence. The design docs do, so the first build
+fetches it once; later builds use the cached copy. Set `MERMAID_JS` to a local
+file to skip the download. The scripts are standalone (stdlib + the two deps), no project install
 needed.
 
 ## Editing in Obsidian

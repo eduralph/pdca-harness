@@ -59,6 +59,8 @@ sections:
     props:
       - { term: "No LLM in the gating path", desc: "Blocking a sign-off requires a deterministic red→green proof — not a model's say-so. The reviewer can't block on its own: what it can't settle goes on the human's NEEDS-HUMAN checklist." }
       - { term: "The builder can't ship", desc: "The Do leaf edits code, runs tests, and may push a draft PR — but it can never mark a PR ready or merge it." }
+      - { term: "The builder can't grade itself", desc: "A build is code under review. It runs sandboxed by default and writes to a staging directory; gate results, the review and the sign-off are files only the cycle's own steps may put in a bundle, so a build that plants them is refused." }
+      - { term: "Leaves kept from your logins", desc: "The publisher drafts the commit message and PR text without the forge and git logins the driver knows to remove, on a copy of the target that has no remote; the driver does the push. A Claude reviewer re-runs the fix in a sandbox that denies the credential locations its policy names, and `pdca doctor` reports a reviewer whose sandbox is weaker." }
       - { term: "Draft PR by default", desc: "An accepted fix publishes as a *draft* — a human is always the one who marks it ready." }
       - { term: "Resumable by construction", desc: "State lives in files, not a database. A cycle pauses at a human touch point and resumes later, and one planning session can brief several issues that build unattended and queue for sign-off, cheapest reviews first." }
       - { term: "Provable before you spend", desc: "A full cycle rehearses entirely offline — stub models, stub gates, no network — so you can learn the state machine and prove the plumbing before a single token." }
@@ -68,9 +70,9 @@ sections:
     props:
       - { term: "Parallel processing", desc: "**Many issues at once.** Do and Check run unattended across parallel lane workers — each with its own git worktree and `$PDCA_LANE` slot — while Plan, sign-off, and Act stay serial, so the human touch points never fork." }
       - { term: "Dependency resolution", desc: "**Order computed, not hand-run.** Declare `Depends on:` / `Conflicts with:` and the scheduler levels the batch deterministically — conflicting bundles split into different waves, and an unschedulable graph (a cycle, an unknown prereq) is rejected before any build." }
-      - { term: "Dependency waves", desc: "**A whole chain in one run.** Each wave's accepted work lands on a run-scoped integration branch the next wave builds on, so a *B-needs-A* batch ships as a reviewable PR stack — the harness pushes, it never merges. `pdca waves` previews the plan." }
+      - { term: "Dependency waves", desc: "**A whole chain in one run.** Each wave's accepted work is staged on a run-scoped integration branch, and each later fix is built on only the prerequisites it declares, so a *B-needs-A* batch ships as a reviewable PR stack where merging one PR lands only what was reviewed in it (a PR at a seam, such as work carried from an earlier run, carries the run's whole line) — the harness pushes, it never merges. That is `stack`, the default of three wave modes: `merge` lands each wave before the next builds, and `none` opens one plain draft per fix (a fix that names an existing PR's branch still lands there). A bundle the run cannot carry forward is held and named while the rest goes on. `pdca waves` previews the plan." }
       - { term: "Per-issue model selection", desc: "**The right backend per fix.** Route a bundle's builder by a brief field (`Difficulty: high` → a frontier model) or pin it explicitly (`Do model:` keeps a sensitive fix local). Issues in one wave can run on different models; a repeatedly-failing one escalates." }
-      - { term: "Structured verification", desc: "**Three axes, one verdict.** Correctness as a chain, conformance as a stack, validation as one indivisible judgment — with a red→green proof as the *only* thing allowed to block and the human judgments on an explicit NEEDS-HUMAN checklist." }
+      - { term: "Structured verification", desc: "**Three axes, one verdict.** Correctness as a chain, conformance as a stack, validation as one indivisible judgment — with a red→green proof as the *only* thing allowed to block and the human judgments on an explicit NEEDS-HUMAN checklist. No model decides any of it: leaves supply and advise, gates and the human decide ([the 5/5/1 by leaf](/spec/04-validation-tooling.html#the-551-by-leaf))." }
 
   - eyebrow: "See it for real"
     heading: "A worked example, end to end."
@@ -85,7 +87,7 @@ sections:
   - eyebrow: "How it is built"
     heading: "Documented the way it asks you to document."
     body:
-      - "The harness keeps the four document classes it gives every rendered project: a living [architecture overview](/design/architecture/), append-only [decision records](/design/adr/), [proposals](/design/proposals/) that move from draft to accepted, and [specifications](/design/specs/) under change control — all in the repo, all published here. The project's [governance](/governance/) and code of conduct sit beside them."
+      - "The harness keeps the four document classes it gives every rendered project: a living [architecture overview](/design/architecture/), append-only [decision records](/design/adr/), [proposals](/design/proposals/) that move from draft to accepted, and [specifications](/design/specs/) under change control — all in the repo, all published here. The project's [governance](/governance/) and code of conduct sit beside them. What is built next is in the [roadmap](/design/architecture/09-build-order-and-roadmap.html)."
 
   - eyebrow: "Get started"
     heading: "Render it, prove it offline, wire in your repo."

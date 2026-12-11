@@ -23,7 +23,8 @@ instance; this one governs work on the template itself.)
 
 ## Change discipline
 
-- Every change starts from an issue on the open milestone, and the PR body
+- Every change starts from an issue on an open milestone (a release blocker on the
+  release's milestone, other work on the one a maintainer assigned), and the PR body
   carries a closing reference (`Closes #NNN`) — the `require-linked-issue` check
   enforces it. A PR that delivers only part of an issue uses a non-closing
   `Refs #NNN` instead, so the issue stays open for the rest; the check accepts
@@ -35,6 +36,15 @@ instance; this one governs work on the template itself.)
   body that explains the why.
 - Keep the offline suite green:
   `cd template && PYTHONPATH=src python3 -m unittest discover -s tests`.
+- **No private context.** What you write here (code, comments, docs, commit messages,
+  issues and PR text) is read by everyone who can read this repository. Write from the
+  repository itself, from public sources, and from what you work out from them: new
+  code, tests, findings and reproduction steps are yours to write. Leave out what you
+  know from elsewhere and is not public: a maintainer's machine or local paths, other
+  private repositories and instances, accounts, personal details, and where or how
+  someone runs or tests the harness. If a change seems to need such a fact, ask the
+  maintainer where the answer stays private, not in the issue or the PR, and write down
+  only what they say can be published.
 
 ## Workflows
 

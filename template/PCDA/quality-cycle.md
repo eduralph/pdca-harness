@@ -52,6 +52,17 @@ builder's framing must not anchor the reviewer; this is enforced by what the
 driver *does not pass*, not by prompt wording. `build-notes.md` joins the
 human's audit packet at sign-off, beside the independent verdict.
 
+Independence protects the review; **ownership** protects the evidence. Each bundle
+file belongs to one beat, and a file its owner did not write is not evidence. The
+builder writes into an output directory outside the bundle and the driver copies
+in Do's files only. A Claude or Codex builder's sandbox does not grant it the bundle. A
+Gemini builder's does, since its brief is there, and an unconfined builder can
+write anywhere; for every builder, a build after which gate results or a summary
+appeared in the bundle is refused. That is detection around Do, not provenance:
+the files themselves do not yet record who wrote them. Leaves that read contribution text are kept from the operator's
+logins: the publisher starts without the forge and git logins the driver knows to
+remove and drafts on a copy with no remote, and the driver pushes.
+
 ## The driver — a state machine over files
 
 An issue's state *is* the files in its bundle (`results/issue_<id>/`):
@@ -69,6 +80,13 @@ brief.md                PLANNED            → Do: patch.diff + test + build-not
 
 Properties: **resumable** (crash resumes from file state), **inspectable**
 (`pdca status` is a directory listing), **no model in control flow**.
+
+A batch runs as **dependency waves**: a brief declares `Depends on` and
+`Conflicts with`, the scheduler orders the builds, and `wave_mode` says how one
+wave's accepted work reaches the next (`stack`, `merge` or `none`). A run that
+cannot carry a bundle forward **holds** it, before or after it is built, and goes
+on with the rest. Such a run exits 3, or 1 when another bundle failed
+([Parallel Lanes](quality-cycle/09-parallel-lanes.md)).
 
 ## Maturity ladder — build in order
 

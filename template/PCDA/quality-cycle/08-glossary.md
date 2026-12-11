@@ -44,23 +44,32 @@ status: active
 (doc [03](03-cycle-automation.md))
 
 - **Leaf / model leaf** — a point where a model is invoked. The leaves fill *artifacts*;
-  they never decide control flow. There are **eight**, all steps within beats:
+  they never decide control flow. There are **eight** roles, all steps within beats: six
+  standard ones (planner, builder, reviewer, signoff, publisher, act; Act runs across
+  cycles, at its cadence, not once per cycle) and two optional ones (sizer, splitter).
   - **planner** — Plan (interactive): turns the human's documents into `brief.md`; also
     the one that runs `pdca split` on itself when a brief is really several slices
     (issue #358; see splitter, below).
-  - **builder** — Do (headless): writes `patch.diff` + the named test + `build-notes.md`.
+  - **builder** — Do (headless): writes `patch.diff` + the named test + `build-notes.md`,
+    into its output directory; the driver copies them into the bundle.
   - **reviewer** — Check review step (headless, advisory): writes `check-review.md`.
   - **signoff** — Check sign-off step (interactive): records the human's decision token.
-  - **publisher** — Check publish step (interactive): drafts the contribution artifacts.
+  - **publisher** — Check publish step (interactive): drafts the contribution artifacts,
+    without the forge and git logins the driver removes from its environment, and on a
+    copy of the target that has no remote.
   - **act** — Act (interactive): proposes process deltas.
   - **sizer** — Plan-adjacent (headless): judges a brief's size — `{band,
     independent_outcomes, proposed_seams, confidence}` — but never cuts a split itself.
     Not invoked by the planner; called automatically by the pre-dispatch size guard
     ([03](03-cycle-automation.md) §Pre-dispatch guards), once before Do (paid) and again
-    before Check (its stored verdict, read free).
+    before Check (its stored verdict, read free). May leave only `sizing.json`.
   - **splitter** — Plan-adjacent (interactive): drafts `split-proposal.md` from a brief
     judged oversized, seeded by the sizer's `proposed_seams` where one exists. Invoked by
     `pdca split <id>` — normally the planner itself, inline, mid-Plan-session (issue #358).
+- **Advisory pools** — optional extra reviewers beside the eight: `[[leaves.advisory]]`
+  leaves review the built change in Check next to the reviewer, and
+  `[[leaves.plan_advisory]]` leaves review the brief at Plan exit. Their findings reach §6;
+  they never block on their own.
 - **Leaf mode** — `stub` (offline placeholder; the vertical-slice default) or `command`
   (a real model wired via `argv` in `pdca.toml`).
 - **Interactive vs headless** — interactive leaves hand the terminal to a seeded REPL
@@ -91,6 +100,16 @@ status: active
 - **iteration-v\<N>/** — a prior rejected attempt, archived intact on iterate (`brief.md` included on iterate-to-Plan); moved here, not deleted.
 - **patch.diff** — the Do change. May be pushed to a draft branch; never merged by the
   builder.
+- **Evidence owner** — the one beat that may write a given bundle file (Plan, Do, the
+  driver, Check or sign-off). A file its owner did not write is not evidence
+  ([03](03-cycle-automation.md)).
+- **Output directory** — the fresh directory, outside the bundle and the worktree, that a
+  Do's builder writes its artifacts into (`$PDCA_DO_OUTPUT`).
+- **Copy-in** — the driver's step after a clean builder exit: it copies Do's named files
+  from the output directory into the bundle, `patch.diff` last.
+- **Put-back** — the driver restoring a bundle entry another beat owns that a build changed
+  or removed; that Do is refused.
+- **sizing.json** — the sizer's verdict, the only file a sizer may leave.
 - **the shipped test** — the regression test that fails pre-fix and passes post-fix,
   shipped in the same change.
 - **build-notes.md** — the builder's rationale, **withheld from the reviewer** by the
@@ -223,7 +242,8 @@ status: active
   mechanics, stopping at the draft. In `pdca flow` it runs on every accept (`--no-publish`
   to skip); offline it dry-runs.
 - **draft PR** — the contribution artifact publish opens; it is never marked ready or
-  merged by the harness — that is the human's sign-off disposition.
+  merged by the harness — that is the human's sign-off disposition. (Merge mode is the one
+  exception: there the harness readies and merges the non-final waves' PRs it opened.)
 - **Stack mode / `Onto branch:`** — a publish variant: when the brief declares an
   `Onto branch: <remote>/<branch>`, publish commits the fix onto that *existing* PR's branch
   instead of opening a new PR — the same branch is the test base (`$PDCA_BASE`), commit base,
@@ -242,6 +262,16 @@ status: active
 - **Flow / `pdca flow`** — the continuous orchestrator: Plan → Do → Check(gates → review →
   sign-off → publish) → Act as one run. `pdca flow <ids…>` (or `--from-csv`) runs it for
   several issues from one Plan session, as an ordered sequence of **dependency waves**.
+- **Hold** — a bundle a run sets aside without stopping. An accepted one is kept out of its
+  integration line, or left with no PR for its accepted patch; one not built yet is held
+  because its base could not be built or, under `wave_mode = "none"`, its prerequisite has
+  not merged. The run goes on with the rest, names the bundle and the way out, and exits 3
+  unless another bundle failed ([09](09-parallel-lanes.md)).
+- **Flow exit status** — `0` every bundle finished and none was held (with a single id, a
+  stop for sign-off counts as finished, so 0 is no proof of an accept) · `1` a bundle did not
+  finish and was not held, or a branch the run carried was rewritten after its last fold or
+  could not be checked for that (this wins over 3) · `2` bad input · `3` every bundle finished or
+  was held, and at least one was held.
 - **Batch** — N issues processed together: scrape → draft briefs → one human Plan session →
   `pdca flow <ids…>` (unattended Do+Check) → `pdca queue` (cheap-first sign-off).
 - **Batch selection** — the deliberate, Plan-front choice of *which* issues go in a batch:
@@ -274,32 +304,44 @@ status: active
   a per-fix gate (clean base, blind to other lanes) cannot ([09](09-parallel-lanes.md)).
 - **Dependency wave** — a batch handed to `pdca flow` runs as an ordered sequence of waves
   (`waves.compute_waves`); each wave holds only mutually-independent work that builds in
-  parallel, is signed off + published, then folded onto the integration branch the next wave
-  builds on. No declared fields ⇒ a single wave (the prior sort-by-name pool). `pdca waves`
+  parallel, is signed off + published, then folded onto the integration branch that carries
+  the run's work forward. No declared fields ⇒ a single wave (the prior sort-by-name pool). `pdca waves`
   prints the plan; `pdca status` flags `[blocked-by: <ids>]` ([09](09-parallel-lanes.md)).
 - **`Depends on:` / `Conflicts with:`** — the brief fields the wave scheduler reads.
-  `Depends on:` is the topological edge (the dependent lands in a *later* wave, on the
-  integration branch carrying its prereqs' diffs); `Conflicts with:` is an undirected
+  `Depends on:` is the topological edge (the dependent lands in a *later* wave, on a base
+  carrying its prereqs' diffs); `Conflicts with:` is an undirected
   shared-resource relation that forces the pair into *different* waves. A cycle or a missing
   prerequisite is a **hard error rejected before any build** ([09](09-parallel-lanes.md)).
+- **`Merges with:`** — the brief field naming bundles that must land together. Stack mode is
+  unchanged by it; merge mode refuses such a group before building anything
+  ([09](09-parallel-lanes.md)).
 - **`Depends on (merged)` / `Stacks on`** — *deprecated, still parsed*; both fold into a plain
   `Depends on` edge. Author `Depends on` ([09](09-parallel-lanes.md)).
-- **Integration branch** — the run-scoped branch a wave's published PR branches are merged onto
-  so the next wave builds on them within one run (one per `(repo, base)` target); it carries the
+- **Integration branch** (the **line**) — the run-scoped branch a wave's published PR branches
+  are merged onto so later waves can build on them within one run (one per `(repo, base)`
+  target); it carries the
   PRs' own commits, only grows within a run, and is never merged into the target — **nothing is
   merged into the target by the harness** ([09](09-parallel-lanes.md)).
+- **Per-bundle base** — in stack mode, the branch a later wave's bundle is built on
+  (`pdca-integration/<base>-r<key>-b<id>`): the base as fetched plus the published branches of
+  the bundles it declares, and nothing else from the run. A bundle that declares none is built
+  on the base as fetched ([09](09-parallel-lanes.md)).
+- **Seam** — where a stack-mode bundle stays on the run's line instead of a base of its own: a
+  prerequisite carried from an earlier run, an `Onto branch` member, or a legacy `Stacks on`
+  bundle ([09](09-parallel-lanes.md)).
 - **wave_mode (`stack` / `merge` / `none`)** — how a wave's work reaches the next base
   (`[driver].wave_mode`):
-  **`stack`** (default, fork-safe) folds onto a push-only integration branch and cuts each
-  dependent off it; every PR, own-repo or fork, targets the real base. A later wave's PR carries
-  every earlier-wave branch on the line, not only its prerequisites', and shows their changes
-  until they merge (and, unless the line is a plain chain, until its branch is also updated from
-  the base — see [09](09-parallel-lanes.md)). In stack mode the harness **never merges** (you merge
+  **`stack`** (default, fork-safe) folds onto a push-only integration branch and builds each
+  dependent on a base of its own; every PR, own-repo or fork, targets the real base. A later
+  wave's PR carries the branches of the bundles it declares and shows their changes until they
+  merge; at a seam it carries every earlier-wave branch on the line instead
+  (see [09](09-parallel-lanes.md)). In stack mode the harness **never merges** (you merge
   the PR stack bottom-up with a merge commit, not squash or rebase). **`merge`** (own-repo /
   CD only, needs merge rights) instead **`gh pr merge`s each non-final wave** so the next wave
   builds on the genuinely-merged base. **`none`** carries nothing: each bundle is built on and
   opens its draft PR against its own target base, nothing is folded, readied or merged, and a
-  bundle the run would build may declare no dependency edge ([09](09-parallel-lanes.md)).
+  dependent is held before it is built until its prerequisite's PR has merged into that base
+  ([09](09-parallel-lanes.md)).
 - **Overlap audit** — a post-Do check flagging two same-wave bundles whose patches touch a
   shared file but declared no `Conflicts with` — a likely planner omission ([09](09-parallel-lanes.md)).
 - **regate_between_waves** — opt-in (`[driver].regate_between_waves`): re-run the repo-scoped
@@ -318,6 +360,14 @@ status: active
 - **builder_guard** — the per-subagent PreToolUse hook (`.claude/hooks/builder_guard.py`)
   that mechanically blocks `gh pr ready` / `gh pr merge` for the builder (and publisher),
   not a global deny.
+- **Seeded policy** — the sandbox settings the driver writes for a Claude leaf before every
+  launch: sandbox on and failing closed, the credential locations it names denied to sandboxed
+  commands. A leaf whose policy cannot be built or written does not start. For the builder
+  the driver also reads the file back before the launch and refuses a Do whose settings
+  differ. A command the instance exempts from the sandbox is outside the policy.
+- **Reviewer sandbox posture** — the `pdca doctor` row for each Check leaf: pass under the
+  seeded policy, fail for a leaf that rests on a weaker sandbox until the instance records
+  why that is accepted.
 - **Auto-fixable vs decision-level FAIL** — a mechanical FAIL (lint/format/genuinely-red) is
   auto-fixed and re-run; a FAIL needing a human call goes to §6 NEEDS-HUMAN.
 

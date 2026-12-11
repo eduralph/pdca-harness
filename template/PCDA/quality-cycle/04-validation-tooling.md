@@ -62,6 +62,54 @@ Three observations the matrix makes explicit:
 2. **Tiers 1–4 of conformance plus correctness steps 2 and 4** are the **gates path** — fully mechanical, fully automated, the only thing that blocks accept.
 3. **Correctness step 5, Conformance Tier 5, and the validation act** are the **judgment path** — the reviewer attempts each advisory, then the human signs off in §9. The reviewer never gates; the human never edits the fix at Check time ([01 - The Quality Cycle](01-the-quality-cycle.md) §Where the stages touch).
 
+### The 5/5/1 by leaf
+
+The matrix above says which *component* of Check holds each element. This one says which
+**leaf** touches it. Three roles are kept apart: a leaf **supplies** the thing an element is
+about, the element is **decided** by code or by the human, and other leaves **advise** on it.
+No leaf decides an element.
+
+| Element | Kind | Supplied by | Decided by | Advised on by |
+|---|---|---|---|---|
+| **C1 Spec** | input | **planner**, with the human: `brief.md` | nobody in Check; it is what the rest is measured against | **plan advisory** leaves fault the brief at Plan exit and the planner revises it once; the **reviewer** gives it a row |
+| **C2 Reproduction** | gate | **builder**: the test that must fail before the fix | the gate runner | the **reviewer** re-runs the red leg; an **advisory** leaf may attack it |
+| **C3 Change** | input | **builder**: `patch.diff` | nobody in Check; it is what is being judged | the **reviewer** and the **advisory** leaves read it |
+| **C4 Verification** | gate | **builder**: the same test, now passing; the project's suite | the gate runner | the **reviewer** re-runs the green leg, or reads the gate's log where it cannot |
+| **C5 Causal adequacy** | judgment | — | the human at sign-off | the **reviewer** (its main job) and the **advisory** leaves; the **planner** applies the upstream twin of the reviewer's symptom test to the brief, before any code exists |
+| **T1 Structure**, **T2 Shape**, **T3 Runtime** | gate | the project's gate rows | the gate runner | the **reviewer** gives each a row from its own re-run or the gate's log |
+| **T4 Contribution** | gate | **publisher**: `commit-msg.txt` and `pr-description.md`, written after sign-off | the contribution check. Publish runs a T4 row again before anything is pushed when the row says so: by default a bundle-scoped row does and a repo-scoped one does not, and `at_publish` overrides that either way; in Check such a row reads `deferred` when it declares so, since its subject does not exist yet | the **reviewer** gives it a row |
+| **T5 Judgment** | judgment | — | the human at sign-off | the **reviewer** and the **advisory** leaves |
+| **V Validation** | judgment | — | the human at sign-off, and nobody else | the **reviewer** always writes `NEEDS-HUMAN` here, by design |
+
+Read by leaf, the same table is:
+
+- **planner** — supplies C1. What it writes fixes what C2, C4 and C5 can later prove: the
+  success criterion, the test file the gate will run, the invariant C5 is judged against.
+- **plan advisory** leaves (optional) — attack C1 before any code is written.
+- **builder** — supplies C3 and the test behind C2 and C4. It decides none of them: it
+  writes outside the bundle, and a build after which gate results or a review appeared
+  there is refused. A gate
+  element that fails comes back to it on iterate.
+- **reviewer** — writes one advisory row for all eleven elements, so nothing is silently
+  skipped. Its weight is on C5 and T5; on the gate elements it re-derives what the gates
+  claim; on V it defers to the human. A `NEEDS-HUMAN` row becomes a §6 item; no row blocks
+  on its own.
+- **advisory** leaves (optional) — further lenses on C5 and T5 and on the evidence behind
+  C2 and C4. Their findings reach §6 the same way.
+- **sign-off** — decides nothing. It walks the human through §6 and records the human's
+  decision on C5, T5 and V; the driver writes §9 and refuses an accept while §6 is open.
+- **publisher** — supplies what T4 checks, and cannot push what T4 refuses.
+- **sizer**, **splitter** — hold no element. They judge how large a brief is, not whether a
+  change is right.
+- **act** — holds no element of a cycle. It reads the finished matrices of many cycles and
+  proposes changes to the gates, the brief template and the prompts, which changes what the
+  5/5/1 checks from then on.
+
+Two consequences follow. The six gate elements have no leaf in the deciding column, which is
+what "no model in the gating path" means. And the three judgment elements have only the human
+there, which is why a reviewer or an advisory leaf can add an item to §6 but can never clear
+one.
+
 **Hands-on tooling for the judgment path.** For a validation-act or visual/GUI/manual-repro item the human can't settle by reading — one where you have to *run the patched build* — the driver provides `pdca try <id>`. It launches the project's `[manual_test].cmd` (e.g. `python -m gramps`) from the bundle's per-cycle worktree (the patched tree the gates and reviewer used), handing the human the terminal to drive the app, and exports the same `PDCA_*` env a gate command gets. It is **advisory and read-only** over the harness's state (it decides nothing, mutates no bundle state, imposes no timeout); the human records the outcome in a Manual-verification note and signs off in §9. It complements the `unverifiable` mechanism below — where a gate defers a mechanical check to §6, `pdca try` is how the human then discharges the run-it-yourself part.
 
 **Gate result vocabulary.** A gate-path row's `result` is one of `pass` / `fail` / `unverifiable` / `deferred` / `none`. A gate **passes** iff its command exits 0 and **fails** on any other exit. A gate may instead declare itself **`unverifiable`** when it genuinely *cannot run* its mechanical check (as opposed to running and failing) — exit code **77** (the automake SKIP convention) **or** *declare* it by printing a line that **starts with** **`PDCA-UNVERIFIABLE: <reason>`** (leading whitespace ignored) *while exiting 0 or 77* (the text after the marker is the recorded reason). The marker lets a gate that did **not** fail defer to the human; it is **ignored on any other exit code**, because a gate that exited non-zero has failed whatever it happened to print, and **ignored mid-line**, because the verdict is the gate's to *declare* — the marker anywhere but the front of a line is text the gate merely **relayed** from what it ran. Relying on the marker as a plain substring was unsafe in both directions: a suite in which one check deferred and a *different* test failed carried both the marker and a non-zero exit, and the whole gate was recorded `unverifiable` — which does not count toward `overall`, so a red gate read green; and a gate that exited **0** while relaying a line that merely *quotes* the marker (a child's log, an assertion diff, a source comment a test read back — including the contract sentence in this document) was recorded `unverifiable` too, so a genuine green stopped counting as verified and a genuine red would equally have been laundered into "defer to the human". A gate with no possible verdict has its own channel (exit 77) and must use it rather than piggy-backing on a failure or on something it printed on another process's behalf. A **gating** `unverifiable` row neither silently passes nor hard-fails: unless a gating row failed, it makes `overall` **`unverifiable`** (the rollup over gating rows is `fail` > `unverifiable` > `pass`), so `pdca gates` exits 77 and the flow's between-waves re-gate stops on it — no reader of `overall` takes a verdict the gate never reached for a green. The driver also routes the row into `SUMMARY.md` §6 NEEDS-HUMAN, where the **C6** accept-guard ([06 - Quality-Cycle Guidelines](06-quality-cycle-guidelines.md) §C6) makes the human clear it before accept. This is the mechanism behind "a green mechanical check is not a correctness verification": a gate with nothing to verify says so rather than manufacturing a green. (`none` is the separate non-gating matrix-alignment cell decided on the judgment path.)

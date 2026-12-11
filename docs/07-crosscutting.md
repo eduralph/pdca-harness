@@ -705,8 +705,9 @@ build in parallel; each wave's *accepted* result then becomes the base the next
 wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
 
 - **`"stack"`** (default, fork-safe) — merges each wave's accepted, published PR
-  branches onto a run-scoped integration branch the next wave builds on, and
-  opens every PR against the real base. Push-only, so it works from a fork with
+  branches onto a run-scoped integration branch, builds each later-wave bundle
+  on the part of that work it declares, and opens every PR against the real
+  base. Push-only, so it works from a fork with
   no merge rights, and it keeps STOP discipline — the harness never merges
   anything into your target; you merge the PR stack bottom-up with a merge commit
   (never squash or rebase: they put a change on the base as new commits, not the
@@ -715,9 +716,23 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   stack base and for a bundle another bundle names in `Depends on`,
   `Depends on (merged)` or `Stacks on`, whether it opens a PR or adds an
   `Onto branch` commit to one. The fold puts every published branch of a target
-  on its line, so a later wave's PR carries every earlier-wave branch on the
-  line, not only its prerequisites', and shows their changes until they merge.
-  Once they have all merged, its diff is its own change when the line is a
+  on its line, but a later wave's bundle is built on the line only at a seam
+  (#727). A bundle whose declared prerequisites were all built in this run gets
+  a base of its own, `pdca-integration/<base>-r<key>-b<id>`: your base as just
+  fetched plus the published branches of the bundles it declares, and nothing
+  else from the run. What it declares is its `Depends on` and in-batch
+  `Depends on (merged)` prerequisites, followed through the bundles they name,
+  plus a `Conflicts with` partner built in an earlier wave. Its PR carries
+  those branches and shows their changes until they merge, so merging it lands
+  no other bundle's work. When it declares two prerequisites that merged
+  separately, its diff can keep showing one of them until you "Update branch",
+  for the reason given for a seam below. A bundle that declares none of them is built on your
+  base as fetched. A base that cannot be built holds that bundle alone, and the
+  run goes on. A seam keeps a bundle on the run's line: a prerequisite the
+  pre-wave carry brought from an earlier run (below), an `Onto branch` member,
+  or a legacy `Stacks on` bundle. Its PR then carries every earlier-wave branch
+  on the line, not only its prerequisites', and shows their changes until they
+  merge. Once they have all merged, its diff is its own change when the line is a
   plain chain: one branch per earlier wave, and no newer base taken in (your
   base did not move between the wave-0 publishes and the run's first fold, and
   no fold merged it in — see below). Otherwise a fold merge commit joined
@@ -800,7 +815,10 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   declare `Conflicts with: <the other id>` in the held bundle's brief, then
   rebuild it on a base that holds the other one. Re-run a held partner only
   once that rebuilt bundle's PR has merged into your base. A branch that
-  conflicts with work an earlier wave put on the line still stops the run, and
+  conflicts with the own change of a bundle an earlier wave put on the line, or
+  of a finished bundle the run carried onto it, is held the same way when the
+  line without that bundle takes it cleanly. A conflict no bundle on the line
+  accounts for still stops the run, and
   so does one that conflicts only with a newer base the fold merged in during
   the wave (a PR of the wave merged and its branch was deleted meanwhile).
 

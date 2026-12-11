@@ -36,6 +36,8 @@ cross-cycle Act review.
   docs/
     INTEGRATION.md          # YOUR repo's concretizations — fill the TODOs
   src/pdca_harness/         # the deterministic driver (state machine over bundles)
+  agents/                   # the leaf role prompts, one per leaf (vendor-neutral)
+  engine/                   # YOUR verification engine: the runners the gates invoke
   templates/                # brief / SUMMARY / tracker-comment / pr-description tpls
   examples/toy/             # a worked brief the driver can advance offline
   results/                  # per-cycle bundles land here
@@ -68,6 +70,9 @@ declare it — see the last bullet.)
   `leaves_mode = "command"`; the stub slice needs none). `make install` auto-installs a backend
   that has an official installer (currently `claude`); for others (e.g. `codex`) it reports the
   CLI as missing with an install hint — you install it yourself.
+- **bubblewrap** and **socat** on Linux — the sandbox a Claude builder and a Claude Check
+  leaf run in. `pdca doctor` reports them; on a host whose AppArmor blocks unprivileged user
+  namespaces (Ubuntu 24.04 and later), `sudo make sandbox-install` lets the sandbox start.
 - your project's **gate toolchain** (e.g. `cargo`, `pytest`, `npm`) — instance-owned, never
   hardcoded in the harness. `[install].extra_bootstrap` in `pdca.toml` provisions it, but
   `make install-check` doesn't run that command; declare the tools as `[[doctor.checks]]` rows
@@ -159,6 +164,18 @@ isolated bundle root.
   cheap-first burn-down. A run's pass budget is `[driver].max_passes` (`PDCA_MAX_PASSES` /
   `pdca flow --max-passes N`); a bundle still iterating when it runs out is named with a
   `pdca flow <id>` resume hint, never silently dropped.
+- **Dependency waves, three ways** — several ids run as waves ordered by each brief's
+  `Depends on` / `Conflicts with`. `[driver].wave_mode` picks how one wave's work reaches the
+  next: `stack` (the default) opens draft PRs stacked on a base that holds only the
+  prerequisites each one declares, so merging a PR lands only what was reviewed in it
+  (at a seam, such as a prerequisite carried from an earlier run or a legacy `Stacks on`
+  chain, the PR carries the run's whole line instead);
+  `merge` (own-repo) merges each non-final wave before the next builds; `none` opens one
+  plain draft PR per fix (an `Onto branch` fix still lands on the PR it names), and a
+  dependent waits for its prerequisite to merge. A bundle the
+  run cannot place is held and named instead of stopping the run, and the run then exits 3
+  (1 if another bundle failed)
+  ([walkthrough 07](docs/07-crosscutting.md#waves-in-execution)).
 - **Auto-iterate on implementation findings** — `[driver].auto_iterate`
   (`PDCA_AUTO_ITERATE` / `pdca flow --auto-iterate`, **off by default**) lets the driver
   record `iterate-do` and rebuild unattended while §6 still carries a `gate` cell of the
@@ -174,9 +191,23 @@ isolated bundle root.
 - **Per-cycle worktree isolation** — a cycle's Do/Check run in a git worktree off the
   target base (`[driver].worktree`, on by default), so the host's primary checkout is
   never mutated; the builder + gates see it as `$PDCA_WORKTREE` (doc 04).
+- **The builder is code under review** — a build writes to a staging directory outside the
+  bundle. The driver copies in only Do's own files, puts back any bundle input the build
+  changed, and refuses gate results, a review or a sign-off it did not produce itself. A
+  Claude builder runs in a sandbox the driver seeds, with your own settings, hooks and MCP
+  servers off; Codex and Gemini builders are held in theirs, and a build that runs
+  unconfined says so ([walkthrough 04](docs/04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).
+- **Leaves kept from your logins** — the driver removes the forge and git logins it knows of
+  from the publisher leaf's environment and gives it a copy of the target with no remote.
+  The publisher is not sandboxed: it keeps its model login and your home directory
+  ([walkthrough 03](docs/03-plan.md#stop-discipline)). A Claude Check leaf always runs under
+  a seeded policy whose sandbox denies the credential locations it names; a command you
+  exempt from the sandbox is outside that. `pdca doctor` reports a reviewer whose sandbox
+  is weaker ([walkthrough 05](docs/05-check.md#the-leaf-sandbox)).
 - **Mechanical STOP discipline** — `.claude/agents/builder.md` + a PreToolUse hook
   block the builder from marking a PR ready/merging; `reviewer.md` has execute-only
-  scope; the decorrelated reviewer path is cross-vendor Codex via `AGENTS.md`.
+  scope; the decorrelated reviewer path is cross-vendor Codex via `AGENTS.md`. The
+  contributing PR is cut, pushed and opened as a draft by the driver, never by a leaf.
 - **Act tooling (L4)** — `pdca act index` is a read-only index of frozen cycles
   that surfaces §6/§7/§10 and recurring signals; `pdca act log` scaffolds a dated
   act-log entry with the considered bundles + patterns pre-filled (the deltas stay
@@ -191,7 +222,10 @@ real model leaves (swap `leaves_mode = "command"` in `pdca.toml`). The
 scaffolding for every rung exists; what remains is project-specific gate code and
 the model-command wiring.
 
-See `template/PCDA/quality-cycle.md` for the model and the maturity ladder.
+See `template/PCDA/quality-cycle.md` for the model and the maturity ladder. What the
+harness itself builds next is in the
+[roadmap](docs/design/architecture/09-build-order-and-roadmap.md); why the driver is shaped
+the way it is, in the [design documentation](docs/design/README.md).
 
 ## Releases
 
@@ -206,14 +240,17 @@ final `vX.Y.0` are tagged on that branch, and fixes for a candidate land there (
 direction, as ADR-0020 §4 allows). `main` moves on to the next version meanwhile, and the
 previous release branch stays live until `vX.Y.0` ships.
 
-The queue for the next release is a single open **GitHub milestone**:
+Work is planned in **GitHub milestones**, one per theme, several open at a time:
 
-- There is always **one open milestone — the next version to ship** (the highest released
-  tag's minor `+ 1`). It is the live "in work" list.
-- **New issues are filed against that open milestone**, so it shows what's actively being
-  worked toward the next release.
-- **When that version is released** — cut as a `vX.Y.0` tag, not a candidate — its milestone is **closed and a
-  new milestone one minor higher is opened**. New issues then go there. Repeat.
+- The **lowest-numbered open milestone is the one in work**. Between a release's first candidate and its final tag, that milestone holds only what
+  blocks the final tag, and the next one is already in work on `main`.
+- **A new issue starts with no milestone** and the `new` label. A maintainer sets its
+  milestone, by theme and not by date, and the label comes off.
+- **A milestone closes when its version is released** — cut as a `vX.Y.0` tag, not a
+  candidate. A tag need not match a milestone: a release can be cut from part of one.
+
+The milestones and their order are in the
+[roadmap](docs/design/architecture/09-build-order-and-roadmap.md).
 
 Each change ships as its own pull request with a linked issue (one logical change per PR).
 
