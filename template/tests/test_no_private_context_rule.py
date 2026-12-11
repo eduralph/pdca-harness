@@ -9,8 +9,11 @@ guidance, and it only works where the leaf reads it:
 
 * the instance's shared context, ``AGENTS.md`` (codex) and ``CLAUDE.md`` (claude), which
   must say the same thing, since which one a leaf loads depends on its vendor;
-* the role prompt of every leaf that writes prose, because a headless leaf does not start
-  in the instance root and ``AGENTS.md`` renders only for an instance with a codex leaf.
+* the role prompt of every leaf whose text reaches the records, the tracker or the
+  target's host, because a headless leaf does not start in the instance root and
+  ``AGENTS.md`` renders only for an instance with a codex leaf. That includes the sizer
+  and the splitter: the sizer's seams feed the splitter, and ``split --accept`` files the
+  splitter's child briefs as tracker issues.
 
 This asserts the *property* per file, not one exact sentence, the way
 ``test_leaf_scratch_discipline.py`` does: the rule is named, it says what to leave out and
@@ -28,9 +31,12 @@ from pathlib import Path
 TEMPLATE = Path(__file__).resolve().parents[1]
 AGENTS = TEMPLATE / "agents"
 
-#: The leaves that write prose into the bundle or for the target's host.
+#: The leaves whose text reaches the bundle's records, the tracker or the target's host.
 PROSE_LEAVES = ("planner", "builder", "reviewer", "publisher",
-                "adversary", "code-review", "plan-reviewer")
+                "adversary", "code-review", "plan-reviewer", "sizer", "splitter")
+#: The copier answers that put a codex leaf in an instance; ``copier.yml`` renders
+#: ``AGENTS.md`` exactly when one of them is ``codex``.
+FAMILY_ANSWERS = ("builder_family", "reviewer_family", "interactive_family")
 
 NAMED = re.compile(r"\*\*No private context\.\*\*")
 #: What the rule tells a leaf to leave out: each file must name these, not only the title.
@@ -49,13 +55,12 @@ def shipped(directory: Path, stem: str) -> Path | None:
                  if (directory / n).is_file()), None)
 
 
-def paragraphs(text: str) -> list[tuple[int, str]]:
-    """(offset, whitespace-normalized block) for each paragraph; a list item is a block of
-    its own, so a rule written as one bullet is not merged with its neighbours."""
-    out = []
-    for match in re.finditer(r"(?s)\S.*?(?=\n\n|\n- |\Z)", text):
-        out.append((match.start(), " ".join(match.group().split())))
-    return out
+def block_at(text: str, offset: int) -> str:
+    """The whitespace-normalized paragraph around ``offset``; a list item is a block of its
+    own, so a rule written as one bullet is not merged with its neighbours."""
+    start = max(text.rfind("\n\n", 0, offset) + 2, text.rfind("\n- ", 0, offset) + 1, 0)
+    ends = [e for e in (text.find("\n\n", offset), text.find("\n- ", offset)) if e >= 0]
+    return " ".join(text[start:min(ends, default=len(text))].split())
 
 
 def inside_a_conditional(text: str, offset: int) -> bool:
@@ -66,9 +71,22 @@ def inside_a_conditional(text: str, offset: int) -> bool:
 
 
 def rule_paragraphs(path: Path) -> list[str]:
+    """Each paragraph that names the rule where every instance renders it. The conditional
+    is judged at the rule's own name, not at the start of its paragraph: an ``{% if %}``
+    opened on the line above, with no blank line between, would otherwise hide it."""
     text = path.read_text(encoding="utf-8")
-    return [p for off, p in paragraphs(text)
-            if NAMED.search(p) and not inside_a_conditional(text, off)]
+    return [block_at(text, m.start()) for m in NAMED.finditer(text)
+            if not inside_a_conditional(text, m.start())]
+
+
+def codex_leaf_rendered() -> bool | None:
+    """Whether this instance was rendered with a codex leaf, from its copier answers;
+    ``None`` when there are no answers to read."""
+    answers = TEMPLATE / ".copier-answers.yml"
+    if not answers.is_file():
+        return None
+    said = dict(re.findall(r"(?m)^(\w+):\s*['\"]?([\w-]+)", answers.read_text(encoding="utf-8")))
+    return any(said.get(key) == "codex" for key in FAMILY_ANSWERS)
 
 
 class NoPrivateContextRule(unittest.TestCase):
@@ -108,7 +126,16 @@ class NoPrivateContextRule(unittest.TestCase):
     def test_agents_md_and_claude_md_say_the_same(self) -> None:
         agents = shipped(TEMPLATE, "AGENTS")
         if agents is None:
-            self.skipTest("AGENTS.md renders only for an instance with a codex leaf")
+            # Only an instance rendered with no codex leaf may lack it. The template
+            # checkout, and an instance whose answers name a codex leaf, must ship it.
+            self.assertFalse(
+                (TEMPLATE / "CLAUDE.md.jinja").is_file(),
+                "the template checkout does not ship AGENTS.md.jinja")
+            self.assertIs(
+                codex_leaf_rendered(), False,
+                "AGENTS.md is missing, and the copier answers do not say this instance "
+                "was rendered without a codex leaf")
+            self.skipTest("rendered with no codex leaf, so AGENTS.md is not shipped")
         said = self.assert_states_the_rule(agents).removeprefix("- ")
         self.assertEqual(
             said, self.assert_states_the_rule(shipped(TEMPLATE, "CLAUDE")),
