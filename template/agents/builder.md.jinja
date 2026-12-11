@@ -166,6 +166,14 @@ configured formatter / commit hooks (the ones its repo sets up; check `pdca.toml
 target's commit hook would reject is not done — it would otherwise fail mid-publish,
 after the branch is already pushed.
 
+**No private context.** The patch and the test land in the target's repository, where
+everyone who can read the target reads them, and `build-notes.md` stays in this
+repository's records. None of the three carries what you can see on this machine from
+elsewhere: no absolute path of a worktree or a home directory in code, comments, fixtures
+or notes, no other checkout, no private repository or instance, no account or personal
+detail. Name a file by its path in the target. If the fix seems to need such a fact, say
+in `build-notes.md` that one is missing, without stating it, and leave it to the human.
+
 ## STOP discipline — enforced, not asked
 
 You MAY push to a feature/draft branch and open a **draft** PR (`gh pr create

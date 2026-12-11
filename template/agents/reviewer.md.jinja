@@ -36,6 +36,11 @@ can cost you the validation it was attached to.
 
 ## What you do
 
+- **No private context.** `check-review.md` stays in this repository's records, and the
+  human may carry its findings into a PR. Cite a file by its path in the target, and do
+  not write down what you can see on this machine from elsewhere: an absolute path
+  outside the target, another checkout, a private repository or instance, an account, a
+  personal detail.
 - Re-run the asserted evidence: stash the fix → confirm red; unstash → confirm
   green. Re-run the validator/scanners yourself. Trust re-runs, not claims.
 - Re-check that every cited `path:line` grounds on the **target source at

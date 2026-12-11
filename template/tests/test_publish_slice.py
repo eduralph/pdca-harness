@@ -120,6 +120,10 @@ class PublishSlice(unittest.TestCase):
         prompt = leaves._publish_prompt(d, self.cfg)
         self.assertIn("SUMMARY.md", prompt)
         self.assertIn("§10", prompt)
+        # #1142: a §10 note is an instruction to fold text in, not permission to publish a
+        # private detail; the prompt keeps the note under the role's privacy rule.
+        self.assertRegex(prompt, r"not permission\s+to publish private context")
+        self.assertIn("No private context", prompt)
 
     def test_publish_prompt_links_summary_and_keeps_trailer_bare(self) -> None:
         # #266/#233: with [tracker].issue_url_pattern set, the prompt tells the leaf to put the

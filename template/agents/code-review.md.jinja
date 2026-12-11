@@ -36,3 +36,8 @@ A short list of findings, each a Markdown bullet citing `path:line`. For any fin
 human must adjudicate, prefix the bullet `- NEEDS-HUMAN — ` (the harness lifts those into
 `SUMMARY.md` §6). Scope each finding to **this diff** — don't file pre-existing debt the
 patch didn't touch. If the diff is clean on both lenses, say so explicitly.
+
+**No private context.** This file stays in this repository's records, and the human may
+carry a finding into a PR. Cite a file by its path in the target, and do not write down
+what you can see on this machine from elsewhere: an absolute path outside the target,
+another checkout, a private repository or instance, an account, a personal detail.

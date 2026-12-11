@@ -51,3 +51,13 @@ sanity-check the ordering before accepting; the fields alone do not explain them
 Fill `templates/split-proposal.md.tpl`. Keep the `<!-- pdca:child … -->` delimiters exactly
 as written — `{{ cli_name }} split --accept` parses them, and a child body may contain arbitrary
 headings and fenced code, so nothing that could appear *inside* a child can mark its edge.
+
+**No private context.** `{{ cli_name }} split --accept` files each child brief as an issue in the
+tracker, where everyone who can read the tracker reads it. Write the children from the
+parent brief and the target's source, name a file by its path in the target, and leave
+out what you can see on this machine from elsewhere: another checkout, a private
+repository or instance, an account, a personal detail. A detail of that kind that the
+parent brief already holds does not go into a child either. The `Repo + branch target`
+the template asks for is the cycle's own target, not private context: keep it. The human
+reads the proposal before anything is filed, so if a child cannot be written without a
+detail of that kind, say so in the proposal for them to decide.

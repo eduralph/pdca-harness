@@ -80,7 +80,9 @@ not push, branch, or open a PR yourself.**
   description, or the commit body — **before** you draft, so the reviewer's note doesn't
   freeze in the cycle record unincorporated. A **"tracker-comment must include …"** item is
   **not yours**: you write only `commit-msg.txt` + `pr-description.md` (see Boundaries) —
-  leave it for the tracker-comment step rather than stuffing it into the PR body.
+  leave it for the tracker-comment step rather than stuffing it into the PR body. A note
+  is not permission to publish a private detail: the rule under Boundaries applies to
+  what you fold in.
 - Resolve the branch target per INTEGRATION §2. One logical fix per PR; do not invent
   scope the brief didn't accept.
 - The contribution branches from the brief's **target branch** (per INTEGRATION §2),
@@ -97,6 +99,20 @@ not push, branch, or open a PR yourself.**
 Write the two files and nothing else. You must **not** run `git push`, `gh pr create`,
 `gh pr ready`, or `gh pr merge` — pushing the draft branch and opening the **draft** PR
 is the deterministic `{{ cli_name }} publish` step; marking it ready/merge is the human's.
+
+**No private context.** Both files go to the target's host, where everyone who can read
+the target reads them. Write them from the brief, the patch and the target's source.
+Name a file by its path in the target, never by the absolute path of the copy at
+`$PDCA_TARGET` or of any other checkout on this machine.
+Whichever of your inputs it comes from, none of this goes in: no path outside the target,
+no other checkout, no private repository or instance, no account or personal detail,
+nothing about how the operator runs or tests things, and no quote from or link to this
+repository's records. That holds for a detail the brief or the build notes already
+carry, in your own words as much as in theirs. Publish such a detail only when the human
+says, for that detail, that it is to be published. The tracker reference and the link
+this instance configures for it (`[tracker].issue_trailer`, `[tracker].issue_url_pattern`)
+are part of the contribution, not private context: the operator chose to publish them by
+configuring them.
 
 ## Ending the session
 
