@@ -198,13 +198,21 @@ See `template/PCDA/quality-cycle.md` for the model and the maturity ladder.
 Versions are git tags of the form `vX.Y.0` — a minor bump per release; each tag is
 annotated with its release notes (`git show vX.Y.0`). Bug fixes for the latest release ship
 from its release branch, `release/X.Y`, as patch tags (`vX.Y.Z`); the branch is retired when
-the next `vX.Y.0` ships. The queue for the next release is a single open **GitHub milestone**:
+the next `vX.Y.0` ships.
+
+A release may start with **release candidates**, tagged `vX.Y.0-rcN` and published as GitHub
+pre-releases. The first candidate cuts `release/X.Y` from `main`; later candidates and the
+final `vX.Y.0` are tagged on that branch, and fixes for a candidate land there (in either
+direction, as ADR-0020 §4 allows). `main` moves on to the next version meanwhile, and the
+previous release branch stays live until `vX.Y.0` ships.
+
+The queue for the next release is a single open **GitHub milestone**:
 
 - There is always **one open milestone — the next version to ship** (the highest released
   tag's minor `+ 1`). It is the live "in work" list.
 - **New issues are filed against that open milestone**, so it shows what's actively being
   worked toward the next release.
-- **When that version is released** — cut as a `vX.Y.0` tag — its milestone is **closed and a
+- **When that version is released** — cut as a `vX.Y.0` tag, not a candidate — its milestone is **closed and a
   new milestone one minor higher is opened**. New issues then go there. Repeat.
 
 Each change ships as its own pull request with a linked issue (one logical change per PR).
