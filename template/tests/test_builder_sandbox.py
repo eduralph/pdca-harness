@@ -40,6 +40,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess as sp
 import tempfile
@@ -65,6 +66,10 @@ FAMILIES = (("claude", ["claude", "-p"]),
             ("generic", ["local-build"]))
 #: What `git worktree add` writes into a linked worktree's `commondir`.
 COMMONDIR = b"../..\n"
+#: The line the check after the builder prints for each file it put back or removed, or
+#: could not put back; group 1 is the path, as JSON.
+PUT_BACK = re.compile(r'— ("(?:[^"\\]|\\.)*"), which git reads to find a repository and its '
+                      r'settings, was changed while the builder ran; ')
 
 
 def _claude_builder_ready(case: unittest.TestCase, root: Path) -> None:
@@ -106,6 +111,33 @@ def _git_dir(tree: Path) -> Path:
     out = sp.run(["git", "-C", str(tree), "rev-parse", "--git-dir"], capture_output=True,
                  text=True, check=True).stdout.strip()
     return (Path(out) if Path(out).is_absolute() else tree / out).resolve()
+
+
+def _tree(root: Path) -> dict[str, object]:
+    """Every path at and under ``root``, read without following a link: ``"dir"``, a link's
+    ``("link", target)``, or a file's bytes."""
+    out: dict[str, object] = {}
+
+    def walk(p: Path, rel: str) -> None:
+        if p.is_symlink():
+            out[rel] = ("link", os.readlink(p))
+        elif p.is_dir():
+            out[rel] = "dir"
+            for name in sorted(os.listdir(p)):
+                walk(p / name, f"{rel}/{name}")
+        else:
+            out[rel] = p.read_bytes()
+
+    walk(root, ".")
+    return out
+
+
+def _put_back_under(err: str, root: Path) -> list[str]:
+    """The lines of ``err`` saying a file at or under ``root`` was put back or removed, or
+    could not be (:data:`PUT_BACK`)."""
+    return [ln for ln in err.splitlines()
+            if (m := PUT_BACK.search(ln))
+            and (root == (p := Path(json.loads(m[1]))) or root in p.parents)]
 
 
 def _stage(dest: Path) -> None:
@@ -940,6 +972,375 @@ class TheAuditAfterTheBuilder(_Case):
         with mock.patch.object(os, "scandir", side_effect=failing):
             err = self._copy_in_refused(lambda rec: hidden.update(on=True))
         self.assertIn("could not finish checking", err)
+
+
+# --------------------------------------------------------------------------------------
+# After the builder: nothing is put back, removed or run through a directory that no longer
+# stands as it did at launch (#1089). An unconfined builder can swap its lane, the common dir,
+# `worktrees/`, a git dir there or a directory above one of them for another directory or a
+# link to another repository (the instance's, say); a put-back there lands in that
+# repository. `worktrees/` and a git dir there, once replaced (even by the same bytes), are
+# not listed or read either. Each cell's stand-in for it is a repository of its own under the
+# test's tmp dir.
+# --------------------------------------------------------------------------------------
+class TheAuditGoesThroughNoMovedDirectory(_Case):
+
+    swapped = False  # set once the builder's act has swapped a directory (`_swap`)
+
+    def _stand_in(self) -> Path:
+        """A separate git repository with one commit, standing in for the instance."""
+        repo = self.tmp / "stand-in"
+        sp.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "kept.txt").write_text("kept\n", encoding="utf-8")
+        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
+                     ("add", "-A"), ("commit", "-q", "-m", "stand-in")):
+            self._git(*args, cwd=repo)
+        return repo
+
+    def _swap(self, path: Path, there: Path | None = None) -> None:
+        """The builder's act: the directory ``path`` renamed aside — out of the repository, so
+        no git dir it held turns up in `worktrees/` under another name — and, in its place, a
+        link to ``there`` or, with no ``there``, a new directory holding a copy of what it
+        held."""
+        aside = self.tmp / f"{path.name}-aside"
+        os.rename(path, aside)
+        if there is not None:
+            os.symlink(there, path, target_is_directory=True)
+        else:
+            shutil.copytree(aside, path, symlinks=True)
+        self.swapped = True
+
+    def _git_after_the_swap(self):
+        """`worktree._git_out` — the one runner of every git the driver's lane code runs —
+        wrapped: the patch, and the directory each git ran in once the builder swapped one."""
+        ran: list[Path] = []
+        real = leaves.worktree._git_out
+        self.swapped = False
+
+        def spy(repo, *a, **kw):
+            if self.swapped:
+                ran.append(Path(repo))
+            return real(repo, *a, **kw)
+
+        return mock.patch.object(leaves.worktree, "_git_out", spy), ran
+
+    def _reads_after_the_swap(self):
+        """`os.scandir` and `worktree._small_file` — every listing the driver makes, and every
+        read of a git file (`leaves._link_state` reads through it, as the lane's own checks
+        do) — wrapped: the patch, and each path listed or read once the builder swapped a
+        directory. A listing by descriptor (`shutil.rmtree`'s) names no path."""
+        read: list[Path] = []
+        listing, reading = os.scandir, leaves.worktree._small_file
+
+        def scandir(path=".", *a, **kw):
+            if self.swapped and isinstance(path, (str, bytes, os.PathLike)):
+                read.append(Path(os.fsdecode(path)))
+            return listing(path, *a, **kw)
+
+        def small_file(p, *a, **kw):
+            if self.swapped:
+                read.append(Path(os.fsdecode(p)))
+            return reading(p, *a, **kw)
+
+        @contextlib.contextmanager
+        def spying():
+            with mock.patch.object(os, "scandir", scandir), \
+                    mock.patch.object(leaves.worktree, "_small_file", small_file):
+                yield
+
+        return spying(), read
+
+    def _advance(self, spawn) -> tuple[str, BaseException | None]:
+        """One `driver.advance` from PLANNED through the REAL retry wrapper, only its spawn
+        (`leaves._invoke`) faked by ``spawn``, as `test_gate_input_integrity`'s retry cell
+        drives it: (stderr, raised)."""
+        err, raised = io.StringIO(), None
+        with mock.patch.object(leaves, "_invoke", spawn), \
+                mock.patch.object(leaves.time, "sleep"), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()):
+            try:
+                driver.advance(self.d, self.cfg)
+            except Exception as exc:  # noqa: BLE001 — each cell says which it expects
+                raised = exc
+        return err.getvalue(), raised
+
+    def _ran_in(self, ran: list[Path], root: Path) -> list[Path]:
+        return [r for r in ran if r == root or root in r.parents]
+
+    def _refusal(self, err: str) -> str:
+        lines = [ln for ln in err.splitlines() if "Do refused:" in ln]
+        self.assertTrue(lines, err)
+        return lines[-1]
+
+    def _is_kept(self, repo: Path, was: dict, err: str) -> None:
+        git = repo / ".git"
+        self.assertTrue(git.is_dir() and not git.is_symlink(),
+                        f"the stand-in's .git is no directory any more\n{err}")
+        self.assertEqual(_tree(git), was, f"the stand-in's .git was changed\n{err}")
+
+    def test_a_lane_swapped_for_a_link_to_another_repository_is_not_written_through(
+            self) -> None:
+        # (a)–(c): its `.git` would be put back through the link, over the stand-in's `.git`.
+        self._new_lane_then_bundle()
+        repo = self._stand_in()
+        was = _tree(repo / ".git")
+        self.assertEqual(was["."], "dir")
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err = self._copy_in_refused(lambda rec: self._swap(self.wt, repo))
+        self.assertTrue(self.swapped)  # the fixture holds the fault
+        self._is_kept(repo, was, err)
+        self.assertEqual(_put_back_under(err, self.wt), [],
+                         "a file was put back or removed through the link at the lane")
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
+
+    def test_a_common_dir_swapped_for_a_link_is_not_written_through(self) -> None:
+        # (e): the `commondir` planted through the link would be removed from the stand-in.
+        self._new_lane_then_bundle()
+        repo = self._stand_in()
+        planted = repo / ".git" / "commondir"
+
+        def swap(rec: dict) -> None:
+            self._swap(self.common, repo / ".git")
+            (self.common / "commondir").write_bytes(b"/elsewhere/.git\n")  # lands in repo
+
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err = self._copy_in_refused(swap)
+        self.assertEqual(planted.read_bytes() if planted.exists() else None,
+                         b"/elsewhere/.git\n", f"the driver removed it through the link\n{err}")
+        self.assertEqual(_put_back_under(err, self.common), [],
+                         "a file was put back or removed through the link at the common dir")
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertIn(json.dumps(str(self.common)), self._refusal(err))
+
+    def test_a_lane_swapped_for_another_directory_refuses_copy_in(self) -> None:
+        # (f): the same path, a new directory holding the lane's own `.git` file — what the
+        # lane held, so its files read as at launch. Not the directory recorded then.
+        self._new_lane_then_bundle()
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err = self._copy_in_refused(lambda rec: self._swap(self.wt))
+        self.assertEqual(_put_back_under(err, self.wt), [], err)
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
+
+    def test_a_lane_renamed_away_is_named_and_nothing_is_tried_there(self) -> None:
+        # Nothing stands at the lane's path, so it cannot be shown to be the lane: refused,
+        # naming it, with no put-back tried there (none could be) and no git run there.
+        self._new_lane_then_bundle()
+        spy, ran = self._git_after_the_swap()
+
+        def away(rec: dict) -> None:
+            os.rename(self.wt, self.tmp / "lane-away")
+            self.swapped = True
+
+        with spy:
+            err = self._copy_in_refused(away)
+        self.assertEqual(_put_back_under(err, self.wt), [], err)
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
+
+    def test_the_lane_git_dir_swapped_for_another_directory_refuses_copy_in(self) -> None:
+        # A copy of the lane's own git dir in its place reads as at launch, file by file; git
+        # in the lane would go through it all the same, so no git runs there.
+        self._new_lane_then_bundle()
+        entry = self._lane_entry()
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err = self._copy_in_refused(lambda rec: self._swap(entry))
+        self.assertEqual(_put_back_under(err, entry), [], err)
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertIn(json.dumps(str(entry)), self._refusal(err))
+
+    def test_a_lane_swapped_before_a_retry_is_not_written_through(self) -> None:
+        # (g), as `test_gate_input_integrity`'s retry cell: the REAL retry wrapper, only its
+        # spawn (`leaves._invoke`) faked. Attempt 1 swaps the lane for a link to the stand-in
+        # and fails as transient infra does; the check before a retry must not write there.
+        self._new_lane_then_bundle()
+        repo = self._stand_in()
+        was = _tree(repo / ".git")
+        attempts: list[str] = []
+
+        def spawn(leaf, workdir, prompt, **kw):
+            attempts.append(prompt)
+            if callable(kw.get("on_spawn")):
+                kw["on_spawn"]()   # the builder's process has started
+            if len(attempts) == 1:
+                self._swap(self.wt, repo)
+                raise leaves.LeafError(1, list(leaf.argv), produced=False)
+            _stage(Path(kw["env"][OUT_ENV]))
+
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err, raised = self._advance(spawn)
+        self.assertTrue(self.swapped)  # the fixture holds the fault
+        self._is_kept(repo, was, err)
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertEqual(len(attempts), 1, f"attempt 2 was spawned in the lane\n{err}")
+        self.assertIsInstance(raised, REFUSED, f"{raised!r}\n{err}")
+        self.assertEqual(state.state(self.d), state.PLANNED, err)
+        self.assertIsNotNone(leaves.worktree.launch_unsettled(self.wt),
+                             f"the launch record was settled\n{err}")
+        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
+
+    def test_a_lane_swapped_by_a_builder_that_exits_0_keeps_its_launch_record(self) -> None:
+        # (a) through the REAL wrapper, its spawn (`leaves._invoke`) faked and counted
+        # (`on_spawn`), so no "no builder started" clean-up runs afterwards: the check once
+        # the builder stops for good writes nothing into the stand-in, runs no git in the
+        # lane, and leaves the launch record, so the next Do takes no branch the lane names
+        # for one it held (`_held_branch`).
+        self._new_lane_then_bundle()
+        repo = self._stand_in()
+        was = _tree(repo / ".git")
+        spawned: list[Path] = []
+
+        def spawn(leaf, workdir, prompt, **kw):
+            kw["on_spawn"]()   # the builder's process has started
+            spawned.append(Path(workdir))
+            _stage(Path(kw["env"][OUT_ENV]))
+            self._swap(self.wt, repo)
+
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err, raised = self._advance(spawn)
+        self.assertTrue(self.swapped)  # the fixture holds the fault
+        self.assertEqual(len(spawned), 1, err)
+        self._is_kept(repo, was, err)
+        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
+        self.assertIsInstance(raised, REFUSED, f"{raised!r}\n{err}")
+        self.assertEqual(state.state(self.d), state.PLANNED, err)
+        self.assertFalse((self.d / "patch.diff").exists(), "copy-in went ahead")
+        self.assertIsNotNone(leaves.worktree.launch_unsettled(self.wt),
+                             f"the launch record was settled\n{err}")
+        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
+
+    def _a_git_dir_swapped(self, lane: bool, swapped: str, *, plant: bool = True) -> None:
+        """Another worktree's git dir, there at launch, is in a new directory once the builder
+        stops: ``swapped`` is that git dir itself, or the `worktrees/` holding it. ``plant``:
+        its `commondir` then names the stand-in, and `../..` put back would go into a
+        directory that is not the one recorded at launch; else the new directory holds the
+        very bytes read at launch, so only what stands there tells it apart. Either way it is
+        named, and nothing in it is listed, read or written."""
+        self.cfg.worktree = lane
+        entry = _git_dir(self._other_lane())
+        moved = entry if swapped == "git dir" else entry.parent
+        planted = (f"{self._stand_in() / '.git'}\n".encode() if plant
+                   else (entry / "commondir").read_bytes())
+
+        def swap(rec: dict) -> None:
+            self._swap(moved)
+            if plant:
+                (entry / "commondir").write_bytes(planted)
+
+        spying, read = self._reads_after_the_swap()
+        with spying:
+            err = self._copy_in_refused(swap)
+        self.assertTrue(self.swapped)  # the fixture holds the fault
+        self.assertEqual([p for p in read if p == moved or moved in p.parents], [],
+                         f"it was listed or read once it was replaced\n{err}")
+        self.assertEqual((entry / "commondir").read_bytes(), planted,
+                         f"it was written into the new directory\n{err}")
+        self.assertEqual(_put_back_under(err, moved), [], err)
+        self.assertIn(json.dumps(str(moved)), self._refusal(err))
+
+    def test_a_git_dir_swapped_in_worktrees_with_no_lane_is_not_written_through(self) -> None:
+        self._a_git_dir_swapped(lane=False, swapped="git dir")
+
+    def test_a_worktrees_dir_swapped_with_no_lane_is_not_written_through(self) -> None:
+        self._a_git_dir_swapped(lane=False, swapped="worktrees")
+
+    def test_another_worktrees_git_dir_swapped_beside_a_lane_is_not_written_through(
+            self) -> None:
+        self._a_git_dir_swapped(lane=True, swapped="git dir")
+
+    # The same, with the new directory holding the very bytes read at launch: nothing there
+    # needs putting back, so only a check made before anything there is read catches it.
+    def test_a_git_dir_swapped_for_the_same_bytes_with_no_lane_refuses_copy_in(self) -> None:
+        self._a_git_dir_swapped(lane=False, swapped="git dir", plant=False)
+
+    def test_a_worktrees_dir_swapped_for_the_same_bytes_with_no_lane_refuses_copy_in(
+            self) -> None:
+        self._a_git_dir_swapped(lane=False, swapped="worktrees", plant=False)
+
+    def test_another_git_dir_swapped_for_the_same_bytes_beside_a_lane_refuses_copy_in(
+            self) -> None:
+        self._a_git_dir_swapped(lane=True, swapped="git dir", plant=False)
+
+    def test_a_worktrees_dir_swapped_for_the_same_bytes_beside_a_lane_refuses_copy_in(
+            self) -> None:
+        self._a_git_dir_swapped(lane=True, swapped="worktrees", plant=False)
+
+    def test_another_worktree_removed_meanwhile_is_left_to_git(self) -> None:
+        # Control: `git worktree remove` run while the builder runs — another lane's, a gate's
+        # overflow tree's, a person's — deletes that worktree's git dir and, with no other
+        # worktree left, `worktrees/` too. Nothing stands there to read or write: nothing is
+        # named, and copy-in goes ahead. Only a directory that stands there replaced refuses.
+        for lane in (False, True):  # with no lane first, so its `worktrees/` empties
+            with self.subTest(lane=lane):
+                self.cfg.worktree = lane
+                self.d = self._bundle()
+                other = self._other_lane(f"other-{int(lane)}")
+                entry = _git_dir(other)
+                _rec, err = self._launched(_Fake(act=lambda rec, other=other: self._git(
+                    "worktree", "remove", "--force", str(other))))
+                self.assertFalse(os.path.lexists(entry), "the fixture holds the case")
+                self.assertEqual(os.path.lexists(self.common / "worktrees"), lane, err)
+
+    def test_a_target_swapped_beside_its_common_dir_gets_no_git_and_the_head_is_put_back(
+            self) -> None:
+        # The target is a linked worktree of another checkout: its `.git` is a file and its
+        # common dir lies outside it, so git in the lane goes through the lane, its git dir and
+        # that common dir alone. A builder that attaches the lane's HEAD to `main` and swaps
+        # the target for a new directory holding a copy of that file: no git runs in the
+        # target, which is not the directory recorded at launch, and the HEAD is put back
+        # detached all the same (#1052), for nothing git in the lane goes through moved.
+        feature = self.tmp / "feature"
+        self._git("worktree", "add", "-q", "--detach", str(feature), "origin/main")
+        self.cfg.repo_checkouts = {"org/repo": str(feature)}
+        lane = self.tmp / "feature.pdca-wt"
+        main = self._git("rev-parse", "refs/heads/main").strip()
+
+        def act(rec: dict) -> None:
+            self._git("symbolic-ref", "HEAD", "refs/heads/main", cwd=lane)
+            self._swap(feature)
+
+        spy, ran = self._git_after_the_swap()
+        with spy:
+            err = self._copy_in_refused(act)
+        self.assertTrue(self.swapped)  # the fixture holds the fault
+        self.assertEqual(self._ran_in(ran, feature), [], f"git ran in the target\n{err}")
+        held = sp.run(["git", "-C", str(lane), "symbolic-ref", "-q", "HEAD"],
+                      capture_output=True, text=True)
+        self.assertEqual((held.returncode, held.stdout.strip()), (1, ""),
+                         f"the lane's HEAD was left on a branch\n{err}")
+        self.assertEqual(self._git("rev-parse", "HEAD", cwd=lane).strip(), main, err)
+        self.assertEqual(self._git("rev-parse", "refs/heads/main").strip(), main, err)
+        self.assertIn(str(_git_dir(lane) / "HEAD"), self._refusal(err))
+
+    def test_a_link_on_the_way_there_at_launch_is_gone_through_as_before(self) -> None:
+        # The rule is "differs from launch", not "is a link": a link on the way that was there
+        # at launch (macOS's `/var`, a linked `$HOME/src`) is gone through as before —
+        # nothing named, the lane's HEAD checked — and the same record still finds the lane
+        # swapped after it was taken. The driver records real paths today; this one is not.
+        self._new_lane_then_bundle()
+        via = self.tmp / "via"
+        via.symlink_to(self.tmp, target_is_directory=True)
+        lane = via / self.wt.name
+        self.assertIn(via, lane.parents)  # the fixture holds the case: a link on the way
+        launched = self._git("rev-parse", "HEAD", cwd=self.wt).strip()
+        links = leaves._git_links(self.d, lane, via / self.primary.name)
+        with redirect_stderr(io.StringIO()) as said:
+            got = leaves._after_builder(self.d, "", links, (lane, launched))
+        self.assertEqual(got, ([], []), said.getvalue())
+        repo = self._stand_in()
+        was = _tree(repo / ".git")
+        self._swap(self.wt, repo)
+        with redirect_stderr(io.StringIO()) as said:
+            changed, _linked = leaves._after_builder(self.d, "", links, (lane, launched))
+        self._is_kept(repo, was, said.getvalue())
+        self.assertIn(lane, changed, said.getvalue())
 
 
 # --------------------------------------------------------------------------------------
