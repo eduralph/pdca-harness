@@ -815,7 +815,10 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   declare `Conflicts with: <the other id>` in the held bundle's brief, then
   rebuild it on a base that holds the other one. Re-run a held partner only
   once that rebuilt bundle's PR has merged into your base. A branch that
-  conflicts with work an earlier wave put on the line still stops the run, and
+  conflicts with the own change of a bundle an earlier wave put on the line, or
+  of a finished bundle the run carried onto it, is held the same way when the
+  line without that bundle takes it cleanly. A conflict no bundle on the line
+  accounts for still stops the run, and
   so does one that conflicts only with a newer base the fold merged in during
   the wave (a PR of the wave merged and its branch was deleted meanwhile).
 

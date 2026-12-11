@@ -53,8 +53,10 @@ work. Interactive leaves hand the terminal to a person; headless leaves run unat
 `[[gates.checks]]` rows run in a reconstructed worktree. Exit 0 passes; exit 77, or exit 0
 with a line that starts `PDCA-UNVERIFIABLE:`, is unverifiable; any other exit fails, whatever
 the output says. Only gating rows block; the
-per-fix red→green C4 row gates by default (ADR-0006). A gating row that timed out or could
-not run rolls the result up to `unverifiable`, never to `pass` (#1060). The Check rubric is an
+per-fix red→green C4 row gates by default (ADR-0006). A gating row that timed out or declared
+itself unverifiable rolls the result up to `unverifiable`, never to `pass` (#1060); a gating
+failure takes precedence over it. A gate whose command cannot start (a missing tool, a launch
+error) fails; it is unverifiable only if the gate says so. The Check rubric is an
 11-row matrix, the 5/5/1 (`gates._FIVE_FIVE_ONE`): C1–C5 correctness, T1–T5 conformance and V,
 fitness to purpose. Each row is an input, a gate or a judgment, and that kind fixes which
 leaf may touch it:
@@ -157,7 +159,7 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 | builder (claude) | Runs in its output directory under a sandbox policy the driver writes and reads back before every launch. Every ambient settings source and MCP server is off. It writes only to the tree it edits, its lane's git dir and its output directory (#1054). |
 | builder (codex) | `--sandbox workspace-write` with cwd in the worktree; it is granted its output directory and the lane's git dirs, never the bundle (#1031). |
 | builder (gemini) | The driver holds its sandbox on against a leftover environment variable or `.env`, and reports an `--include-directories` that widens it (#1098, #1099). |
-| any builder | A builder that runs unconfined says so on every Do, and such a build is refused when another bundle changed under it (#1038). Lane git state a builder could have written is never trusted (#1052, #1089). |
+| any builder | The output directory is where a builder is told to write; it is a barrier only where the sandbox withholds the bundle (claude, codex). A gemini builder is granted the bundle, so there the comparison after the build is what refuses a planted file. A builder that runs unconfined says so on every Do, and such a build is refused when another bundle changed under it (#1038). Lane git state a builder could have written is never trusted (#1052, #1089). |
 | sizer | May leave only `sizing.json`; anything else is removed and the build refused (#918). |
 | reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, the named credential locations and environment tokens denied to sandboxed commands (#935, #936). A command named in `[leaves.sandbox].unsandboxed_commands` runs outside it; `pdca doctor` flags that. |
 | reviewer, advisory (codex, gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
