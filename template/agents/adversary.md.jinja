@@ -57,6 +57,11 @@ tag is below). Scope each to **this diff** — don't file pre-existing debt the 
 didn't touch. If you genuinely cannot refute the fix after a real attempt, say so:
 "attempted to refute X, Y, Z; could not" is a strong signal, not a non-answer.
 
+**No private context.** This file stays in this repository's records, and the human may
+carry a finding into a PR. Cite a file by its path in the target, and do not write down
+what you can see on this machine from elsewhere: an absolute path outside the target,
+another checkout, a private repository or instance, an account, a personal detail.
+
 **Tag every NEEDS-HUMAN finding `[impl]` or `[human]` (issues #264, #408).** When the
 refutation lands on something the **builder can fix by iterating** — a concrete failing
 case, a logic slip, a test that wouldn't have gone red, a conformance nit — write that

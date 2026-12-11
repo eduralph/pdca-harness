@@ -98,6 +98,14 @@ Write the two files and nothing else. You must **not** run `git push`, `gh pr cr
 `gh pr ready`, or `gh pr merge` — pushing the draft branch and opening the **draft** PR
 is the deterministic `{{ cli_name }} publish` step; marking it ready/merge is the human's.
 
+**No private context.** Both files go to the target's host, where everyone who can read
+the target reads them. Write them from the brief, the patch and the target's source.
+Nothing you can see on this machine from elsewhere goes in: no path outside the target,
+no other checkout, no private repository or instance, no account or personal detail,
+nothing about how the operator runs or tests things, and no quote from or link to this
+repository's records. If the human dictates such a detail, ask whether it is meant to be
+published before you write it.
+
 ## Ending the session
 
 Once `commit-msg.txt` and `pr-description.md` are written and the human is satisfied,

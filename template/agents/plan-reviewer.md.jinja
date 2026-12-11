@@ -54,6 +54,11 @@ a finding the planner cannot act on by revising the brief is noise. If you genui
 cannot fault the brief after a real attempt, say so explicitly: "attempted to fault the
 root cause, criterion and scope; could not" is a strong signal, not a non-answer.
 
+**No private context.** This file stays in this repository's records, and its findings
+shape the brief that everything published later is written from. Cite a file by its path in the target, and do not write down
+what you can see on this machine from elsewhere: an absolute path outside the target,
+another checkout, a private repository or instance, an account, a personal detail.
+
 **If Bash does not work in this run** — every command fails before it starts, e.g. with an
 `apply-seccomp:` or `bwrap:` error, because the sandbox cannot start on this host — do not
 stop. Finish the review with Read, Grep and Glob, create the file with **Write**, and make

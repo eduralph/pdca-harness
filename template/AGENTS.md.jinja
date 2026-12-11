@@ -26,6 +26,20 @@ guarded `gh` shim first on `PATH` that refuses those calls (single-sourced from
   finish.
 - Ground `path:line` citations on `$PDCA_TARGET` / `$PDCA_WORKTREE` (the driver sets them);
   do not search unrelated checkouts on the machine.
+- **No private context.** What a leaf writes is read by other people. The brief, the build
+  notes and the reviews stay in this repository's records. The patch, its test, the commit
+  message, the PR description and a tracker comment go to the target's host, where everyone
+  who can read the target reads them. Write from what the cycle gives you (the brief, the
+  tracker record, the target's files, this repository's files, what the human tells you in
+  the session) and from what you work out from them: the fix, its test and your findings
+  are yours to write. Leave out what you can see on this machine from elsewhere: a path
+  outside the roots you were given, another checkout, a private repository or instance, an
+  account, a personal detail, how the operator runs or tests things. Name a file by its
+  path in the target, not by where a checkout sits on this machine. What goes to the
+  target's host must make sense to someone who cannot read this repository, so do not quote
+  or link its records there. If an artifact seems to need a private fact, ask the human in
+  an interactive session, or say in a headless one that a fact is missing without stating
+  it; do not write it down.
 
 See `docs/INTEGRATION.md` (this repo's concretizations) and `PCDA/quality-cycle.md` (the
 reference model) for the full contract.
