@@ -13,11 +13,15 @@ tags:
 
 A deterministic driver advances file-based bundles through four beats. Models fill artifacts
 at six leaves inside those beats — planner, builder, reviewer, sign-off assistant, publisher,
-Act — plus optional advisory, sizer and splitter leaves. The driver owns every transition,
-every gate and the accept guard; leaves only produce files. Batches of bundles run in waves
-(ordered by declared `Depends on` / `Conflicts with` edges) across parallel lanes, each in its
-own git worktree, and accepted bundles are published as draft PRs, optionally stacked on a
-shared integration line.
+Act — plus the optional sizer, splitter and two pools of advisory reviewers
+([§8.2](08-crosscutting-concepts.md#82-beats-and-leaves)). The driver owns every transition,
+every gate, the accept guard and every write into a bundle that counts as evidence; leaves
+only produce files, and a file counts only when the beat that owns it wrote it. Batches of
+bundles run in waves (ordered by declared `Depends on` / `Conflicts with` edges) across
+parallel lanes, each in its own git worktree. Accepted bundles are published as draft PRs,
+and `[driver].wave_mode` says how one wave's work reaches the next: stacked on a base built
+from only the bundles a PR declares (`stack`, the default), merged wave by wave (`merge`), or
+not at all (`none`).
 
 ## 4.2 Key strategies
 
@@ -29,11 +33,16 @@ shared integration line.
 | Evidence, not opinion | Only the per-fix red→green gate blocks by default | ADR-0006 |
 | Template, not library | Copier render + `copier update` | ADR-0007 |
 | Vendor differences are data | `families.py` profiles; one place builds the argv (`leaves._invoke`) | ADR-0005 |
-| Fail closed | A reconstructed worktree before every gate read; a self-reported external dependency counts only if a `doctor` probe confirms it | — |
+| The builder is code under review | It writes to a staging directory; the driver copies in Do's files, refuses planted Check or sign-off files and puts back every bundle input a build changed | #977 (#976, #920, #918, #1029, #1052) |
+| Leaves hold no host credential | Seeded leaf policies deny credential reads; the publisher works on a copy of the target with no remote; only the driver pushes | #935, #936, #931, #932 |
+| A PR carries only what it declares | In stack mode a dependent is built on a base made from its declared prerequisites, not on everything the run accepted | #723, #727 |
+| Fail closed | A reconstructed worktree before every gate read; a self-reported external dependency counts only if a `doctor` probe confirms it; an unverifiable required gate is never a pass (#1060); a run that held a bundle exits 3, not 0 (#693) | — |
 
 ## 4.3 Build strategy
 
 The target is the six-layer architecture of
 [proposal 0002](../proposals/accepted/0002-target-architecture.md): records, a pure machine,
 effects, roles, policies and orchestration, with typed outcomes. It is reached by a strangler
-migration (ADR-0016); [§9](09-build-order-and-roadmap.md) holds the order.
+migration (ADR-0016); [§9](09-build-order-and-roadmap.md) holds the order. None of its six
+steps has opened yet: 0.60 fixed behaviour inside today's module shapes, which is why
+`leaves.py`, `flow.py` and `integrate.py` grew ([§5](05-building-block-view.md)).

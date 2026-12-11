@@ -7,10 +7,10 @@ tags:
 ---
 # 8. Cross-cutting concepts
 
-> Living document. The ideas the rest of the design is built on. Terms are also in the
-> glossary ([§12](10-quality-risks-glossary.md#12-glossary)). The walkthrough's
-> [`docs/07-crosscutting.md`](../../07-crosscutting.md) covers size, iteration and parallel
-> execution in operating detail. Open questions are marked **[OPEN]** inline.
+> Living document. The ideas the rest of the design is built on, as of `main` @ `ff0cedb`.
+> Terms are also in the glossary ([§12](10-quality-risks-glossary.md#12-glossary)). The
+> walkthrough's [`docs/07-crosscutting.md`](../../07-crosscutting.md) covers size, iteration
+> and parallel execution in operating detail. Open questions are marked **[OPEN]** inline.
 
 ## 8.1 The bundle
 
@@ -18,35 +18,86 @@ One contribution is one directory, `results/issue_<id>/`. Its artifacts — `bri
 `patch.diff`, `build-notes.md`, `check-gates.json`, `check-review.md`, `SUMMARY.md`,
 `publish.json` and the iteration archives — are the whole state (ADR-0003).
 
+Every bundle file has exactly one owner: Plan, Do, the driver, Check or sign-off
+(`state.EVIDENCE_OWNERS`, `state.py:228`). A file counts as evidence only if its owner wrote
+it. **[OPEN]** the owner is enforced around Do and the sizer only; the files themselves carry
+no provenance yet (#854, 0.61).
+
 ## 8.2 Beats and leaves
 
-Four beats: Plan, Do, Check, Act. Models run only at leaves within them, each configured in
-`[leaves.*]` with `mode = stub | command` and `interactive`. Review, sign-off and publish are
-steps of Check, not beats. Stub mode runs the whole machine without a model, which is how the
-offline suite and `flow --rehearse` work.
+There are exactly four beats: Plan, Do, Check, Act. Review, sign-off and publish are *steps*
+of Check, not beats. A **leaf** is a point inside a beat where a model runs. A beat can hold
+several leaves, and a leaf fills an artifact; it never decides what happens next.
+
+| Leaf | Beat, step | Runs | Fills | Configured in |
+|---|---|---|---|---|
+| planner | Plan | interactive | `brief.md` | `[leaves.planner]` |
+| plan advisory (optional pool) | Plan, after the brief | headless | `plan-advisory-<id>.md` | `[[leaves.plan_advisory]]` |
+| splitter (optional) | Plan, through `pdca split` | interactive | `split-proposal.md` | `[leaves.splitter]` |
+| sizer (optional, a stub by default) | Before Do's builder, called by the pre-dispatch size guard | headless | `sizing.json`, and nothing else | `[leaves.sizer]` |
+| builder | Do | headless | `patch.diff`, the test, `build-notes.md`, in its output directory | `[leaves.builder]`, variants, escalation ladder |
+| reviewer | Check, review | headless | `check-review.md` | `[leaves.reviewer]` |
+| advisory (optional pool) | Check, review | headless | `check-advisory-<id>.md` | `[[leaves.advisory]]` |
+| sign-off | Check, sign-off | interactive | the human's decision token; the driver writes §9 | `[leaves.signoff]` |
+| publisher | Check, publish | interactive | `commit-msg.txt`, `pr-description.md`; the driver pushes and opens the PR | `[leaves.publisher]` |
+| act | Act | interactive | proposed process deltas | `[leaves.act]` |
+
+The six leaves every cycle uses are planner, builder, reviewer, sign-off, publisher and act;
+"the six leaves" elsewhere means these. Each is set to `mode = stub | command`. Stub mode
+runs the whole machine without a model, which is how the offline suite and `flow --rehearse`
+work. Interactive leaves hand the terminal to a person; headless leaves run unattended.
 
 ## 8.3 Evidence and gates
 
 `[[gates.checks]]` rows run in a reconstructed worktree. Exit 0 passes, 77 or a
 `PDCA-UNVERIFIABLE:` line is unverifiable, anything else fails. Only gating rows block; the
-per-fix red→green C4 row gates by default (ADR-0006). The Check rubric is an 11-row matrix
-(C1–C5 correctness, T1–T5 tests and conformance, V fitness to purpose) laid over the gates.
+per-fix red→green C4 row gates by default (ADR-0006). A gating row that timed out or could
+not run rolls the result up to `unverifiable`, never to `pass` (#1060). The Check rubric is an
+11-row matrix, the 5/5/1 (`gates._FIVE_FIVE_ONE`): C1–C5 correctness, T1–T5 conformance and V,
+fitness to purpose. Each row is an input, a gate or a judgment, and that kind fixes which
+leaf may touch it:
+
+| Rows | Kind | Supplied by | Decided by | Advised on by |
+|---|---|---|---|---|
+| C1 Spec | input | planner | — | plan advisory, reviewer |
+| C3 Change | input | builder | — | reviewer, advisory |
+| C2 Reproduction, C4 Verification | gate | builder (the test) | the gate runner | reviewer, advisory |
+| T1 Structure, T2 Shape, T3 Runtime | gate | the project's gate rows | the gate runner | reviewer |
+| T4 Contribution | gate | publisher, after sign-off | the contribution check, at publish | reviewer |
+| C5 Causal adequacy, T5 Judgment | judgment | — | the human at sign-off | reviewer, advisory |
+| V Validation | judgment | — | the human at sign-off | reviewer, always `NEEDS-HUMAN` |
+
+No leaf is in the deciding column. The sign-off leaf records the human's decision and the
+driver writes §9; the sizer, the splitter and act hold no row. The reviewer writes a verdict
+for all eleven rows, and a `NEEDS-HUMAN` one becomes a §6 item ([§8.4](#84-the-sign-off-and-c6)).
+The spec has the full account:
+[the 5/5/1 by leaf](../../../template/PCDA/quality-cycle/04-validation-tooling.md#the-551-by-leaf).
 
 ## 8.4 The sign-off and C6
 
 §6 NEEDS-HUMAN lists what only a person can clear; §9 records the decision. `accept` is refused
-while any §6 row is open (ADR-0004). **[OPEN]** roughly 30% of §6 rows are items no leaf can
-ever clear (risk R2); the evidence contract in step 1 addresses it (#712).
+while any §6 row is open (ADR-0004). A plan-advisory finding the human ticked stays cleared
+across an iterate-do, and a sign-off reason is kept on one line so pasted text cannot pass
+for a §6 list (#603, #604). **[OPEN]** roughly 30% of §6 rows are items no leaf can ever
+clear (risk R2); the evidence contract in step 1 addresses it (#712).
 
 ## 8.5 Decorrelation
 
 The reviewer and advisory leaves run on a different vendor than the builder that actually ran,
-without `build-notes.md`, against a disposable copy of base + patch (ADR-0005).
+without `build-notes.md`, against a disposable copy of base + patch (ADR-0005). Under the
+`vendor-complement` advisory selection, a bundle with no different-vendor advisory is still
+reviewed, and a §6 note says the review was not independent. **[OPEN]** nothing refuses a
+reviewer configured on the builder's vendor (#710).
 
 ## 8.6 STOP discipline
 
-Leaves may push to a feature branch and open a draft PR. Marking ready, merging and approving
-are the human's, enforced by a `gh` shim and the `builder_guard` PreToolUse hook.
+No leaf marks a PR ready, merges it or approves it; those are the human's. A `gh` shim and the
+`builder_guard` PreToolUse hook enforce it, and since 0.60 nothing a claude builder loads can
+switch the hook off ([§8.10](#810-security)). A builder may still push a feature branch and
+open a draft PR so CI can exercise its patch. The PR that contributes an accepted bundle is
+cut, pushed and opened by the driver; the publisher leaf only drafts its text. Merge mode is
+the one path on which the driver itself readies and merges, and it refuses a PR whose head is
+on a fork or that it did not open (#658, #806).
 
 ## 8.7 Size, iteration and splitting
 
@@ -59,22 +110,56 @@ ever produced a smaller patch than the previous one (risk R6).
 ## 8.8 Waves, lanes and integration lines
 
 Batches are levelled into waves by declared edges; lanes run bundles in parallel worktrees.
-Stack mode folds each accepted wave onto an integration line that later waves are cut from;
-merge mode merges in wave order. The 0.60 milestone fixed most of the known gaps here; their
-invariants are the input to step 6 (#715).
+`[driver].wave_mode` has three values, and an unknown one is refused with exit 2 (#842):
+
+| Mode | What a later wave is built on | What the driver does to PRs |
+|---|---|---|
+| `stack` (default) | A base of the bundle's own, holding only its declared prerequisites; the real base when it declares none; the run's line at a seam | Opens drafts against the real base; merges nothing |
+| `merge` | The target base, after the earlier wave merged into it | Readies and merges non-final waves; the final wave stays a draft |
+| `none` | The real base; a dependent waits until its prerequisite has merged | Opens one plain draft per fix |
+
+The invariants 0.60 settled for stack mode, which step 6 (#715) turns into property tests:
+
+- A PR holds its own work and the work it declares, nothing else from the run (#727).
+- A fold never puts on the line work that would undo other work there, and never keeps the
+  commits of a closed or skipped bundle (#623, #673, #672).
+- A branch the line took is held to the head it was taken at; a rewrite stops the run (#633,
+  #685, #695).
+- One bundle's failure holds that bundle and what depends on it, not the run (#674, #738,
+  #747).
+
+A brief may also declare `Merges with:` for bundles that must land together. Merge mode
+cannot merge such a group as one yet and refuses it; stack mode is unchanged (#412).
+
+**[OPEN]** a base is still a fresh fetch, so a commit that lands on `main` mid-run enters a
+dependent's base (#765). ADR-0023 (proposed) pins one base commit per bundle.
 
 ## 8.9 Contain and degrade
 
 A failing step of one bundle is contained so the batch continues (`flow._isolate`,
-`flow.py:52`). **[OPEN]** the same pattern hides real failures: an exception leaves a bundle
-silently behind, and a leaf that exits 0 with no output was once read as "0 findings" for nine
-bundles. Step 5 replaces it with typed outcomes (`Ok / Held / FailedInfra`, #714).
+`flow.py:54`). 0.60 replaced the common silent cases with named holds and a non-zero exit
+([§6.2](06-runtime-view.md#62-other-important-paths)). **[OPEN]** the pattern itself remains:
+an exception still leaves a bundle behind with only a log line, and outcomes are not typed.
+Step 5 replaces it with `Ok / Held / FailedInfra` (#714).
 
 ## 8.10 Security
 
 The trust boundary is the accept path: no leaf output, tracker text or gate output may
-release a publish on its own (ADR-0004). Leaves run with `Edit`/`Write`/`Bash` and are
-treated as able to leave any file in any state. Sandboxed leaves (reviewer, advisory) run in an
-OS sandbox with a memory cap. **[OPEN]** three known gaps: the sign-off session can edit §9,
-nothing checks reviewer ≠ builder vendor, and the claude builder is not confined to its
-worktree (#710).
+release a publish on its own (ADR-0004). A leaf is treated as able to leave any file it can
+reach in any state, so 0.60 narrowed what each leaf can reach and what the driver believes.
+
+| Leaf | What confines it |
+|---|---|
+| builder (claude) | Runs in its output directory under a sandbox policy the driver writes and reads back before every launch. Every ambient settings source and MCP server is off. It writes only to the tree it edits, its lane's git dir and its output directory (#1054). |
+| builder (codex) | `--sandbox workspace-write` with cwd in the worktree; it is granted its output directory and the lane's git dirs, never the bundle (#1031). |
+| builder (gemini) | The driver holds its sandbox on against a leftover environment variable or `.env`, and reports an `--include-directories` that widens it (#1098, #1099). |
+| any builder | A builder that runs unconfined says so on every Do, and such a build is refused when another bundle changed under it (#1038). Lane git state a builder could have written is never trusted (#1052, #1089). |
+| sizer | May leave only `sizing.json`; anything else is removed and the build refused (#918). |
+| reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, credential reads and environment tokens denied (#935, #936). |
+| reviewer, advisory (codex, gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
+| publisher | No forge or git login in its environment; a copy of the target with no remote (#931, #932). |
+
+**[OPEN]** known gaps: the sign-off session can edit §9 and nothing checks reviewer ≠ builder
+vendor (#710); the interactive leaves have no OS sandbox (#551); non-claude Check leaves are
+not confined by the harness (#981, #982); bundle files carry no provenance (#854). All but
+#551 are on 0.61; proposal 0006 (draft) gives each agent its own least-privilege identity.

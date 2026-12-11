@@ -61,8 +61,8 @@ These rules come from the [approach review](proposals/accepted/0001-approach-rev
 and keep the structure current:
 
 - **A migration step opens with its ADR.** Each step of the
-  [migration order](architecture/09-build-order-and-roadmap.md) carries its ADR in its first
-  PR; the step is not open until that ADR is Accepted.
+  [migration](architecture/09-build-order-and-roadmap.md#94-the-migration) carries its ADR in
+  its first PR; the step is not open until that ADR is Accepted.
 - **Structural PRs update the architecture.** A PR that changes a layer boundary, a record
   format or a role contract updates `architecture/` in the same PR.
 - **Act feeds the decision record.** An Act delta that changes architecture (not just a gate,
@@ -85,4 +85,6 @@ and keep the structure current:
 1. [`architecture/01-introduction-and-goals.md`](architecture/01-introduction-and-goals.md) — what the harness is and why.
 2. [`architecture/08-crosscutting-concepts.md`](architecture/08-crosscutting-concepts.md) — the core concepts.
 3. [`adr/`](adr/README.md) — the founding decisions.
-4. [`architecture/09-build-order-and-roadmap.md`](architecture/09-build-order-and-roadmap.md) — the migration order and where to start.
+4. [`architecture/09-build-order-and-roadmap.md`](architecture/09-build-order-and-roadmap.md) — the milestones, the migration steps and where to start.
+
+The architecture chapters describe `main` as of 2026-12-11, the code of `v0.60.0-rc1`.

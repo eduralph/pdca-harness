@@ -14,7 +14,9 @@ supersession. Format follows the lightweight Nygard template (see ADR-0001).
 
 ADRs 0001–0008 were backfilled on 2026-10-15: they record decisions the harness had already
 made, each dated to the commit or issue that made it. ADRs 0009–0015 are written as the first
-PR of each migration step (see [architecture §9](../architecture/09-build-order-and-roadmap.md)).
+PR of each migration step (see
+[architecture §9.4](../architecture/09-build-order-and-roadmap.md#94-the-migration)); no
+step has opened yet.
 
 ## How an ADR is made
 

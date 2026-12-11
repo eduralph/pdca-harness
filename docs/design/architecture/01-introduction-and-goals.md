@@ -7,8 +7,8 @@ tags:
 ---
 # 1. Introduction and goals
 
-> Living document. What pdca-harness is and why, as of `main` @ `d6057eb` (2026-10-15).
-> Open questions are marked **[OPEN]** inline.
+> Living document. What pdca-harness is and why, as of `main` @ `ff0cedb` (2026-12-11), the
+> code of `v0.60.0-rc1`. Open questions are marked **[OPEN]** inline.
 
 ## 1.1 What this is
 
@@ -27,13 +27,18 @@ explains the problem in full.
 decision, and is refused while any NEEDS-HUMAN item is open (ADR-0004). Everything else in the
 harness exists to make that decision well-informed and cheap.
 
+Since 0.60 the promise also covers the evidence the decision rests on. A builder is treated
+as code under review: it writes into a staging directory, the driver copies in only the files
+Do owns, and a Check or sign-off file a builder or sizer left in the bundle is refused
+([§8.10](08-crosscutting-concepts.md#810-security)).
+
 ## 1.3 Quality goals
 
 When goals conflict, the lower number wins.
 
 | # | Goal | What it means here |
 |---|------|--------------------|
-| 1 | Integrity of the accept | Only a human decision accepts a bundle; evidence, not prose, blocks it (ADR-0004, ADR-0006). |
+| 1 | Integrity of the accept | Only a human decision accepts a bundle; evidence, not prose, blocks it, and only the beat that owns a file may write it (ADR-0004, ADR-0006, #977). |
 | 2 | Independent review | The reviewer's errors are independent of the builder's (ADR-0005). |
 | 3 | Resumability | Any crash or interrupt is resumed by running the same command again (ADR-0003). |
 | 4 | Maintainer attention | Every item put in front of the human needs a human; ritual items are a defect (risk R2). |
@@ -49,8 +54,11 @@ When goals conflict, the lower number wins.
 
 ## 1.5 Scope boundaries
 
-In scope: the cycle, its artifacts, the driver, the leaf prompts, gates protocol, batching
-(waves, lanes, integration lines), publishing draft PRs, and the Act review.
+In scope: the cycle, its artifacts, the driver, the leaf prompts and their confinement, the
+gates protocol, batching (waves, lanes, integration lines and per-bundle bases), publishing
+draft PRs, and the Act review.
 
-Not goals: merging PRs (always human), hosting or scheduling runs, being a model vendor's
-agent framework, or replacing a project's CI.
+Not goals: marking a PR ready or merging it (the human's; the one exception is the opt-in
+`wave_mode = "merge"`, which merges the non-final waves of a batch in a repository the
+operator has merge rights on), hosting or scheduling runs, being a model vendor's agent
+framework, or replacing a project's CI.
