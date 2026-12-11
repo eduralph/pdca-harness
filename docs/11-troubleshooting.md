@@ -348,7 +348,7 @@ is the bundle's own change ([05](05-check.md#publishing-the-accepted-change)).
 reported an error.** `--remote-control` sits last in the leaf's `argv`; the
 driver appends the seed prompt after the argv and the flag swallowed it as a
 session name. Move the flag anywhere but last
-([01](01-render-and-integrate.md#the-leaves--one-command-per-beat)).
+([01](01-render-and-integrate.md#the-leaves--one-command-per-model-step)).
 
 **The leaf prompts you for permission file by file.** Run `make setup` once; it
 grants the interactive leaves read of the sibling workspace. Folder trust is

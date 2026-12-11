@@ -88,5 +88,5 @@ See [tools/README.md](tools/README.md) for build and deploy instructions.
 
 | Property | What it is | Source |
 |----------|-----------|--------|
-| `pdca.dev` | The site: landing + guide + spec | this repo via `render_site.py` (generated mirror) |
+| `pdca.dev` | The site: landing + guide + spec + design + governance | this repo via `render_site.py` (generated mirror) |
 | `github.com/eduralph/pdca-harness` | The repository | source of truth for everything, including the site |

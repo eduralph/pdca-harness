@@ -19,7 +19,8 @@ codebase.
 > copied verbatim from the wyrd-pdca instance (rendered from this template at
 > `v0.59.0`). Paths look like `results/issue_779/SUMMARY.md`; those are real,
 > committed files in that repo, so you can open any of them and read the whole
-> artifact rather than the excerpt.
+> artifact rather than the excerpt. The text around the quotes describes the
+> harness as of `0.60`.
 
 ## What the harness is, in one paragraph
 
@@ -71,7 +72,7 @@ every response the S3 gateway sends.
 | [04](04-do.md) | Do | **D** | Builder writes `patch.diff` + the test + `build-notes.md` (real: the stamp at the one point every response passes through) |
 | [05](05-check.md) | Check (gates, reviewer, sign-off, publish) | **C** | Gates, reviewer and two advisory lenses run; you record §9 (`--accept` / `--iterate-do` / `--iterate-plan` / `--discontinue`; real: 779's auto-iterate round and accept, and a human reject from issue 576); accept publishes a draft PR, stacked on its prerequisite |
 | [06](06-act.md) | Act | **A** | The cross-cycle review that turns recurring misses into spec/gate/rule deltas (real: the reviews of 2026-09-20 and 2026-10-14) |
-| [07](07-crosscutting.md) | Cross-cutting | — | Mechanisms that span beats, not owned by one: size & `pdca split` (real: issue 736 split into 778 and 779), iteration/carry-forward + auto-iterate, parallel lanes, waves, sweep & cleanup |
+| [07](07-crosscutting.md) | Cross-cutting | — | Mechanisms that span beats, not owned by one: size & `pdca split` (real: issue 736 split into 778 and 779), iteration/carry-forward + auto-iterate, parallel lanes, waves and the three wave modes, sweep & cleanup |
 | [08](08-command-reference.md) | Command reference | — | Getting set up (`copier`, `make install`, `make setup`, `pdca doctor`), then every `pdca` subcommand with its options, exit codes and environment variables |
 | [09](09-configuration-reference.md) | Configuration reference | — | Every `pdca.toml` section and key, including gate routing by surface, the fork contribution model and vendor profiles |
 | [10](10-upgrading-an-instance.md) | Upgrading an instance | — | What the template owns and what is yours, `copier update`, carrying a local change, the documents and templates a render ships |
@@ -116,8 +117,9 @@ RESOLVED          issue_773
 The offline rehearsal in [step 02](02-rehearse-offline.md) needs only Python
 3.11+. A *live* cycle additionally needs:
 
-- **An agent CLI for the leaves.** The Plan, Do, Check-reviewer, sign-off,
-  publish, and Act beats run as configured subprocesses ("leaves") — arbitrary
+- **An agent CLI for the leaves.** The model steps inside the four beats — the
+  planner in Plan, the builder in Do, the reviewer, sign-off and publisher in
+  Check, and Act — run as configured subprocesses ("leaves"): arbitrary
   commands set in `pdca.toml`, so the model is the harness's choice, not a
   requirement. The cycle model itself is **model-agnostic**; it even recommends a
   *cross-vendor* reviewer (the template defaults the builder to Claude and the
@@ -134,8 +136,17 @@ The offline rehearsal in [step 02](02-rehearse-offline.md) needs only Python
   project's gates will differ — you define them in
   [step 01](01-render-and-integrate.md).
 - `git` and (for publishing) the `gh` CLI.
+- On Linux, **bubblewrap** and **socat**: a Claude builder and a Claude Check
+  leaf run in a sandbox the driver sets up. `pdca doctor` reports both, and
+  `sudo make sandbox-install` lets the sandbox start on a host whose AppArmor
+  blocks it ([step 05](05-check.md#the-leaf-sandbox)).
 
 New to the harness? Start with [step 00](00-introduction.md) for the *why*. Ready
 to set it up? Go to [step 01](01-render-and-integrate.md). Just want to see the
 driver move a bundle with no model or gates wired up? Jump to
 [step 02](02-rehearse-offline.md).
+
+Want to change the harness rather than use it? The
+[design documentation](design/README.md) says why the driver is shaped the way
+it is, and its [roadmap](design/architecture/09-build-order-and-roadmap.md)
+what is built next.

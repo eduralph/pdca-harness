@@ -78,6 +78,14 @@ depends on a maintainer remembering to ask for it on any given contribution:
   a model's say-so;
 - scope the builder's tools narrowly — it can edit, run tests and push a draft
   PR, but never mark a PR ready or merge it ([step 04](04-do.md));
+- treat the builder as code under review — by default it works in a sandbox and
+  writes its results to a staging directory, and the gate results and the
+  sign-off its work is judged by are files it cannot produce
+  ([step 04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976));
+- keep your logins away from the leaves that read untrusted text — the publisher
+  starts with none of them, and a Claude Check leaf is denied reading them while
+  it re-runs the contribution's code; a Codex or Gemini one relies on its own
+  sandbox for now ([step 05](05-check.md#the-leaf-sandbox));
 - decorrelate the reviewer from the builder — a different model family, no
   visibility into the builder's notes — so review isn't the same blind spot
   checking itself ([step 05](05-check.md));
@@ -114,18 +122,19 @@ project-specific parts are yours.
 | Feature | What it is | Walkthrough step |
 |---------|------------|------------------|
 | **Copier template** | Render the harness into any repo; pull template updates later with `copier update` | [01](01-render-and-integrate.md) |
-| **`pdca.toml` wiring** | One config file binds the driver to your repo's leaves (the per-beat commands) and gates | [01](01-render-and-integrate.md), [09](09-configuration-reference.md) |
+| **`pdca.toml` wiring** | One config file binds the driver to your repo's leaves (the model commands the beats run) and gates | [01](01-render-and-integrate.md), [09](09-configuration-reference.md) |
 | **`INTEGRATION.md` (11 items)** | The contract for concretizing the generic model to your tracker, branches, fixtures, ruleset | [01](01-render-and-integrate.md) |
 | **File-derived state machine** | A bundle's state is *computed from which files exist* — no DB, fully resumable | [02](02-rehearse-offline.md) |
 | **Offline rehearsal** | `pdca flow <id> --rehearse` drives the whole flow with stubs — instant, free | [02](02-rehearse-offline.md) |
 | **The brief** | A parsed, field-structured spec every later beat consumes | [03](03-plan.md) |
-| **Headless builder, narrow tools** | The Do leaf can edit and run tests but not open PRs — STOP discipline by capability | [04](04-do.md) |
+| **Headless, confined builder** | The Do leaf edits one tree, sandboxed by default, and writes its patch to a staging directory the driver copies from; it can never mark a PR ready or merge it — STOP discipline by capability | [04](04-do.md) |
 | **Deterministic gates** | Your check commands, each tagged gating (blocks) or advisory (informs); baseline-diffed | [05](05-check.md) |
 | **Decorrelated reviewer** | An advisory second-opinion leaf that never sees the builder's notes (ideally a different model family) | [05](05-check.md) |
 | **The assembled SUMMARY** | brief + gates + review folded into one 10-section verdict, with a §6 NEEDS-HUMAN checklist | [05](05-check.md) |
 | **Sign-off + C6 guard** | Four dispositions; `--accept` is refused while any NEEDS-HUMAN item is open | [05](05-check.md) |
 | **Iterate carry-forward** | A rejection archives the attempt and folds the *reason* into the next build | [05](05-check.md) |
 | **Draft-PR publish** | Contribute the accepted fix as a *draft* — a human marks it ready (except non-final wave PRs under opt-in `wave_mode = "merge"`) | [05](05-check.md) |
+| **Dependency waves** | A batch builds in waves ordered by the dependencies its briefs declare; `wave_mode` picks stacked PRs that each carry only what they declare, wave-by-wave merges, or one plain draft PR per fix | [07](07-crosscutting.md#waves-in-execution) |
 | **Cross-cycle Act loop** | Periodic review that turns recurring misses into spec/gate/rule deltas | [06](06-act.md) |
 | **Console-script front door** | `pdca flow <id>` orchestrates the whole cycle; `pdca flow <ids…>` batches, bare `pdca` is status; `make` is bootstrap-only | [README](README.md), [08](08-command-reference.md) |
 
@@ -138,10 +147,12 @@ Five terms recur throughout. Learn them once:
 - **Bundle** — the folder for one contribution, `results/issue_<id>/`. All its
   artifacts (brief, patch, gates, SUMMARY) live here; its **state** is derived
   from which of those files exist.
-- **Beat** — one phase of the cycle: Plan, Do, Check, Act.
-- **Leaf** — the command a beat runs (e.g. the `builder` leaf, the `reviewer`
-  leaf). Configured in `pdca.toml`; may be a real model invocation or an offline
-  stub.
+- **Beat** — one phase of the cycle: Plan, Do, Check, Act. There are exactly
+  four; gates, review, sign-off and publish are *steps* of Check, not beats.
+- **Leaf** — a point inside a beat where a model runs (e.g. the `builder` leaf in
+  Do, the `reviewer` leaf in Check). A beat can have several. Each is a command
+  configured in `pdca.toml`, and may be a real model invocation or an offline
+  stub. Leaves fill artifacts; the driver decides what happens next.
 - **Gate** — a deterministic Check command with a pass/fail result. **Gating**
   gates block a sign-off; **advisory** ones only inform.
 - **Disposition** — the human's §9 verdict: `accept`, `iterate-do`,

@@ -187,10 +187,16 @@ bundle's patch to a clean worktree and runs only the test it ships.
 ## 1c. Wire: `pdca.toml`
 
 `pdca.toml` is the driver's only config. Two things matter most: the **leaves**
-(the commands each beat runs) and the **gates** (the deterministic Check
+(the model commands the beats run) and the **gates** (the deterministic Check
 oracles). Here is Wyrd's real config, trimmed to the shape.
 
-### The leaves — one command per beat
+### The leaves — one command per model step
+
+A leaf is a point inside a beat where a model runs. There are four beats and
+more leaves than beats: Plan has the planner, Do the builder, Check the
+reviewer, the sign-off and the publisher, and Act its own. Every cycle uses
+those six. The sizer, the splitter and the two pools of advisory reviewers are
+optional leaves beside them ([09](09-configuration-reference.md#leaves)).
 
 ```toml
 [leaves.planner]
@@ -233,7 +239,12 @@ argv = ["claude", "--agent", "signoff", "--permission-mode", "acceptEdits",
 
 The interactive leaves (planner, signoff, publisher, act) open Claude in your
 terminal because they're the human touch points. The headless ones (builder,
-reviewer) run unattended.
+reviewer) run unattended, and each runs confined: the builder as
+[step 04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)
+describes; a Claude reviewer in [the leaf sandbox](05-check.md#the-leaf-sandbox),
+a Codex one, like Wyrd's, in Codex's own `--sandbox workspace-write`.
+`pdca doctor` tells you before a run when a host cannot start a sandbox, or
+when a reviewer's is weaker than the harness's own.
 
 Two details of Wyrd's shape are worth copying. `model` and `effort` are harness
 keys, not decoration: the driver records them per attempt in the bundle's

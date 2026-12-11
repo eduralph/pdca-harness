@@ -51,7 +51,7 @@ The run's shape. Covered in [07](07-crosscutting.md) unless noted.
 | `worktree` | `true` | Run Do and Check in a per-cycle git worktree off the target's base (`$PDCA_WORKTREE`); the primary checkout is never edited. Best-effort: a non-git target falls back to in place ([04](04-do.md#isolated-in-a-worktree-issue-94)). |
 | `overflow` | `0` | Cap on throwaway worktrees for a gate read against a lane another bundle owns. `0` disables; the lane is healed in place instead. |
 | `lane_preflight` | unset | One command run before a `lanes > 1` fan-out, `{lanes}` interpolated; non-zero aborts the run. The `per_lane` doctor rows run regardless. |
-| `wave_mode` | `"stack"` | How a wave's accepted work reaches the next wave's base: `"stack"` folds PR branches onto a run-scoped integration line, push-only and fork-safe; `"merge"` has the driver merge each non-final wave's PRs (own-repo only, needs merge rights); `"none"` carries nothing — each bundle gets a draft PR against its own target base, no line is pushed, nothing is merged, and a bundle the run would build may declare no `Depends on` / `Depends on (merged)` / `Stacks on` edge. |
+| `wave_mode` | `"stack"` | How a wave's accepted work reaches the next wave's base: `"stack"` folds PR branches onto a run-scoped integration line, push-only and fork-safe; `"merge"` has the driver merge each non-final wave's PRs (own-repo only, needs merge rights); `"none"` carries nothing — each bundle gets a draft PR against its own target base, no line is pushed, nothing is merged, and a bundle that declares `Depends on` / `Depends on (merged)` / `Stacks on` is held before it is built (exit 3) until its prerequisite's PR has merged into its own target base. |
 | `merge_method` | `"merge"` | The `gh pr merge` strategy in merge mode: `merge`, `squash` or `rebase`. |
 | `merge_requires` | `"all"` | Merge mode: `"all"` reads the PR's full check rollup, brings a behind-base head up to date and merges pinned to it; `"required"` trusts branch protection alone. |
 | `merge_wait_secs` | `300` | Merge mode: how long to wait for a fresh PR's checks to register and report before refusing; also covers the branch update. `0` reads once. A green is confirmed by a second read 15 s later, so values 1 to 14 refuse every PR. |
@@ -147,7 +147,9 @@ Commented out by default; enable only if the instance versions its bundle root.
 
 One table per leaf: `builder`, `reviewer` (headless); `planner`, `signoff`,
 `publisher`, `act`, `splitter` (interactive); `sizer` (headless, `stub` by
-default). Keys every leaf table takes:
+default). By beat: the planner, the splitter and the plan advisories run in
+Plan; the sizer and the builder in Do; the reviewer, the advisories, the
+sign-off and the publisher in Check; `act` in Act. Keys every leaf table takes:
 
 | Key | What it does |
 |---|---|
@@ -155,7 +157,7 @@ default). Keys every leaf table takes:
 | `family` | `claude`, `codex`, `gemini`, `other`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. A Check reviewer or advisory differs: with no family it is `claude`; under `claude` an `argv` the harness cannot confine is not run; under any other name except `codex` and `gemini`, an `argv` it can confine is confined on the generic profile ([05](05-check.md#the-leaf-sandbox)). |
 | `interactive` | `true` hands the terminal to the human (a seeded REPL); `false` runs headless and writes its artifact. |
 | `agent` | The role prompt: the canonical body is `agents/<name>.md`; Claude leaves resolve it through `--agent <name>` and the generated `.claude/agents/<name>.md` wrapper, other families have it inlined into the prompt. |
-| `argv` | The whole command. A flag with an optional value (`--remote-control`) must not sit last: the driver appends the seed prompt after it ([01](01-render-and-integrate.md#the-leaves--one-command-per-beat)). |
+| `argv` | The whole command. A flag with an optional value (`--remote-control`) must not sit last: the driver appends the seed prompt after it ([01](01-render-and-integrate.md#the-leaves--one-command-per-model-step)). |
 | `model`, `effort` | Mapped through the family profile to its model flag and effort mapping; recorded per attempt in `loop-telemetry.json`. Explicit flags in `argv` win. |
 | `memory_max` | This leaf's own memory bound, overriding `[driver].leaf_memory_max`; `"off"` opts it out. Variants and escalations inherit their base leaf's. |
 

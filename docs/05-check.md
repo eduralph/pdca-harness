@@ -434,8 +434,12 @@ Three leaves, plus an optional pool:
 - **`signoff`** — interactive, touch point #2. There's no model judgment here;
   the leaf just instruments the human recording §9. `pdca signoff` (above) is
   the one-command capture.
-- **`publisher`** — interactive, Check's closing work. Turns an accepted bundle
-  into a draft PR per your project's conventions (INTEGRATION §8).
+- **`publisher`** — interactive, Check's closing work. Drafts the commit
+  message and the PR description for an accepted bundle per your project's
+  conventions (INTEGRATION §8), on a copy of the target that has no remote and
+  with none of your forge or git logins
+  ([03](03-plan.md#stop-discipline)). The driver, not the leaf, then cuts the
+  branch, pushes it and opens the draft PR.
 - **`[[leaves.advisory]]`** (optional) — any number of extra reviewer-shaped
   leaves for other lenses (correctness, cleanup, refutation). Never gate.
 
@@ -528,6 +532,15 @@ message, which get drafted at publish, after Check). That one is *not* routed to
 §6: its real verdict is owed to the gate that re-runs the row before anything is
 pushed, not to you, so it shows in the matrix and §5 with its reason and nothing
 lands on your checklist.
+
+The same split says which leaf may touch a cell. A leaf **supplies** what a cell
+is about: the planner the spec (`C1`), the builder the patch (`C3`) and the test
+behind `C2` and `C4`, the publisher the commit message and PR description `T4`
+checks. No leaf **decides** a cell: the gate runner decides the six gate cells,
+and you decide `C5`, `T5` and validation at sign-off. The reviewer and the
+advisory leaves only **advise**, on every cell, and the sign-off leaf only
+records what you decided. The spec lays this out cell by cell and leaf by leaf:
+[the 5/5/1 by leaf](../template/PCDA/quality-cycle/04-validation-tooling.md#the-551-by-leaf).
 
 The three mechanisms — gates, reviewer, assembly — run in that order, next.
 
@@ -1396,12 +1409,15 @@ This holds for a **batch**, too. A multi-id `pdca flow` runs the batch as
 dependency waves ([09 parallel lanes in the spec](../template/PCDA/quality-cycle/09-parallel-lanes.md);
 mechanics in [step 07](07-crosscutting.md#waves-in-execution)); in the default
 `stack` mode each wave's published PR branches are folded onto a run-scoped
-integration branch the next wave builds on, and each dependent opens a
-**stacked** draft PR against the real base — the harness still never merges,
-so you review and merge the stack bottom-up yourself, with merge commits. That
-is how #885 and #886 landed. Only the opt-in `[driver].wave_mode = "merge"`
-(own-repo / CD, where you hold merge rights on the base) relaxes this,
-`gh pr merge`-ing each wave before the next builds.
+integration branch, each dependent is built on a base holding only the
+prerequisites it declares, and it opens a **stacked** draft PR against the real
+base — the harness still never merges, so you review and merge the stack
+bottom-up yourself, with merge commits. That is how #885 and #886 landed.
+`[driver].wave_mode = "none"` keeps the wave order but stacks nothing: each
+accepted fix gets a plain draft PR off the real base, and a dependent waits
+until its prerequisite has merged. Only the opt-in `[driver].wave_mode =
+"merge"` (own-repo / CD, where you hold merge rights on the base) relaxes the
+discipline, `gh pr merge`-ing each wave before the next builds.
 
 State: `COMPLETE`, published. On to the cross-cycle beat — [step 06](06-act.md).
 
