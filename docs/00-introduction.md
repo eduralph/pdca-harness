@@ -79,8 +79,8 @@ depends on a maintainer remembering to ask for it on any given contribution:
 - scope the builder's tools narrowly — it can edit, run tests and push a draft
   PR, but never mark a PR ready or merge it ([step 04](04-do.md));
 - treat the builder as code under review — by default it works in a sandbox and
-  writes its results to a staging directory, and the gate results and the
-  sign-off its work is judged by are files it cannot produce
+  writes its results to a staging directory, and a build that leaves gate results or a
+  sign-off in the bundle is refused
   ([step 04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976));
 - keep your logins away from the leaves that read untrusted text — the publisher
   starts without the forge and git logins the driver knows to remove

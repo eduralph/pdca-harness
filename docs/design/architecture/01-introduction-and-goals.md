@@ -29,7 +29,9 @@ harness exists to make that decision well-informed and cheap.
 
 Since 0.60 the promise also covers the evidence the decision rests on. A builder is treated
 as code under review: it writes into a staging directory, the driver copies in only the files
-Do owns, and a Check or sign-off file a builder or sizer left in the bundle is refused
+Do owns, and a Check or sign-off file a builder or sizer left in the bundle is refused.
+Staging is a place to write, not a barrier for every builder: where a builder's sandbox still
+reaches the bundle, the check after the build is what catches a planted file
 ([§8.10](08-crosscutting-concepts.md#810-security)).
 
 ## 1.3 Quality goals

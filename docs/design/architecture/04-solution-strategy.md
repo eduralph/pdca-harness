@@ -15,8 +15,10 @@ A deterministic driver advances file-based bundles through four beats. Models fi
 at six leaves inside those beats — planner, builder, reviewer, sign-off assistant, publisher,
 Act — plus the optional sizer, splitter and two pools of advisory reviewers
 ([§8.2](08-crosscutting-concepts.md#82-beats-and-leaves)). The driver owns every transition,
-every gate, the accept guard and every write into a bundle that counts as evidence; leaves
-only produce files, and a file counts only when the beat that owns it wrote it. Batches of
+every gate and the accept guard; leaves only produce files. Each bundle file has one owning
+beat, and since 0.60 the driver checks that around the builder and the sizer: what another
+beat owns must be unchanged after they ran. Files carry no provenance of their own yet, so a
+gate script or a later leaf can still write a file the driver reads as evidence (#854). Batches of
 bundles run in waves (ordered by declared `Depends on` / `Conflicts with` edges) across
 parallel lanes, each in its own git worktree. Accepted bundles are published as draft PRs,
 and `[driver].wave_mode` says how one wave's work reaches the next: stacked on a base built

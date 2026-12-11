@@ -97,7 +97,9 @@ reviewer configured on the builder's vendor (#710).
 
 No leaf marks a PR ready, merges it or approves it; those are the human's. A `gh` shim and the
 `builder_guard` PreToolUse hook enforce it, and since 0.60 nothing a claude builder loads can
-switch the hook off ([§8.10](#810-security)). A builder may still push a feature branch and
+switch the hook off ([§8.10](#810-security)). That holds for an instance rendered with the
+guard, the default; one rendered with `ship_merge_guard = false` ships no hook and relies on
+the host's own governance. A builder may still push a feature branch and
 open a draft PR so CI can exercise its patch. The PR that contributes an accepted bundle is
 cut, pushed and opened by the driver; the publisher leaf only drafts its text. Merge mode is
 the one path on which the driver itself readies and merges, and it refuses a PR whose head is

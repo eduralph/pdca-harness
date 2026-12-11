@@ -161,8 +161,8 @@ PCDA/               the generic model (reference docs)
 - **A batch runs in dependency waves.** Briefs declare `Depends on` / `Conflicts with`;
   `[driver].wave_mode` (`stack`, `merge` or `none`) says how one wave's accepted work
   reaches the next. A bundle the run cannot carry forward is held and named, the rest
-  goes on, and `{{ cli_name }} flow` then exits 3 (0 all done, 1 a bundle failed, which wins over 3,
-  2 bad input).
+  goes on, and `{{ cli_name }} flow` then exits 3 (0 all done, or with one id stopped for sign-off; 1 a bundle failed, which
+  wins over 3; 2 bad input).
 - **Rendered from a template.** This project was generated from a Copier PDCA
   template; run `copier update` to pull upstream harness improvements.
 
