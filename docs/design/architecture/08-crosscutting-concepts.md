@@ -95,10 +95,12 @@ reviewer configured on the builder's vendor (#710).
 
 ## 8.6 STOP discipline
 
-No leaf marks a PR ready, merges it or approves it; those are the human's. A `gh` shim and the
-`builder_guard` PreToolUse hook enforce it, and since 0.60 nothing a claude builder loads can
-switch the hook off ([§8.10](#810-security)). That holds for an instance rendered with the
-guard, the default; one rendered with `ship_merge_guard = false` ships no hook and relies on
+No leaf marks a PR ready, merges it or approves it; those are the human's. The rule binds
+every leaf. It is enforced for the two that work unattended, the builder and the publisher:
+the `builder_guard` PreToolUse hook for a claude one, a `gh` shim for any other. The
+interactive leaves run with a human at the keyboard and the written rule. Since 0.60 nothing
+a claude builder loads can switch the hook off ([§8.10](#810-security)). That holds for an
+instance rendered with the guard, the default; one rendered with `ship_merge_guard = false` ships no hook and relies on
 the host's own governance. A builder may still push a feature branch and
 open a draft PR so CI can exercise its patch. The PR that contributes an accepted bundle is
 cut, pushed and opened by the driver; the publisher leaf only drafts its text. Merge mode is

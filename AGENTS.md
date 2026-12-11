@@ -43,7 +43,8 @@ instance; this one governs work on the template itself.)
   know from elsewhere and is not public: a maintainer's machine or local paths, other
   private repositories and instances, accounts, personal details, and where or how
   someone runs or tests the harness. If a change seems to need such a fact, ask the
-  maintainer instead of writing it down.
+  maintainer where the answer stays private, not in the issue or the PR, and write down
+  only what they say can be published.
 
 ## Workflows
 

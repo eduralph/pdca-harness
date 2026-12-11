@@ -269,7 +269,8 @@ status: active
   unless another bundle failed ([09](09-parallel-lanes.md)).
 - **Flow exit status** — `0` every bundle finished and none was held (with a single id, a
   stop for sign-off counts as finished, so 0 is no proof of an accept) · `1` a bundle did not
-  finish and was not held (this wins over 3) · `2` bad input · `3` every bundle finished or
+  finish and was not held, or a branch the run carried was rewritten after its last fold or
+  could not be checked for that (this wins over 3) · `2` bad input · `3` every bundle finished or
   was held, and at least one was held.
 - **Batch** — N issues processed together: scrape → draft briefs → one human Plan session →
   `pdca flow <ids…>` (unattended Do+Check) → `pdca queue` (cheap-first sign-off).

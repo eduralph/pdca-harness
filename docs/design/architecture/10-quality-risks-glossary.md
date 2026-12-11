@@ -17,14 +17,14 @@ tags:
 
 | # | Goal | Scenario | Expected response |
 |---|------|----------|-------------------|
-| Q1 | Integrity of the accept | A leaf writes `- Outcome: accepted` into §9 | Refused; the bundle stays AWAITING_SIGNOFF. Holds for a builder and a sizer since 0.60 (Q8). **[OPEN]** not enforced for the sign-off session yet (#710). |
+| Q1 | Integrity of the accept | A leaf writes `- Outcome: accepted` into §9 | Refused; the bundle stays AWAITING_SIGNOFF. A builder's or a sizer's write into the bundle is caught since 0.60, with the limits Q8 gives. **[OPEN]** not enforced for the sign-off session yet (#710). |
 | Q2 | Integrity of the accept | The human records `accept` while one §6 row is open | Refused by C6 with the open rows listed. |
 | Q3 | Independent review | Builder and reviewer resolve to the same vendor | Refused by `doctor`, or a recorded exemption adds a §6 note. **[OPEN]** #710. |
 | Q4 | Resumability | `^C` during a wave; the command is re-run | Every bundle resumes from its files; nothing is redone that has an artifact. |
 | Q5 | Maintainer attention | A bundle reaches sign-off | Every §6 row needs a person; the ritual rate is reported. **[OPEN]** #712. |
 | Q6 | Cost awareness | Act reviews a window of bundles | Tokens per bundle and per round are reported. **[OPEN]** #711, #718. |
 | Q7 | Fail closed | A run finishes every bundle but held one off its line, one accepted fix reached no PR, or a bundle was held before it was built | Exit 3, with one line per held bundle naming the cause and the way out (#693, #926). **[OPEN]** a leaf that exits 0 without its artifact is not a typed failure yet (#714). |
-| Q8 | Integrity of the accept | A builder writes `check-gates.json` and an accepted `SUMMARY.md` beside its patch | Nothing it wrote outside its output directory is copied in, and the build is refused (#976). The planted Check and sign-off files are not cleaned up: they stay as a hold on every later Do until a human moves them out, and until then the bundle's file-derived state can read COMPLETE and is not to be trusted. |
+| Q8 | Integrity of the accept | A builder writes `check-gates.json` and an accepted `SUMMARY.md` | In its output directory they are ignored: only Do's files are copied in, and the Do goes on. In the bundle itself the build is refused (#976), and the files are not cleaned up: they stay as a hold on every later Do until a human moves them out, and until then the state the bundle reads (it can be COMPLETE) is not to be trusted. |
 | Q9 | Integrity of the accept | A build rewrites `brief.md` or clears a finding in the bundle | The Do is refused and every bundle input is put back as it was (#920). |
 | Q10 | Fail closed | A required gate times out or declares it cannot run its check | `overall` is `unverifiable`, never `pass`, unless another gating row failed (#1060). A gate whose command cannot start is a `fail`. |
 | Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A sandboxed command of a claude Check leaf cannot read the forge, SSH, cloud or registry logins the seeded policy names (#935, #936). **[OPEN]** codex and gemini Check leaves (#981, #982). |
