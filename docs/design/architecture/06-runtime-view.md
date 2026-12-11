@@ -84,7 +84,8 @@ wave is built on depends on `[driver].wave_mode`:
   merges only on a complete green check rollup; `"required"` reads no rollup and leaves the
   decision to the host's branch protection. The final wave stays a draft.
 - **`none`**. Waves only order the builds. Each accepted fix gets a plain draft PR off the
-  real base, with no line and nothing readied or merged; a dependent is held until its
+  real base (an `Onto branch` fix still lands on its existing PR), with no line and nothing
+  readied or merged; a dependent is held until its
   prerequisite has merged (#927, #844).
 
 **A held bundle.** One bundle's problem no longer stops the run. A bundle is held, named on

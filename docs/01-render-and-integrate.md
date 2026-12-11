@@ -239,12 +239,15 @@ argv = ["claude", "--agent", "signoff", "--permission-mode", "acceptEdits",
 
 The interactive leaves (planner, signoff, publisher, act) open Claude in your
 terminal because they're the human touch points. The headless ones (builder,
-reviewer) run unattended, and each runs confined: the builder as
+reviewer) run unattended. How far each is confined depends on its family and
+its `argv`: the builder as
 [step 04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)
-describes; a Claude reviewer in [the leaf sandbox](05-check.md#the-leaf-sandbox),
-a Codex one, like Wyrd's, in Codex's own `--sandbox workspace-write`.
-`pdca doctor` tells you before a run when a host cannot start a sandbox, or
-when a reviewer's is weaker than the harness's own.
+describes; a Claude reviewer always in [the leaf sandbox](05-check.md#the-leaf-sandbox);
+a Codex one, like Wyrd's, in Codex's own `--sandbox workspace-write` because its
+`argv` says so. The harness does not check that a Codex or Gemini reviewer
+switched its sandbox on. `pdca doctor` tells you before a run when a host
+cannot start a sandbox, and reports a reviewer whose posture is weaker than the
+harness's own.
 
 Two details of Wyrd's shape are worth copying. `model` and `effort` are harness
 keys, not decoration: the driver records them per attempt in the bundle's

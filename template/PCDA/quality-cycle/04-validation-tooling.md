@@ -77,7 +77,7 @@ No leaf decides an element.
 | **C4 Verification** | gate | **builder**: the same test, now passing; the project's suite | the gate runner | the **reviewer** re-runs the green leg, or reads the gate's log where it cannot |
 | **C5 Causal adequacy** | judgment | — | the human at sign-off | the **reviewer** (its main job) and the **advisory** leaves; the **planner** applies the upstream twin of the reviewer's symptom test to the brief, before any code exists |
 | **T1 Structure**, **T2 Shape**, **T3 Runtime** | gate | the project's gate rows | the gate runner | the **reviewer** gives each a row from its own re-run or the gate's log |
-| **T4 Contribution** | gate | **publisher**: `commit-msg.txt` and `pr-description.md`, written after sign-off | the contribution check, run by publish before anything is pushed; in Check the row reads `deferred` | the **reviewer** gives it a row |
+| **T4 Contribution** | gate | **publisher**: `commit-msg.txt` and `pr-description.md`, written after sign-off | the contribution check. Publish runs the bundle-scoped T4 rows again before anything is pushed (a repo-scoped row, or one with `at_publish = false`, only in Check); in Check such a row reads `deferred` when it declares so, since its subject does not exist yet | the **reviewer** gives it a row |
 | **T5 Judgment** | judgment | — | the human at sign-off | the **reviewer** and the **advisory** leaves |
 | **V Validation** | judgment | — | the human at sign-off, and nobody else | the **reviewer** always writes `NEEDS-HUMAN` here, by design |
 

@@ -171,7 +171,8 @@ isolated bundle root.
   (at a seam, such as a prerequisite carried from an earlier run or a legacy `Stacks on`
   chain, the PR carries the run's whole line instead);
   `merge` (own-repo) merges each non-final wave before the next builds; `none` opens one
-  plain draft PR per fix, and a dependent waits for its prerequisite to merge. A bundle the
+  plain draft PR per fix (an `Onto branch` fix still lands on the PR it names), and a
+  dependent waits for its prerequisite to merge. A bundle the
   run cannot place is held and named instead of stopping the run, and the run then exits 3
   (1 if another bundle failed)
   ([walkthrough 07](docs/07-crosscutting.md#waves-in-execution)).

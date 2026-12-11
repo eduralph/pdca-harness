@@ -23,7 +23,8 @@ instance; this one governs work on the template itself.)
 
 ## Change discipline
 
-- Every change starts from an issue on the open milestone, and the PR body
+- Every change starts from an issue on an open milestone (a release blocker on the
+  release's milestone, other work on the one a maintainer assigned), and the PR body
   carries a closing reference (`Closes #NNN`) — the `require-linked-issue` check
   enforces it. A PR that delivers only part of an issue uses a non-closing
   `Refs #NNN` instead, so the issue stays open for the rest; the check accepts

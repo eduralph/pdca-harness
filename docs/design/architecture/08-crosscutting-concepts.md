@@ -118,7 +118,7 @@ Batches are levelled into waves by declared edges; lanes run bundles in parallel
 |---|---|---|
 | `stack` (default) | A base of the bundle's own, holding only its declared prerequisites; the real base when it declares none; the run's line at a seam | Opens drafts against the real base; merges nothing |
 | `merge` | The target base, after the earlier wave merged into it | Readies and merges non-final waves; the final wave stays a draft |
-| `none` | The real base; a dependent waits until its prerequisite has merged | Opens one plain draft per fix |
+| `none` | The real base; a dependent waits until its prerequisite has merged | Opens one plain draft per fix; an `Onto branch` fix still lands on its existing PR |
 
 The invariants 0.60 settled for stack mode, which step 6 (#715) turns into property tests:
 

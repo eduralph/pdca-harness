@@ -55,10 +55,11 @@ human's audit packet at sign-off, beside the independent verdict.
 Independence protects the review; **ownership** protects the evidence. Each bundle
 file belongs to one beat, and a file its owner did not write is not evidence. The
 builder writes into an output directory outside the bundle and the driver copies
-in Do's files only. A confined builder cannot write into the bundle at all; for
-any builder, a build after which gate results or a summary appeared there is
-refused. That is detection around Do, not provenance: the files themselves do
-not yet record who wrote them. Leaves that read contribution text are kept from the operator's
+in Do's files only. A Claude or Codex builder's sandbox does not grant it the bundle. A
+Gemini builder's does, since its brief is there, and an unconfined builder can
+write anywhere; for every builder, a build after which gate results or a summary
+appeared in the bundle is refused. That is detection around Do, not provenance:
+the files themselves do not yet record who wrote them. Leaves that read contribution text are kept from the operator's
 logins: the publisher starts without the forge and git logins the driver knows to
 remove and drafts on a copy with no remote, and the driver pushes.
 

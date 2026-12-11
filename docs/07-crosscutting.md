@@ -724,7 +724,9 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   `Depends on (merged)` prerequisites, followed through the bundles they name,
   plus a `Conflicts with` partner built in an earlier wave. Its PR carries
   those branches and shows their changes until they merge, so merging it lands
-  no other bundle's work. A bundle that declares none of them is built on your
+  no other bundle's work. When it declares two prerequisites that merged
+  separately, its diff can keep showing one of them until you "Update branch",
+  for the reason given for a seam below. A bundle that declares none of them is built on your
   base as fetched. A base that cannot be built holds that bundle alone, and the
   run goes on. A seam keeps a bundle on the run's line: a prerequisite the
   pre-wave carry brought from an earlier run (below), an `Onto branch` member,
