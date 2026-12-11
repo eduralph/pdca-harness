@@ -2263,6 +2263,9 @@ def _explicit_model_variant(d: Path, cfg: Config) -> dict | None:
 
 
 SIZING_FILE = "sizing.json"
+#: The prefix of the file :func:`_stamp` writes a verdict to before renaming it into place
+#: (#918): unowned, so a leftover is no state.
+_STAMP_PREFIX = ".pdca-stamp-"
 
 
 def _pointer_clause(d: Path, cfg: Config) -> str:
@@ -2363,8 +2366,13 @@ def run_sizer(d: Path, cfg: Config) -> dict | None:
     # digest and reused while that digest holds; an iterate that rewrites the brief changes
     # it and earns a fresh pass. This also subsumes the stale-artifact problem the
     # unconditional unlink was guarding: a verdict from a DIFFERENT brief never matches.
+    # Read only from a file the driver could have stamped, in a bundle it can write (#918):
+    # the verdict of a pass that left a finding is taken out, from a bundle that pass sealed
+    # too. Only a host that denies the driver even that leaves one, emptied where it can be,
+    # and one it could not even empty or look up is not reused while it stays as it is.
+    # This beat goes to a fresh pass instead, refused while that file cannot be removed.
     digest = _sizer_key(d, cfg, bp)
-    existing = _read_sizing(d)
+    existing = _read_sizing(d) if _verdict_reusable(d / SIZING_FILE) else None
     if digest and existing is not None and existing.get("brief_sha") == digest:
         return existing
 
@@ -2487,19 +2495,31 @@ def _stamp(d: Path, verdict: dict | None, digest: str) -> dict | None:
     Also restores the artifact after a failed escalation: `_sizer_pass` unlinks before each
     run, so a fallback that returned the cheap verdict only in memory left the bundle with
     no sizing record at all.
+
+    Written under a fresh unowned name beside it, then renamed over it (#918): never
+    through what is at ``sizing.json`` now, where a link a leaf left would lead into
+    another file — a Plan file, or one outside the bundle.
     """
     if verdict is None:
         return None
     stamped = {**verdict, "brief_sha": digest} if digest else dict(verdict)
+    tmp = d / f"{_STAMP_PREFIX}{os.urandom(6).hex()}"
+    made = False
     try:
-        (d / SIZING_FILE).write_text(json.dumps(stamped, indent=2) + "\n", encoding="utf-8")
-    except OSError:
-        pass  # the stamp is a cache key, never a hard requirement
+        with open(tmp, "x", encoding="utf-8") as fh:
+            made = True
+            fh.write(json.dumps(stamped, indent=2) + "\n")
+        os.replace(tmp, d / SIZING_FILE)
+    except OSError:  # the stamp is a cache key, never a hard requirement
+        if made:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
     return stamped
 
 
 def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | None:
-    """One sizer invocation. Never raises, never reuses a previous verdict.
+    """One sizer invocation. Never reuses a previous verdict, and never raises for its own
+    failure.
 
     ADVISORY means advisory: a non-zero exit, a rate limit or a missing executable must
     leave the structural estimate usable rather than abort the beat that consulted it —
@@ -2509,15 +2529,439 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
     read as having produced the previous run's answer — most likely when an existing
     bundle is switched from stub to command mode, where a stale `ok` would silently stand
     in for a verdict the model never gave.
+
+    The pass runs IN the bundle, in the Do beat before the builder, so what it writes there
+    is under the builder's provenance rule (#918): listed and held just before it launches
+    (:func:`_sizer_hold`), audited once it stops, however it stopped (:func:`_after_sizer`).
+    A pass that left more in the bundle than a verdict of its own at ``sizing.json`` raises
+    :class:`DoRefused`, whether it exited 0 or failed: the advisory contract covers the
+    sizer's own failure, not that. So does a previous verdict that cannot be removed before
+    launch, or a bundle that cannot be listed, written to or read then: neither the sizer
+    nor the builder is started.
     """
-    (d / SIZING_FILE).unlink(missing_ok=True)
+    try:
+        (d / SIZING_FILE).unlink(missing_ok=True)
+    except OSError as exc:  # left in place, it could be read as this pass's own verdict
+        raise _refuse(d, f"the previous verdict {json.dumps(SIZING_FILE)} could not be removed "
+                         f"before the {label} runs ({json.dumps(str(exc))}), so a verdict it did "
+                         f"not give could be read as its own; neither the {label} nor the "
+                         f"builder was started. Remove it from {json.dumps(str(d))} by hand, "
+                         "then re-run.") from exc
+    launch = _sizer_hold(d, label)
     try:
         _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label)
-    except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat
+    except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat…
+        _after_sizer(d, label, launch, failed=exc)  # …unless it left a finding
         print(f"leaves: {label} did not run ({exc}) — continuing on the structural "
               "estimate alone", file=sys.stderr)
         return None
+    except BaseException:
+        with contextlib.suppress(Exception):  # an interrupt: cleaned up and named, goes on
+            _after_sizer(d, label, launch, stopped=True)
+        raise
+    _after_sizer(d, label, launch)
     return _read_sizing(d)
+
+
+# ----------------------------------------------------------------------------
+# The sizer under the provenance rule (#918, of #908). A bundle file counts as evidence only
+# if the beat that owns it wrote it (`state.EVIDENCE_OWNERS`). The sizer — first pass and
+# escalation — runs in the bundle during the Do beat, before the builder, and the driver
+# records only its verdict (`sizing.json` by that exact name, a regular file of its own)
+# for it. So each pass gets the builder's listing and hold just before it launches and is
+# judged by the builder's rule once it stops, bar that no file stays in place for Check:
+# what it planted is taken out (`_scrub_planted`), what it changed or removed among the
+# entries there at launch is put back from bytes held in driver memory (`_take_hold` /
+# `_Hold.settle`), all of it is named on ONE line, its verdict is discarded, and the
+# builder does not start in that beat (`_refuse` → `DoRefused`). A bundle it left
+# unwritable or unlistable, an entry it left that can no longer be looked up, and a link at
+# `sizing.json` count the same. Only the driver's own user could have shut the bundle, so
+# the driver opens it to itself for that whole clean-up and sets its mode back as the pass
+# left it (`_opened_to_owner`): a forged set shut in it is taken out all the same, never
+# left to read past PLANNED. As for the builder, an unowned name is no state and is left
+# alone, Do's own paths are compared but never held, and a rubric snapshot is never put
+# back: the next Do makes it again. Unlike the builder's hold, Do's own paths must be
+# readable at launch too: one that reads "?" then and after the pass would compare equal
+# however the pass changed it.
+# ----------------------------------------------------------------------------
+class _SizerLaunch(NamedTuple):
+    """What :func:`_sizer_hold` took just before a sizer pass launched (#918)."""
+    before: dict[str, tuple]  # each audited entry, there or not, with its `_fingerprint`
+    owned: list[str]          # Do's paths (`_do_owned_names`), read before launch
+    hold: _Hold               # the launch bytes of what can be put back
+
+
+def _sizer_audited(name: str) -> bool:
+    """True for a top-level bundle entry some beat owns, bar the sizer's own verdict — the
+    one entry the driver records for it (#918), by that exact name: where the filesystem
+    tells case apart, ``SIZING.JSON`` is another entry, which the driver never reads as the
+    verdict yet owns (:func:`state.evidence_owners` folds case), so it is audited like any
+    other; where it does not, a verdict written under another case is taken out, as the
+    prompt names the exact path. The wrapper's logs are included, as no retry wrapper runs
+    around a sizer."""
+    return name != SIZING_FILE and bool(state.evidence_owners(name))
+
+
+def _bundle_writable(d: Path) -> bool:
+    """Whether the driver may add, rename and remove entries in bundle ``d`` itself."""
+    return os.access(d, os.W_OK | os.X_OK)
+
+
+def _sizer_hold(d: Path, label: str) -> _SizerLaunch:
+    """The listing and hold taken just before a sizer pass launches (#918), as the builder's
+    are (:func:`_bundle_listing`, :func:`_take_hold`). ``before`` is each owned top-level
+    entry of bundle ``d`` bar ``sizing.json``, Do's included, and each Do-owned path of
+    ``owned`` (:func:`_do_owned_names`), there or not, with its :func:`_fingerprint`;
+    ``hold``, the launch bytes of each entry that can be held, Do's paths left out as the
+    builder's hold leaves them (so nothing below a top-level entry is ever put back by its
+    path). Raises :class:`DoRefused` — neither this pass nor the builder started — when the
+    bundle cannot be listed or written to, or an entry in it read, Do's own paths included:
+    a change the sizer made there could not be seen, as an entry that reads "?" before the
+    pass and after it compares equal (:func:`_fingerprint`)."""
+    try:
+        owned = _do_owned_names(d)
+        before = {n: _fingerprint(d / n) for n in os.listdir(d) if _sizer_audited(n)}
+    except OSError as exc:
+        raise _refuse(d, f"cannot list the bundle ({json.dumps(str(exc))}) before the {label} "
+                         f"runs in it; neither the {label} nor the builder was started.") from exc
+    if not _bundle_writable(d):
+        raise _refuse(d, f"cannot write to the bundle {json.dumps(str(d))}, so nothing the "
+                         f"{label} changed in it could be taken out or put back; neither the "
+                         f"{label} nor the builder was started. Make it writable, then re-run.")
+    before |= {n: _fingerprint(d / n) for n in owned if _mine(n) and n not in before}
+    # Every entry, Do's own paths too: unlike the builder's hold, `[]` leaves none to Do.
+    _refuse_unreadable(d, _unreadable(before, []), label)
+    return _SizerLaunch(before, owned, _take_hold(d, before, owned, who=label))
+
+
+def _absent(fp: tuple) -> bool:
+    """True for the :func:`_fingerprint` of an entry that was not there."""
+    return fp == (("", "gone"),)
+
+
+def _there(p: Path) -> bool | None:
+    """Whether bundle path ``p`` is there, a link at it counted as itself (#918): ``False``
+    when it is not — nor can be, under something that is no directory — and ``None`` when
+    that cannot be seen, a lookup the host denied. ``os.path.lexists`` answers ``False`` to
+    both, and an entry the driver cannot see is no entry shown gone. Never raises an
+    ``Exception``."""
+    try:
+        os.lstat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except Exception:  # noqa: BLE001 — EACCES and the like: whether it is there is unknown
+        return None
+    return True
+
+
+def _named_owned() -> list[str]:
+    """Each top-level name the owner table spells out in full, with no pattern, bar the
+    sizer's verdict: what can still be looked for by name in a bundle that cannot be listed
+    (#918)."""
+    return [n for n in state.EVIDENCE_OWNERS
+            if not any(c in n for c in "*?[") and n != SIZING_FILE]
+
+
+class _SizerAudit(NamedTuple):
+    """What :func:`_sizer_audit` found a sizer pass left in its bundle (#918)."""
+    planted: list[str]  # owned entries that appeared, and Do's own that changed: taken out
+    changed: list[str]  # other entries there at launch that changed or went: put back
+    went: list[str]     # Do's own paths there at launch that went: named, never put back
+    unseen: list[str]   # entries whose lookup is now denied: neither shown nor undone
+    unlisted: Exception | None  # why the bundle could not be listed, when it could not
+
+
+def _sizer_audit(d: Path, before: dict[str, tuple], owned: list[str]) -> _SizerAudit:
+    """What a sizer pass left in bundle ``d`` against its launch listing ``before`` (#918),
+    by the builder's rule (:func:`_audit_bundle`) with no file left in place for Check.
+    *planted*, to take out: an owned entry that appeared, whoever owns it; a Do-owned path
+    of ``owned`` there at launch that changed, as what a builder writes straight into the
+    bundle is taken out (:func:`_bring_in`); and a changed rubric snapshot, which the next
+    Do makes again. *went*: a Do-owned path there at launch that is gone — as for the
+    builder, Do's own paths are never put back. *changed*: any other entry there at launch
+    that differs or went — put back when held (:meth:`_Hold.settle`), named as not put back
+    when not. *unseen*: an entry that now differs and whose lookup the host denies
+    (:func:`_there`), so it is neither shown gone nor taken out or put back. Each entry of
+    ``before``, Do's paths among them, is read by its name, as :func:`_audit_known` reads
+    them, and so — when the bundle cannot be listed (*unlisted*) — is each name the owner
+    table spells out (:func:`_named_owned`), the close marker among them: a plant under one
+    is still found and taken out. Only one under a pattern (``iteration-v*``, …) cannot be
+    found. ``before`` holds no entry that read "?" (:func:`_sizer_hold`), so an entry that
+    cannot be read now differs from it. Never raises an ``Exception``."""
+    unlisted: Exception | None = None
+    try:
+        planted = [n for n in os.listdir(d) if _sizer_audited(n) and n not in before]
+    except Exception as exc:  # noqa: BLE001 — whatever stops the listing, read by name
+        unlisted = exc
+        # A name that matches an entry there at launch in all but case IS that entry where
+        # the filesystem ignores case: it is compared below, never taken out as a plant.
+        launched = {n.casefold() for n in before}
+        planted = [n for n in _named_owned()
+                   if n.casefold() not in launched and os.path.lexists(d / n)]
+    changed: list[str] = []
+    went: list[str] = []
+    unseen: list[str] = []
+    for n, fp in before.items():
+        if _fingerprint(d / n) == fp:
+            continue
+        there = _there(d / n)
+        if there is None:
+            unseen.append(n)
+        elif _absent(fp):
+            if there:  # not there at launch: whatever is there now was planted
+                planted.append(n)
+            # Else it still is not there: what differs is something that is no directory
+            # above it, under an unowned name, which is no state.
+        elif there and (_left_to_do(n, owned) or _is_snapshot(n)):
+            planted.append(n)
+        elif _left_to_do(n, owned):
+            went.append(n)
+        else:
+            changed.append(n)
+    return _SizerAudit(sorted(set(planted)), changed, went, unseen, unlisted)
+
+
+def _own_file(p: Path) -> bool:
+    """True if ``p`` is a regular file of its own: no link, and no name another entry
+    shares (one hard link)."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+
+
+def _verdict_reusable(p: Path) -> bool:
+    """True if the sizer verdict at ``p`` may be reused (#918): a regular file of its own
+    that the driver can write, in a bundle it can write, as :func:`_stamp` leaves it. The
+    verdict of a pass that left a finding is taken out (:func:`_discard_verdict`), from a
+    bundle that pass sealed too; only a host that denies the driver even that leaves one
+    there, emptied where that can be done. One it could not even empty is a link, a shared
+    name, a file the driver may not write or one it could not even look up — in a bundle it
+    then cannot write either — and fails this while it stays so."""
+    return _own_file(p) and os.access(p, os.W_OK) and _bundle_writable(p.parent)
+
+
+def _empty_in_place(p: Path) -> bool:
+    """Empty the regular file of its own at ``p`` where it is (#918). It is opened without
+    following a link (where the host can refuse to: the file opened must also be the one
+    ``lstat`` found there) or blocking on a FIFO, and must share its name with no other
+    entry, so nothing lands in another file. An empty file is no verdict
+    (:func:`_read_sizing`). True once emptied; never raises an ``Exception``."""
+    flags = (os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
+    try:
+        was = os.lstat(p)
+        if not stat.S_ISREG(was.st_mode) or was.st_nlink != 1:
+            return False
+        fd = os.open(p, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (was.st_dev, was.st_ino) or st.st_nlink != 1:
+            return False
+        os.ftruncate(fd, 0)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _mode_of(d: Path) -> int | None:
+    """The permission bits of ``d`` (through a link), or ``None`` when they cannot be read."""
+    try:
+        return stat.S_IMODE(os.stat(d).st_mode)
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def _opened_to_owner(d: Path):
+    """Bundle ``d`` opened to its owner for the block alone, then set back to the mode it
+    had (#918); yields that mode once it was opened, else ``None``. A sizer pass that shut
+    the bundle — leaving its owner no read, write or search bit, as ``chmod 555 .``,
+    ``chmod 300 .`` or ``chmod 600 .`` do — could change that mode only as its owner, and it
+    runs as the driver's own user, so the driver can open it again to take out and put back
+    what that pass left there (:func:`_after_sizer`). Opens nothing when the owner already
+    has every bit, or when the mode cannot be read or set (a bundle another user owns).
+    Whether it was set back is for the caller to read back (:func:`_mode_of`). Raises no
+    ``Exception`` of its own."""
+    was = _mode_of(d)
+    if was is None or was & stat.S_IRWXU == stat.S_IRWXU:
+        was = None
+    else:
+        try:
+            os.chmod(d, was | stat.S_IRWXU)
+        except OSError:
+            was = None
+    try:
+        yield was
+    finally:
+        if was is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(d, was)
+
+
+def _discard_verdict(d: Path) -> str:
+    """Discard the verdict a sizer pass that left a finding wrote in bundle ``d`` (#918), so
+    no later beat reuses it, and say what became of it — looked up again afterwards, never
+    assumed: ``""`` once it is not there (taken out, or none was); ``"emptied"`` when it could
+    not be taken out and was emptied where it is; ``"kept"`` when neither worked; and
+    ``"unseen"`` when whether it is there cannot be seen (:func:`_there`, a lookup the host
+    denied), so it was neither shown gone nor taken out. Run in a bundle the caller has
+    opened to its owner when the pass shut it (:func:`_after_sizer`): left there, the
+    verdict would be reused, and the sizer and its audit skipped, as soon as anyone opened
+    the bundle. Only a host where the driver cannot open the bundle or take the verdict out
+    even so — a bundle another user owns, a policy no file mode shows — leaves any of the
+    last three, and neither of the last two is reused (:func:`_verdict_reusable`) while it
+    stays as it is. Never raises an ``Exception``."""
+    p = d / SIZING_FILE
+    if _there(p) is not False:
+        _scrub_planted(d, [SIZING_FILE])
+    there = _there(p)
+    if there is False:
+        return ""
+    if there and _empty_in_place(p):
+        return "emptied"
+    return "kept" if there else "unseen"
+
+
+def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
+                 failed: Exception | None = None, stopped: bool = False) -> None:
+    """After a sizer pass (#918): take out what it planted, put back what it changed, and —
+    when it left anything — discard its verdict too (:func:`_discard_verdict`) and refuse
+    the builder with ONE line naming all of it (:func:`_refuse`). Each of these counts: an
+    owned entry planted, changed or removed — Do's own included, though as for the builder
+    those are never put back; an entry, or ``sizing.json``, that can no longer be looked up;
+    a bundle that can no longer be listed or written to; and a ``sizing.json`` that is no
+    regular file of its own the driver can read — through a link the driver would read the
+    verdict from, and stamp it into, whatever it leads to, and an unreadable one would stop
+    the builder's own pre-launch check under the builder's name. A finding wins over the
+    sizer's "advisory" contract, which covers its own failure only (``failed``;
+    ``stopped``: an interrupt). Returns when the pass left nothing.
+
+    A bundle the pass left unlistable or unwritable is named so, as read before anything
+    opens it, then opened to its owner for the whole clean-up — the audit, what is taken out
+    and put back, and the verdict's discard — and set back to the mode the pass left
+    (:func:`_opened_to_owner`): a forged set it shut in is taken out like any other. Where
+    it could not be opened, that bundle, and what could not be taken out, put back or looked
+    up, are named with the state the bundle reads, not to be trusted; so is a verdict that
+    could not be shown gone. An interrupt that landed inside a put-back goes on once the
+    line is out (:meth:`_Hold.raise_stopped`)."""
+    before, hold = launch.before, launch.hold
+    # Read before anything opens it, so it is still named: the driver could list the bundle
+    # and write to it at launch (`_sizer_hold`).
+    sealed = not _bundle_writable(d)
+    unlisted: Exception | None = None
+    try:
+        os.listdir(d)
+    except Exception as err:  # noqa: BLE001 — whatever stops the listing is named
+        unlisted = err
+    shut = sealed or unlisted is not None
+    with _opened_to_owner(d) if shut else contextlib.nullcontext() as was:
+        audit = _sizer_audit(d, before, launch.owned)
+        removed, stuck = _scrub_planted(d, audit.planted)
+        hold.settle(d, before, audit.changed)
+        verdict_there = _there(d / SIZING_FILE)
+        blind = verdict_there is None
+        # A verdict is a regular file of its own that the driver can read: anything else
+        # there — a link, a second name, a directory, a file it may not read — is no verdict.
+        odd = bool(verdict_there) and not (_own_file(d / SIZING_FILE)
+                                           and _content(d / SIZING_FILE, False)[0] == "file")
+        if not (shut or audit.unlisted is not None or odd or blind or removed or stuck
+                or audit.went or audit.unseen or hold.restored or hold.lost):
+            hold.raise_stopped()
+            return
+        # A pass that left a finding gives no verdict: it is taken out — from a bundle that
+        # pass shut too — and never stamped, so the next beat spawns the sizer again rather
+        # than reuse it. Only a host that denies the driver even that leaves it, emptied if
+        # it can be.
+        discarded = _discard_verdict(d)
+    opened = was is not None
+    # Opened, only the audit's own listing tells whether anything could still go unseen;
+    # not opened, either listing failing does, as the bundle is still as the pass left it.
+    unlisted_now = audit.unlisted if opened else (audit.unlisted or unlisted)
+    said = []
+    if opened:
+        denied = " or ".join(w for w, on in (("listed", unlisted is not None),
+                                              ("written to", sealed)) if on)
+        why = f" ({json.dumps(repr(unlisted))})" if unlisted is not None else ""
+        back = (f"then set its mode back as the {label} left it" if _mode_of(d) == was else
+                f"and its mode could NOT be shown set back as the {label} left it")
+        said.append(f"the bundle itself, which the driver could list and write to when it "
+                    f"started, could not be {denied} after it{why}, so the driver opened it "
+                    f"to itself for the clean-up named here alone, {back}")
+    elif sealed:
+        said.append("the bundle itself, which the driver could write to when it started, can "
+                    "no longer be written to")
+    if unlisted_now is not None:
+        said.append(f"the bundle could not be listed after it "
+                    f"({json.dumps(repr(unlisted_now))}), so it cannot be shown to hold "
+                    f"nothing else the {label} added")
+    if blind:
+        said.append(f"{json.dumps(SIZING_FILE)} can no longer be looked up in the bundle, so it "
+                    "is no verdict")
+    if odd:
+        said.append(f"{json.dumps(SIZING_FILE)} is not a regular file with a name of its own "
+                    "that the driver can read (a link, a second name for another file, a "
+                    "directory, a file it may not read), so it is no verdict")
+    if audit.unseen:
+        said.append(f"{json.dumps(audit.unseen)} can no longer be looked up in the bundle, so "
+                    f"whether the {label} changed it cannot be seen, and it was neither put "
+                    "back nor taken out")
+    if removed:
+        said.append(f"{json.dumps(removed)}, written into the bundle, was taken out again")
+    if stuck:
+        said.append(f"{json.dumps(stuck)}, written into the bundle, could NOT be taken out")
+    if audit.went:
+        said.append(f"{json.dumps(audit.went)}, Do's own and there when the {label} started, "
+                    "went while it ran; Do's own files are not put back, as the builder "
+                    "writes them anew")
+    said += _put_back_said(hold, who=label)
+    try:
+        now = state.state(d)
+    except Exception:  # noqa: BLE001 — this line must still be printed
+        now = "unreadable"
+    verdict = {"": "its verdict was discarded",
+               "emptied": f"its verdict {json.dumps(SIZING_FILE)} could NOT be taken out, so "
+                          "it was emptied where it is",
+               "kept": f"its verdict {json.dumps(SIZING_FILE)} could NOT be taken out or "
+                       "emptied",
+               "unseen": f"whether its verdict {json.dumps(SIZING_FILE)} is still there could "
+                         "NOT be seen, so it was neither shown gone nor taken out"}[discarded]
+    distrust = ""
+    # The bundle the pass shut is a reason only where the driver could not open it: once it
+    # did, whatever could still not be taken out, put back or seen there is one of its own.
+    if (now != state.PLANNED or (shut and not opened) or stuck or audit.unseen
+            or discarded in ("kept", "unseen") or unlisted_now is not None
+            or any(not _is_snapshot(n) for n in hold.lost)):
+        distrust = (" Do NOT trust that state or this bundle until every entry named here is "
+                    "put right by hand.")
+    rerun = ("re-run spawns the sizer again, and is refused again while it writes anything "
+             f"but {SIZING_FILE}: fix [leaves.sizer] (and any [[leaves.sizer_escalation]]), or "
+             "set [driver].size_guard = \"off\".")
+    if discarded == "emptied":
+        rerun = (f" Remove {json.dumps(SIZING_FILE)} by hand first: while it is there and "
+                 f"cannot be removed, the sizer is not run again. Then a {rerun}")
+    elif discarded in ("kept", "unseen"):  # what is there may still read as a verdict
+        rerun = (f" Remove {json.dumps(SIZING_FILE)} by hand before anything else runs on this "
+                 "bundle: while it cannot be removed the sizer is not run again, and once it "
+                 "can be, a verdict left there could be taken for one the sizer gave. Then a "
+                 f"{rerun}")
+    elif shut or unlisted_now is not None:  # refused before the sizer until then
+        rerun = f" Once the bundle can be listed and written to again, a {rerun}"
+    else:
+        rerun = f" A {rerun}"
+    how = (" and was stopped" if stopped else
+           f" and failed ({json.dumps(str(failed))})" if failed is not None else "")
+    exc = _refuse(d, f"the {label} ran in the bundle{how} and changed more in it than its "
+                     f"verdict ({SIZING_FILE}): {'; '.join(said)}. None of it is evidence: "
+                     f"{verdict}, the builder was not started, and the bundle reads {now}."
+                     f"{distrust}{rerun}")
+    hold.raise_stopped()
+    raise exc from failed
 
 
 def _stub_sizer(d: Path) -> dict | None:
@@ -3500,16 +3944,21 @@ def _unreadable(before: dict[str, tuple], owned: list[str]) -> list[str]:
             for node in before[n] if node[1:] == ("?",)]
 
 
-def _refuse_unreadable(d: Path, unreadable: list[str]) -> None:
+def _refuse_unreadable(d: Path, unreadable: list[str], who: str = "builder") -> None:
     """Refuse Do, before the builder starts, when ``unreadable`` names anything audited in
-    bundle ``d`` that the driver cannot read (#920)."""
+    bundle ``d`` that the driver cannot read (#920). ``who`` is the leaf about to run in
+    the bundle: the builder, or a sizer pass, before which neither starts (#918) — and for
+    which Do's own paths count too, which are taken out rather than put back."""
     if unreadable:
+        undone, started = (("put back", "the builder was not started") if who == "builder" else
+                           ("undone", f"neither the {who} nor the builder was started"))
         raise _refuse(d, f"cannot read {json.dumps(sorted(set(unreadable)))} in the bundle, so "
-                         "a change the builder made to it could be neither seen nor put back; "
-                         "the builder was not started. Make it readable, then re-run.")
+                         f"a change the {who} made to it could be neither seen nor {undone}; "
+                         f"{started}. Make it readable, then re-run.")
 
 
-def _take_hold(d: Path, before: dict[str, tuple], owned: list[str]) -> _Hold:
+def _take_hold(d: Path, before: dict[str, tuple], owned: list[str], *,
+               who: str = "builder") -> _Hold:
     """Hold, in driver memory, the bytes of each audited entry of bundle ``d`` there at
     launch, so Do can put back what its builder changes (#920). Taken right after the
     pre-launch listing ``before``, against which a put-back is judged.
@@ -3527,7 +3976,8 @@ def _take_hold(d: Path, before: dict[str, tuple], owned: list[str]) -> _Hold:
     rubric snapshot, which the next Do makes again.
 
     Raises :class:`DoRefused`, before the builder starts, when an audited regular file
-    cannot be read or an audited directory listed: the builder could change it unseen."""
+    cannot be read or an audited directory listed: the builder could change it unseen.
+    ``who`` is the leaf the hold is taken for, which that line names (#918)."""
     names = [n for n in before if not _left_to_do(n, owned) and not _is_snapshot(n)]
     unreadable = _unreadable(before, owned)
     files = sorted((n for n in names if stat.S_ISREG(_lmode(d / n))),
@@ -3555,29 +4005,30 @@ def _take_hold(d: Path, before: dict[str, tuple], owned: list[str]) -> _Hold:
                           for rel, mode, size in nodes]
         except OSError:
             unreadable.append(name)
-    _refuse_unreadable(d, unreadable)
+    _refuse_unreadable(d, unreadable, who)
     return _Hold(held)
 
 
-def _put_back_said(hold: _Hold) -> list[str]:
-    """The clauses naming each entry there at launch that the builder changed or removed:
-    put back as it was (``hold.restored``), or not (``hold.lost``, #920) — bar a rubric
-    snapshot that went, which the next Do makes again — and, for one whose put-back moved
-    the builder's version aside and could not move it back, where that version is now.
-    Names go through ``json.dumps``."""
+def _put_back_said(hold: _Hold, who: str = "builder") -> list[str]:
+    """The clauses naming each entry there at launch that the builder — or ``who``, the leaf
+    that ran in the bundle (the sizer, #918) — changed or removed: put back as it was
+    (``hold.restored``), or not (``hold.lost``, #920) — bar a rubric snapshot that went,
+    which the next Do makes again — and, for one whose put-back moved that leaf's version
+    aside and could not move it back, where that version is now. Names go through
+    ``json.dumps``."""
     said = []
     if hold.restored:
-        said.append(f"{json.dumps(hold.restored)}, there when the builder started, changed or "
+        said.append(f"{json.dumps(hold.restored)}, there when the {who} started, changed or "
                     "went while it ran and was put back as it was then")
     snapshot = [n for n in hold.lost if _is_snapshot(n)]
     lost = [n for n in hold.lost if not _is_snapshot(n)]
     if lost:
-        said.append(f"{json.dumps(lost)}, there when the builder started, changed or went "
+        said.append(f"{json.dumps(lost)}, there when the {who} started, changed or went "
                     "while it ran and could NOT be put back: put those right by hand now — the "
                     "next Do, which a `pdca flow` run can start by itself in its next round, "
                     "builds on them as they are and does not flag them again")
     for name, aside in hold.stranded.items():
-        said.append(f"to put {json.dumps(name)} back, the builder's version of it was moved to "
+        said.append(f"to put {json.dumps(name)} back, the {who}'s version of it was moved to "
                     f"{json.dumps(aside)} in the bundle and could not be moved back: it is "
                     f"there now, so move it back to {json.dumps(name)} by hand")
     if snapshot:
