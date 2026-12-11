@@ -48,7 +48,9 @@ class DifficultyRouting(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _bundle(self, difficulty: str | None, target: str = "") -> Path:
-        d = self.tmp / f"issue_{difficulty}"
+        # Under the bundle root, where every bundle lies: a Do whose builder runs unconfined
+        # is refused for one that does not (#1038).
+        d = self.tmp / "results" / f"issue_{difficulty}"
         d.mkdir(parents=True)
         body = "- **Slug:** s\n" + (f"- **Repo + branch target:** {target} @ main\n"
                                      if target else "")

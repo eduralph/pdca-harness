@@ -3279,7 +3279,8 @@ def do_build(d: Path, cfg: Config) -> None:
 # Do. Only a claude builder under its seeded sandbox is kept out of the bundle (#1054); no
 # other is (#977), so the driver compares the bundle with a listing taken just before
 # launch, takes out what it planted and puts back, from bytes it holds in memory, what it
-# changed (#920) — in this bundle; other bundles are #1038's.
+# changed (#920) — in this bundle. Other bundles are only compared, for an unconfined
+# builder, and a change there named and refused, never undone (`_siblings_changed`, #1038).
 # ----------------------------------------------------------------------------
 #: The environment variable a command builder reads its output directory from.
 DO_OUTPUT_ENV = "PDCA_DO_OUTPUT"
@@ -3314,9 +3315,11 @@ class DoRefused(RuntimeError):
 class _RetryHalt(BaseException):
     """Raised by Do's prompt callback to stop the retry wrapper before it spawns attempt
     ``attempt``: the bundle could not be shown to read as it did at launch
-    (:meth:`_Hold.before_retry`, #920), a claude builder's seed no longer reads back as the
-    driver wrote it (:func:`_seed_changed`, #1054), or a codex builder's ``TMPDIR`` could not be
-    made afresh (:func:`_fresh_builder_tmp`, #1031). A ``BaseException``, so the wrapper's ``except
+    (:meth:`_Hold.before_retry`, #920), the lane's git or HEAD (#1052) or, for an unconfined
+    builder, another bundle (:func:`_siblings_changed`, #1038) changed, a claude builder's
+    seed no longer reads back as the driver wrote it (:func:`_seed_changed`, #1054), or a
+    codex builder's ``TMPDIR`` could not be made afresh (:func:`_fresh_builder_tmp`,
+    #1031). A ``BaseException``, so the wrapper's ``except
     Exception`` neither records it as the builder's failure nor settles the record (its
     retry and settlement rules stay as they are for every caller); :func:`_do_build_command`
     turns it into the one refusal."""
@@ -4616,15 +4619,21 @@ def _read_max(name: str) -> int:
     return _CONFIG_READ_MAX if name == "config.worktree" else _LINK_READ_MAX
 
 
-def _lstat_id(p: Path) -> tuple | None:
+def _lstat_id(p: Path, *, ctime: bool = False, strict: bool = False) -> tuple | None:
     """Which file ``p`` is and how it stood (device, inode, type, size, mtime), read without
     following a link; ``None`` when it cannot be read. What a ``"?"`` from :func:`_link_state`
-    is compared by: its content is never read."""
+    is compared by: its content is never read. ``ctime``: its status-change time too (#1038),
+    which no unprivileged process can set back, so a rewrite that restores the size and the
+    mtime is still seen. ``strict``: the ``OSError`` is raised instead of ``None``, for a
+    caller that must tell a file that is not there from one it cannot read (#1038)."""
     try:
         st = os.lstat(p)
     except OSError:
+        if strict:
+            raise
         return None
-    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+    found = (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+    return (*found, st.st_ctime_ns) if ctime else found
 
 
 def _steps(p: Path) -> list[Path]:
@@ -6650,9 +6659,443 @@ def _gemini_sandbox_env(env: dict) -> tuple[str, ...]:
     return tuple(drop)
 
 
+# ----------------------------------------------------------------------------
+# Every other bundle, for a Do whose builder ran unconfined (#1038). The checks on the bundle
+# being built (#920, #976) look at no other, and #977 keeps only a CONFINED builder out of
+# the rest of the bundle root. An unconfined one (`_Launch.unconfined`) writes there with the
+# operator's own rights: a forged set planted in another bundle reads COMPLETE there, and
+# that bundle is never built again. So, for such a Do only, what stands under the bundle
+# root outside this Do's bundle is recorded just before launch (identities, never contents;
+# a link with what it leads to) and compared once the builder stops and before each retry,
+# each walk held to one tree. Whatever differs is named, one line per bundle, and refuses
+# this Do. Nothing is written, undone or made again there: the change may be a person's or
+# another run's, a false positive the design accepts, so what is named is checked by hand.
+# ----------------------------------------------------------------------------
+#: Where an archived bundle lies under the bundle root (`Config.find_bundle`).
+_ARCHIVE_DIR = "completed"
+#: How many changed paths under one bundle its line names; the rest are counted.
+_SIBLING_PATHS_SHOWN = 5
+#: How to keep other runs from writing the bundle root while an unconfined builder runs. A
+#: run's lane count is `[driver].lanes`, and `PDCA_LANES` and `--lanes` override it
+#: (`config.py`, `cli.py`), so following the advice means all three.
+_SERIALLY = ("run unconfined builders serially (`[driver].lanes = 1`, and no `PDCA_LANES` "
+             "or `--lanes` above 1, which override it)")
+#: What every line naming another bundle ends with.
+_SIBLINGS_SERIAL = ("A run that writes another bundle while an unconfined builder runs (a "
+                    "sign-off in another shell, another lane of a flow) refuses that Do the "
+                    f"same way: {_SERIALLY}.")
+#: Added to the identity of a directory under the bundle root that is closed to this user
+#: (:func:`_closed`): it is compared by that identity alone, as nothing under it is read.
+_CLOSED = "closed"
+#: What a symbolic link under the bundle root leads to when nothing stands there
+#: (:func:`_led_to`).
+_DANGLING = "dangling"
+#: How many times the launch record is taken before a bundle root that changes each time it
+#: is read refuses the Do (:func:`_sibling_record`).
+_SIBLING_TRIES = 3
+
+
+class _Siblings(NamedTuple):
+    """What stood under the bundle root outside this Do's own bundle when its unconfined
+    builder launched (:func:`_sibling_record`, #1038)."""
+    root: Path               # the bundle root as configured, made absolute, its `..` kept
+    own: str                 # this Do's bundle, by its path under root
+    chain: dict[Path, tuple]  # each step of the way to root (:func:`_dir_id`, #1089)
+    ids: dict[str, tuple]    # each entry under root but own (:func:`_sibling_walk`)
+
+
+class _Unwalked(Exception):
+    """What stopped a walk of the bundle root part-way (:func:`_sibling_walk`, #1038): ``at``,
+    the path that could not be read whole, and ``why``."""
+
+    def __init__(self, at: Path, why: str) -> None:
+        super().__init__(f"{at} {why}")
+        self.at, self.why = at, why
+
+
+class _Raced(_Unwalked):
+    """A walk of the bundle root (:func:`_sibling_walk`, #1038) cut short because what it read
+    changed under it: a directory that went, was replaced or changed while it was walked, an
+    entry listed and then gone, a step of the way to the root that moved. What was read may
+    not be one tree. The launch record is taken again (:func:`_sibling_record`); once the
+    builder stops, it is a change like any other, and the root is named as not checked."""
+
+
+def _closed(p: Path) -> bool:
+    """Whether directory ``p`` under the bundle root is closed to this user (#1038): the kernel
+    refuses to look a name up in it (``..``, so nothing in it is read), and its mode gives
+    this user no search, by the owner's, group's or others' bits as they apply. Then a
+    builder running as this user reaches and changes nothing in it without that mode changing
+    first, and that changes its status-change time, so it is compared by its own identity.
+    A refusal its mode does not explain (an access list, a security module) is not that:
+    what is in it may still be open to the builder, so :class:`_Unwalked` is raised. Raises
+    ``OSError`` on any error but a refusal."""
+    try:
+        os.lstat(os.path.join(p, os.pardir))
+        return False
+    except PermissionError as exc:
+        refused = exc
+    geteuid = getattr(os, "geteuid", None)
+    st = os.lstat(p)
+    bit = (0 if geteuid is None else  # no POSIX owner to tell the bits by
+           stat.S_IXUSR if st.st_uid == geteuid() else
+           stat.S_IXGRP if st.st_gid == os.getegid() or st.st_gid in os.getgroups() else
+           stat.S_IXOTH)
+    if not bit or st.st_mode & bit:
+        raise _Unwalked(p, f"could not be searched ({refused}), though its mode does not "
+                           "say so")
+    return True
+
+
+def _led_to(p: Path, got: tuple) -> tuple | str:
+    """What the symbolic link ``p`` under the bundle root, read as ``got``, leads to (#1038):
+    the identity of the file the kernel reaches through it (as :func:`_lstat_id` gives it,
+    ``ctime`` included), or :data:`_DANGLING` when nothing stands there. A bundle's files are
+    read through a link, so a file written through one changes the bundle's state and nothing
+    the link's own ``lstat`` shows: both are recorded. No content is read, and nothing past the
+    link is walked. Raises :class:`_Raced` when the link went or changed while it was read, and
+    :class:`_Unwalked` when where it leads cannot be read (a step with no search, a loop): what
+    stands there could change unseen."""
+    try:
+        st = os.stat(p)
+        to: tuple | str = (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns,
+                           st.st_ctime_ns)
+        err: OSError | None = None
+    except (FileNotFoundError, NotADirectoryError):
+        to, err = _DANGLING, None
+    except OSError as exc:
+        to, err = _DANGLING, exc
+    try:
+        again = _lstat_id(p, ctime=True, strict=True)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise _Raced(p, f"went while it was walked ({exc})") from exc
+    except OSError as exc:
+        raise _Unwalked(p, f"could not be read again ({exc})") from exc
+    if again != got:
+        raise _Raced(p, "changed while it was walked")
+    if err is not None:
+        raise _Unwalked(p, f"is a symbolic link to what could not be read ({err}): what stands "
+                           "there could change unseen") from err
+    return to
+
+
+def _leads_to_dir(got: tuple) -> bool:
+    """Whether an identity :func:`_sibling_walk` recorded is a symbolic link to a directory."""
+    return stat.S_ISLNK(got[2]) and isinstance(got[-1], tuple) and stat.S_ISDIR(got[-1][2])
+
+
+def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
+    """Every entry under ``root`` but ``own`` and what lies under it, by its ``/``-joined path
+    under ``root``, with its identity (:func:`_lstat_id`, ``ctime`` included): read by
+    ``lstat``, no link followed, no content read, no depth that stops it. A symbolic link also
+    has what it leads to (:func:`_led_to`), which is never walked. None when nothing stands at
+    ``root`` (it, or a directory on the way to it, is not there). ``root`` itself is listed as
+    configured, through a link it may be.
+
+    The walk is held to the tree it reads, so what it returns was one tree, each directory
+    with what was in it. When the walk looks into a directory, it must still be the one found
+    there (device and inode, still a directory), and once what is in it has been read it must
+    read exactly as it did then; that is the identity recorded for it. Otherwise it went, was
+    replaced or changed while it was walked, and :class:`_Raced` is raised. So it is for an
+    entry listed and then gone, and for any error that such a change explains: a directory is
+    never taken for gone, nor a listing for all of it, on an error alone. Once the walk has
+    read it all, the root and every entry are read again and must read as the walk found them:
+    a change made before the walk ended in a part it had already read (a note made in a
+    directory listed before, a file there rewritten in place) is :class:`_Raced` too. So what
+    is returned is the tree as it stood when the walk ended, not a tree gone stale by then.
+
+    A directory closed to this user (:func:`_closed`) is recorded by its own identity and
+    :data:`_CLOSED`, with nothing under it. Anything else the walk cannot read whole, while
+    what it read stands still, raises :class:`_Unwalked`, never read as "not there" nor as "as
+    before": ``root`` itself that cannot be read or listed, a directory that can be searched
+    but not listed (what is in it can be changed by name, unseen), a listing that stops
+    part-way, an entry that cannot be read, a link that leads where nothing can be read."""
+    def read(p: Path, rel: str) -> tuple:  # the root followed as configured, nothing else
+        if rel:
+            return _lstat_id(p, ctime=True, strict=True)
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def held(p: Path, rel: str, pre: tuple, when: str = "while it was walked") -> tuple:
+        try:  # p read again: as pre, or raced
+            now = read(p, rel)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise _Raced(p, f"went {when} ({exc})") from exc
+        except OSError as exc:
+            raise _Unwalked(p, f"could not be read again ({exc})") from exc
+        if now != pre:
+            raise _Raced(p, f"changed {when}")
+        return now
+
+    try:
+        top = read(root, "")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise _Unwalked(root, f"could not be read ({exc})") from exc
+    if not stat.S_ISDIR(top[2]):
+        raise _Unwalked(root, "is not a directory")
+    ids: dict[str, tuple] = {}
+    stack: list[tuple[str, tuple]] = [("", top)]  # each directory, with how it was found
+    while stack:
+        rel, found = stack.pop()
+        here = root / rel if rel else root
+        try:
+            pre = read(here, rel) if rel else found
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise _Raced(here, f"went while it was walked ({exc})") from exc
+        except OSError as exc:
+            raise _Unwalked(here, f"could not be read ({exc})") from exc
+        if pre[:2] != found[:2] or not stat.S_ISDIR(pre[2]):
+            raise _Raced(here, "was replaced while it was walked")
+        # Each error below is first held against `pre`: one that a change made meanwhile
+        # explains (a listing cut short as its directory went) is that change, never this.
+        try:
+            closed = bool(rel) and _closed(here)
+        except _Unwalked:  # refused, though its mode does not say so
+            held(here, rel, pre)
+            raise
+        except OSError as exc:
+            held(here, rel, pre)
+            raise _Unwalked(here, f"could not be searched ({exc})") from exc
+        names: list[str] = []
+        if not closed:
+            try:
+                with os.scandir(here) as listing:
+                    names = [e.name for e in listing]
+            except OSError as exc:
+                held(here, rel, pre)
+                raise _Unwalked(here, (
+                    f"can be searched but not listed ({exc}): what is in it can be changed by "
+                    "its name unseen, so make it listable (`chmod u+r`)" if rel else
+                    f"could not be listed ({exc})") if isinstance(exc, PermissionError) else
+                    f"could not be listed whole ({exc})") from exc
+        dirs: list[tuple[str, tuple]] = []
+        for name in names:
+            sub = f"{rel}/{name}" if rel else name
+            if sub == own:
+                continue
+            p = root / sub
+            try:
+                got = _lstat_id(p, ctime=True, strict=True)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise _Raced(p, f"was listed, then went ({exc})") from exc
+            except OSError as exc:
+                held(here, rel, pre)
+                raise _Unwalked(p, f"could not be read ({exc})") from exc
+            if stat.S_ISLNK(got[2]):
+                got = (*got, _led_to(p, got))
+            elif stat.S_ISDIR(got[2]):
+                dirs.append((sub, got))
+            ids[sub] = got
+        post = held(here, rel, pre)
+        if rel:
+            ids[rel] = (*post, _CLOSED) if closed else post
+        stack.extend(dirs)
+    # Each directory was held only while it was walked, so a change made later in one already
+    # read would leave what was read stale before the walk ended. Read again now, the root
+    # and every entry must read as the walk found them. Each then stood so from its first
+    # read until after the walk ended, and what is returned is the tree as it stood then.
+    again = "while the bundle root was walked, after the walk had read it"
+    held(root, "", top, again)
+    for rel, got in ids.items():  # its identity as `read` gives it, then a link's `_led_to`
+        p = root / rel            # or `_CLOSED`, which `held` does not read
+        now = held(p, rel, got[:len(top)], again)
+        if stat.S_ISLNK(now[2]) and _led_to(p, now) != got[-1]:
+            raise _Raced(p, f"is a symbolic link to what changed {again}")
+    return ids
+
+
+def _sibling_record(d: Path, cfg: Config) -> _Siblings:
+    """Record, just before an unconfined builder launches, what stands under the bundle root
+    outside bundle ``d`` (:func:`_sibling_walk`) and each step of the way to the root
+    (:func:`_dir_id`, #1089), for :func:`_siblings_changed` once the builder stops.
+
+    The record is one tree, held as the check once the builder stops is held: a try that
+    something else changed while it read (:class:`_Raced`: another run's write, a sibling
+    archived, a step of the way to the root moved) is taken again, up to
+    :data:`_SIBLING_TRIES` times, so a write made before the builder launched is never laid
+    at its door. A root that changes on every try refuses the Do.
+
+    :class:`DoRefused` is raised, the builder not started, when there would be nothing, or not
+    that tree, to compare with: nothing stands at the root, ``d`` does not lie under it, a step
+    of the way to it cannot be read, the walk could not read it all (:class:`_Unwalked`, any
+    other error), or a symbolic link to a directory stands under it. Nothing past a link is
+    walked (Design §2, 1089's rule), so what the builder writes there could not be shown
+    unchanged; the directory itself belongs there."""
+    root = Path(cfg.bundle_root).absolute()
+    tries = 0
+    try:
+        while True:
+            tries += 1
+            try:
+                rec = _sibling_take(root, d)
+                break
+            except _Raced:
+                if tries >= _SIBLING_TRIES:
+                    raise
+        linked = sorted(rel for rel, got in rec.ids.items() if _leads_to_dir(got))
+        if linked:
+            more = f" (and {len(linked) - 1} more)" if len(linked) > 1 else ""
+            raise _Unwalked(root / linked[0], f"is a symbolic link to a directory{more}, and no "
+                                              "link is followed: nothing under it was recorded, "
+                                              "so what the builder writes there could not be "
+                                              "shown unchanged. Put the directory itself there "
+                                              "(a bind mount keeps it where it lies)")
+    except Exception as exc:  # noqa: BLE001 — what cannot be recorded refuses Do
+        at, why = ((exc.at, exc.why) if isinstance(exc, _Unwalked) else
+                   (root, f"could not be walked ({exc!r})"))
+        fix = (f"It changed on each of {tries} tries, so something else writes there: "
+               f"{_SERIALLY}, then re-run." if isinstance(exc, _Raced) else
+               "Fix what the error names, then re-run.")
+        raise _refuse(d, f"the bundle root {json.dumps(str(root))} could not be recorded for "
+                         f"this unconfined builder: {json.dumps(str(at))} {why}. What the "
+                         "builder changes in the other bundles there could not be checked once "
+                         f"it stops, so it was not started. {fix}") from exc
+    return rec
+
+
+def _sibling_take(root: Path, d: Path) -> _Siblings:
+    """One try at :func:`_sibling_record`'s record of what stands under the bundle ``root``
+    outside bundle ``d``. The root is the path as configured, made absolute with its ``..``
+    kept: the kernel takes a ``..`` after a link to the link's target's parent, and that is
+    where the harness reads its bundles, while ``..`` dropped as text names another directory,
+    or none. ``d`` is found under it by both real paths, so the bundle left out is the one the
+    builder was handed, however either is spelled. Each step of the way to the root is read
+    before the walk and must read the same once it is done. Raises :class:`_Raced` when it
+    did not, or the walk raced; :class:`_Unwalked` when nothing stands at the root, ``d`` does
+    not lie under it, or what is there could not be read."""
+    top, real = Path(os.path.realpath(root)), Path(os.path.realpath(d))
+    own = (real.relative_to(top).as_posix()
+           if real != top and real.is_relative_to(top) else None)
+    chain = {step: _dir_id(step) for step in _steps(root)}
+    ids = _sibling_walk(root, own)
+    if ids is None:
+        raise _Unwalked(root, "does not stand: it, or a directory on the way to it, is not "
+                              "there. Set the bundle root (`[paths].bundle_root`, "
+                              "`PDCA_BUNDLE_ROOT`) to where the bundles lie")
+    if own is None:
+        raise _Unwalked(d, f"(really {json.dumps(str(real))}) does not lie under it (really "
+                           f"{json.dumps(str(top))}), so the bundles beside it could not be "
+                           "told from it. Run Do on a bundle under the bundle root")
+    for step, then in chain.items():  # each step read, and read the same once walked
+        now = _dir_id(step)
+        if then is not None and now == then:
+            continue
+        if now is None:
+            try:  # what keeps it from being read: gone is a move, anything else an error
+                os.lstat(step)
+                os.stat(step)
+                err = ""
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise _Raced(step, f"went while what stands under the bundle root was read, "
+                                   f"on the way to it ({exc})") from exc
+            except OSError as exc:
+                err = f" ({exc})"
+            raise _Unwalked(step, f"could not be read{err}, on the way to it")
+        raise _Raced(step, "moved while what stands under the bundle root was read, on the "
+                           "way to it")
+    return _Siblings(root, own, chain, ids)
+
+
+def _bundle_under(rel: str) -> str:
+    """The bundle that path ``rel`` under the bundle root lies in, by its path there: the
+    first part, or the first two under the archive (:data:`_ARCHIVE_DIR`)."""
+    parts = rel.split("/", 2)
+    return "/".join(parts[:2]) if parts[0] == _ARCHIVE_DIR and len(parts) > 1 else parts[0]
+
+
+def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
+    """Compare, once the builder has stopped or before a retry, what stands under the bundle
+    root outside bundle ``d`` with its launch record ``rec`` (:func:`_sibling_record`,
+    #1038). Each bundle where anything was made, went or changed is named on a line of its
+    own, printed here as it is found, whatever the builder's exit, and its path returned. A
+    directory made or changed with entries in it that differ is named through those entries
+    (``completed/`` made to hold a new archive is that archive's line, not one of its own).
+
+    The walk is held to the tree recorded at launch: each step of the way to the root must
+    stand as it did then (1089's rule, :func:`_dir_id`) before the walk and again once it is
+    done, and the walk itself is held to the tree it reads (:func:`_sibling_walk`). Otherwise,
+    or when the walk cannot read it all (:class:`_Unwalked`, :class:`_Raced`, any other
+    error), the root itself is named as not checked and returned: what was not read, or was
+    read of a tree that moved under the walk, is never taken for unchanged. Nothing is written
+    there. Never raises."""
+    root, was = rec.root, rec.ids
+    now: dict[str, tuple] | None = None
+    why = ""
+
+    def moved() -> Path | None:
+        return next((s for s, then in rec.chain.items() if _dir_id(s) != then), None)
+
+    try:
+        if (step := moved()) is not None:
+            why = (f"{json.dumps(str(step))}, on the way to it, no longer stands as it did when "
+                   "the builder launched")
+        elif (now := _sibling_walk(root, rec.own)) is None:
+            why = "it stood there at launch and does not now"
+        elif (step := moved()) is not None:
+            why = f"{json.dumps(str(step))}, on the way to it, moved while it was walked"
+    except _Unwalked as exc:
+        why = f"{json.dumps(str(exc.at))} {exc.why}"
+    except Exception as exc:  # noqa: BLE001 — never raises: a walk that cannot finish names it
+        why = f"it could not be walked ({json.dumps(repr(exc))})"
+    if why:
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — the bundle root {json.dumps(str(root))} was not checked "
+                  f"for what this unconfined builder changed outside this Do's bundle: {why}. "
+                  "The state of every bundle there must not be trusted until it is checked by "
+                  f"hand. {_SIBLINGS_SERIAL}", file=sys.stderr, flush=True)
+        return [root]
+    found = {rel: "gone" for rel in was if rel not in now}
+    found |= {rel: "changed" for rel, then in was.items() if rel in now and now[rel] != then}
+    found |= {rel: "made" for rel in now if rel not in was}
+
+    def is_dir(ident: tuple) -> bool:
+        return stat.S_ISDIR(ident[2])
+
+    parents = {rel.rpartition("/")[0] for rel in found}
+    groups: dict[str, list[str]] = {}
+    for rel in sorted(found):
+        # A directory made, or changed and still one, with entries in it that differ: those
+        # entries are named, each under its own bundle, and the directory with them.
+        if not (rel in parents and found[rel] != "gone" and is_dir(now[rel])
+                and (found[rel] == "made" or is_dir(was[rel]))):
+            groups.setdefault(_bundle_under(rel), []).append(rel)
+    for key, rels in groups.items():
+        top, then, at = found.get(key), was.get(key), now.get(key)
+        status = ("was made" if top == "made" else
+                  "is gone (moved away or removed)" if top == "gone" else
+                  "was replaced" + (" by a symbolic link" if stat.S_ISLNK(at[2]) else "")
+                  if top == "changed" and then[:2] != at[:2] else
+                  "was closed to this user, so what is in it is no longer compared"
+                  if top == "changed" and at[-1] == _CLOSED and then[-1] != _CLOSED else
+                  "changed")
+        inner = [r[len(key) + 1:] for r in rels if r != key]
+        listed = (f": {json.dumps(inner[:_SIBLING_PATHS_SHOWN])}"
+                  + (f" and {len(inner) - _SIBLING_PATHS_SHOWN} more"
+                     if len(inner) > _SIBLING_PATHS_SHOWN else "")
+                  if inner and status in ("was made", "changed") else "")
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — since the bundle root was recorded, just before this "
+                  f"unconfined builder launched, {json.dumps(str(root / key))}, outside this "
+                  f"Do's bundle, {status}{listed}. Its state must not be trusted: check it by "
+                  "hand, as nothing was undone or written there. "
+                  f"{_SIBLINGS_SERIAL}", file=sys.stderr, flush=True)
+    return [root / key for key in groups]
+
+
+def _siblings_said(strayed: list[Path]) -> str:
+    """What a refusal says of the bundles :func:`_siblings_changed` named (#1038): never the
+    git-redirect wording, as those are separate findings."""
+    return (f"{json.dumps([str(p) for p in strayed])} — outside this Do's bundle, under the "
+            "bundle root — changed since it was recorded just before the builder launched, or "
+            f"could not be checked (named above): their state must not be trusted; {_SERIALLY}")
+
+
 def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
-                   lane: tuple[Path, str] | None = None, *,
-                   settle: bool = True) -> tuple[list[Path], list[Path]]:
+                   lane: tuple[Path, str] | None = None, *, settle: bool = True,
+                   watch: _Siblings | None = None
+                   ) -> tuple[list[Path], list[Path], list[Path]]:
     """Once the builder has stopped, however it ended: the one "ran unconfined" line of this
     Do when no sandbox bounded it, then :func:`_git_redirects` and, for this Do's ``lane``
     (its worktree, and the commit its HEAD was detached at when the builder launched),
@@ -6661,7 +7104,12 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     tampered there. ``settle``: False between two attempts of one Do, when a retry may still
     be spawned in the lane, so its launch record stays (#1052). Neither goes through a
     directory that no longer stands as it did at launch (:func:`_moved`, #1089); a path both
-    name is returned once. Never raises."""
+    name is returned once. Then, for a Do whose builder ran unconfined, ``watch``, its launch
+    record of the bundle root (:func:`_sibling_record`): the bundles outside this Do's that
+    changed meanwhile (:func:`_siblings_changed`, #1038), returned third and on their own,
+    never among the git paths. Each is named on its own line there, so a builder that failed
+    or raised, whose caller reads none of what this returns, still has them named. Never
+    raises."""
     if unconfined:
         with contextlib.suppress(Exception):
             print(f"leaves: {d.name} — the Do builder ran unconfined ({unconfined}): no "
@@ -6671,7 +7119,7 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     if lane is not None:
         changed = list(dict.fromkeys(
             [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]))
-    return changed, linked
+    return changed, linked, (_siblings_changed(d, watch) if watch is not None else [])
 
 
 def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *,
@@ -6957,6 +7405,16 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # An audited file the driver cannot read refuses Do (#920), so it is looked for
         # before the attempt is counted.
         _refuse_unreadable(d, _unreadable(_bundle_listing(d, owned), owned))
+        # What stands under the bundle root outside this bundle (#1038), for a builder that
+        # runs unconfined only: a confined one cannot write there, so none is walked. Checked
+        # once the builder stops and before each retry (`_after_builder`). A record something
+        # else changed while it was read is taken again (`_Raced`). A root that does not
+        # stand, this bundle not under it, a link to a directory there, what cannot all be
+        # recorded (`_Unwalked`) or a root that changed on every try refuses Do here, before
+        # the attempt is counted; nothing the driver writes from here to the spawn lies there
+        # (the attempt ledger and the rubric snapshot are this bundle's, the lane's launch
+        # record lies beside the lane).
+        watch = _sibling_record(d, cfg) if launch.unconfined else None
         if launched is not None:
             # The launch, on disk beside the lane before the builder is spawned (#1052): a
             # driver killed while the builder runs never checks the lane's HEAD once it stops,
@@ -7002,6 +7460,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     spent = 0
     lane = (wt, launched) if wt is not None and launched else None
     between: list[Path] = []  # what the check before a retry found (#1052)
+    outside: list[Path] = []  # …in other bundles, for an unconfined builder (#1038)
     unseeded: list[str] = []  # …and in the seed (#1054)
     unfresh: list[str] = []   # …and in a codex builder's TMPDIR (#1031)
 
@@ -7012,10 +7471,14 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # there, as once the builder stops for good (#1052): what tells git where a
             # repository is (#1029), and the lane's HEAD — each put back as there, the launch
             # still recorded. A retry is not spawned on anything found: it would build on it,
-            # and its commit would move a branch the HEAD names.
-            changed, linked = _after_builder(d, "", links, lane, settle=False)
-            if changed or linked:
+            # and its commit would move a branch the HEAD names. Nor is one spawned after an
+            # unconfined attempt changed another bundle (#1038): keyed on this launch's own
+            # record (`watch`), as no "ran unconfined" line is printed here.
+            changed, linked, strayed = _after_builder(d, "", links, lane, settle=False,
+                                                      watch=watch)
+            if changed or linked or strayed:
                 between[:] = list(dict.fromkeys([*changed, *linked]))  # each named once
+                outside[:] = strayed
                 raise _RetryHalt(attempt)
             if not hold.before_retry(d, before, owned):
                 raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
@@ -7043,7 +7506,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # could not be started (not installed, not executable) never gets here.
         run["spawned"] = run.get("spawned", 0) + 1
 
-    redirects: tuple[list[Path], list[Path]] = ([], [])
+    redirects: tuple[list[Path], list[Path], list[Path]] = ([], [], [])
     try:
         try:
             # Watch the output directory, where the builder writes, so the heartbeat shows
@@ -7066,29 +7529,35 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # checked and put back, and an unconfined run says so, once per Do (#1029); so
             # does a lane HEAD the builder attached to a branch or left unreadable (#1052).
             # A codex builder's TMPDIR goes, before copy-in and any drop of the output
-            # directory, which then read it as if it had never been written (#1031).
+            # directory, which then read it as if it had never been written (#1031). An
+            # unconfined builder's other bundles are compared with launch (#1038), each
+            # changed one named there, unless the check before a retry already named them.
             if launch.tmp is not None:
                 _drop_builder_tmp(launch.tmp)
-            redirects = _after_builder(d, unconfined, links, lane)
+            redirects = _after_builder(d, unconfined, links, lane,
+                                       watch=None if outside else watch)
     except _RetryHalt as halt:
         # What an earlier attempt changed or planted could not all be put back or taken out,
         # a Check or sign-off file is there, the bundle could not be listed, or a Ctrl-C
         # landed inside a put-back (#920) — or the lane held what the check before a retry
-        # refuses (`between`, #1052), a claude builder's seed no longer read back as the
-        # driver wrote it (`unseeded`, #1054), or a codex builder's TMPDIR could not be made
+        # refuses (`between`, #1052), an unconfined attempt changed another bundle
+        # (`outside`, #1038), a claude builder's seed no longer read back as the driver
+        # wrote it (`unseeded`, #1054), or a codex builder's TMPDIR could not be made
         # afresh (`unfresh`, #1031) — so attempt N was not spawned. The refusal is
         # the driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
         # Exception`, so no record was settled to say the builder failed, and this clean-up
         # and its one line are the only ones. An interrupt that landed inside a put-back
         # (`hold.stopped`) goes on once that line is out.
-        why = (f"{json.dumps([str(p) for p in between])} — what tells git where a repository "
-               "and its settings are, or which branch a reset moves — changed, held a symbolic "
-               "link or could not be checked (named above)" if between else
-               "the claude builder's seed no longer reads back as the driver wrote it: "
-               f"{unseeded[0]}" if unseeded else
-               "the codex builder's TMPDIR, which each retry gets afresh, "
-               f"{unfresh[0]}" if unfresh else
-               "the bundle could not be shown to read as it did at launch")
+        why = "; ".join(w for w in (
+            f"{json.dumps([str(p) for p in between])} — what tells git where a repository "
+            "and its settings are, or which branch a reset moves — changed, held a symbolic "
+            "link or could not be checked (named above)" if between else "",
+            _siblings_said(outside) if outside else "") if w) or (
+            "the claude builder's seed no longer reads back as the driver wrote it: "
+            f"{unseeded[0]}" if unseeded else
+            "the codex builder's TMPDIR, which each retry gets afresh, "
+            f"{unfresh[0]}" if unfresh else
+            "the bundle could not be shown to read as it did at launch")
         how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
                f"{halt.attempt} started" if hold.stopped is not None else
                f"failed on attempt {halt.attempt - 1} and was not retried, as {why}")
@@ -7127,13 +7596,16 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     if err is None:
         # Copy-in is refused when the builder changed what tells git where a repository is
         # — put back or not: nothing the driver ran since went through it (#1029) — or
-        # attached its lane's HEAD to a branch (#1052).
-        changed, linked = redirects
-        why = (f"while the builder ran, "
-               f"{json.dumps([str(p) for p in dict.fromkeys([*changed, *linked])])} "
-               "— what tells git where a repository and its settings are, or which branch a "
-               "reset moves — changed, held a symbolic link or could not be checked (named "
-               "above)" if changed or linked else "")
+        # attached its lane's HEAD to a branch (#1052), or, unconfined, changed another
+        # bundle (#1038): each finding in its own words, joined when both are found.
+        changed, linked, strayed = redirects
+        why = "; ".join(w for w in (
+            f"while the builder ran, "
+            f"{json.dumps([str(p) for p in dict.fromkeys([*changed, *linked])])} "
+            "— what tells git where a repository and its settings are, or which branch a "
+            "reset moves — changed, held a symbolic link or could not be checked (named "
+            "above)" if changed or linked else "",
+            _siblings_said(strayed) if strayed else "") if w)
         try:
             taken = _bring_in(d, out, before, owned, hold, refuse_with=why, seed=seed)
         except BaseException as exc:

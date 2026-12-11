@@ -40,6 +40,12 @@ templates_dir = "templates"
 # checkout. Bundles in the same lane reuse that lane's resources serially, so you need
 # only N copies, not one per bundle. Leave at 1 unless per-lane disk / sign-off
 # ergonomics actually bite (then prefer this over N separate workspaces).
+#
+# Keep 1 while the Do builder runs unconfined (its Do says "ran unconfined": the generic
+# family, `sandbox = false`). Such a Do is refused when anything else writes the bundle
+# root while it runs, another lane's Do or Check included, so a wave of them can be
+# refused on every pass until `max_passes` (#1038, docs 04). `PDCA_LANES` or `--lanes`
+# above 1 does the same.
 [driver]
 lanes = 1
 # Sign-off pass budget for one `{{ cli_name }} flow` run (issue #260): how many build-all → sign-off
@@ -548,6 +554,10 @@ argv = []
 # `mcp__…` tool in `--allowedTools`), and refuses to launch it on a host where the sandbox
 # cannot start — `{{ cli_name }} doctor` checks the same rows. On a host that cannot run it,
 # opt out: the builder keeps everything but the sandbox, and every Do says it ran unconfined.
+# Unconfined, a Do is refused when anything else writes the bundle root while it runs
+# (another lane, a sign-off in another shell; #1038), so run it serially: `[driver].lanes
+# = 1`, and no `PDCA_LANES` or `--lanes` above 1. It is refused before launch while a
+# symbolic link to a directory (a linked `completed/`) stands there (docs 04).
 # sandbox = false
 # Builder escalation ladder (issue #135) — optional. A bundle that fails Check and
 # iterates re-runs the builder; without escalation it re-fails with the same model until

@@ -1333,12 +1333,13 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
         links = leaves._git_links(self.d, lane, via / self.primary.name)
         with redirect_stderr(io.StringIO()) as said:
             got = leaves._after_builder(self.d, "", links, (lane, launched))
-        self.assertEqual(got, ([], []), said.getvalue())
+        self.assertEqual(got, ([], [], []), said.getvalue())
         repo = self._stand_in()
         was = _tree(repo / ".git")
         self._swap(self.wt, repo)
         with redirect_stderr(io.StringIO()) as said:
-            changed, _linked = leaves._after_builder(self.d, "", links, (lane, launched))
+            changed, _linked, _outside = leaves._after_builder(self.d, "", links,
+                                                               (lane, launched))
         self._is_kept(repo, was, said.getvalue())
         self.assertIn(lane, changed, said.getvalue())
 
