@@ -58,7 +58,7 @@ opens a **draft** PR. Act runs when its cadence is due, over frozen bundles.
 6. Only then are Do's files copied in, `patch.diff` last, and the bundle reads `BUILT`.
 
 **One publish.** The publisher leaf works on a copy of the target that has no remote, with
-none of the operator's forge or git logins in its environment (#931, #932). It writes
+the forge and git logins the driver knows of removed from its environment (#931, #932). It writes
 `commit-msg.txt` and `pr-description.md`; the T4 contribution check judges them; the driver
 then cuts the branch, pushes it and opens the draft PR.
 
@@ -80,8 +80,9 @@ wave is built on depends on `[driver].wave_mode`:
   from an earlier run is carried onto the line before wave 0 (`flow._carry_finished`), and a
   line a re-run continues is first brought up to date with the base (#893).
 - **`merge`**. Accepted PRs of a non-final wave are readied and merged in wave order
-  (`merge.py`), each only into its bundle's own target base and only on a complete green
-  check rollup; the final wave stays a draft.
+  (`merge.py`), each only into its bundle's own target base. By default (`merge_requires = "all"`) a PR
+  merges only on a complete green check rollup; `"required"` reads no rollup and leaves the
+  decision to the host's branch protection. The final wave stays a draft.
 - **`none`**. Waves only order the builds. Each accepted fix gets a plain draft PR off the
   real base, with no line and nothing readied or merged; a dependent is held until its
   prerequisite has merged (#927, #844).
@@ -91,8 +92,10 @@ one stderr line with the cause and the way out, and the run continues, when its 
 is not on its line, pushed no branch or moved past its judged head; when its own base cannot
 be built; when it clashes with earlier-wave work or with a bundle of its own wave; or when
 its accepted patch reached no PR. A same-wave conflict is found at accept, before either PR
-is opened (#782). A run that held an accepted bundle exits 3; a bundle that did not finish
-exits 1, which wins over 3 (#693, #926).
+is opened (#782); that check runs only for a stack-mode wave that will fold, so not for the
+final wave, in merge mode, in a dry run or under a standalone `pdca signoff --accept`. A run
+that held a bundle, accepted or not yet built, exits 3; a bundle that failed exits 1, which
+wins over 3 (#693, #926).
 
 **A stopped run.** The run still stops when going on would build on work nobody reviewed: a
 fold whose base or bundle branch would undo work on the line (#623, #673), a carried branch

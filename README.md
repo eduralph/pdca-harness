@@ -167,10 +167,13 @@ isolated bundle root.
 - **Dependency waves, three ways** — several ids run as waves ordered by each brief's
   `Depends on` / `Conflicts with`. `[driver].wave_mode` picks how one wave's work reaches the
   next: `stack` (the default) opens draft PRs stacked on a base that holds only the
-  prerequisites each one declares, so merging a PR lands only what was reviewed in it;
+  prerequisites each one declares, so merging a PR lands only what was reviewed in it
+  (at a seam, such as a prerequisite carried from an earlier run or a legacy `Stacks on`
+  chain, the PR carries the run's whole line instead);
   `merge` (own-repo) merges each non-final wave before the next builds; `none` opens one
   plain draft PR per fix, and a dependent waits for its prerequisite to merge. A bundle the
   run cannot place is held and named instead of stopping the run, and the run then exits 3
+  (1 if another bundle failed)
   ([walkthrough 07](docs/07-crosscutting.md#waves-in-execution)).
 - **Auto-iterate on implementation findings** — `[driver].auto_iterate`
   (`PDCA_AUTO_ITERATE` / `pdca flow --auto-iterate`, **off by default**) lets the driver
@@ -193,10 +196,13 @@ isolated bundle root.
   Claude builder runs in a sandbox the driver seeds, with your own settings, hooks and MCP
   servers off; Codex and Gemini builders are held in theirs, and a build that runs
   unconfined says so ([walkthrough 04](docs/04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).
-- **Leaves without your logins** — the publisher leaf starts with no forge or git credential
-  and works on a copy of the target with no remote; a Claude Check leaf always runs under a
-  seeded policy that denies credential reads. `pdca doctor` reports a reviewer whose sandbox
-  is weaker than that ([walkthrough 05](docs/05-check.md#the-leaf-sandbox)).
+- **Leaves kept from your logins** — the driver removes the forge and git logins it knows of
+  from the publisher leaf's environment and gives it a copy of the target with no remote.
+  The publisher is not sandboxed: it keeps its model login and your home directory
+  ([walkthrough 03](docs/03-plan.md#stop-discipline)). A Claude Check leaf always runs under
+  a seeded policy whose sandbox denies the credential locations it names; a command you
+  exempt from the sandbox is outside that. `pdca doctor` reports a reviewer whose sandbox
+  is weaker ([walkthrough 05](docs/05-check.md#the-leaf-sandbox)).
 - **Mechanical STOP discipline** — `.claude/agents/builder.md` + a PreToolUse hook
   block the builder from marking a PR ready/merging; `reviewer.md` has execute-only
   scope; the decorrelated reviewer path is cross-vendor Codex via `AGENTS.md`. The

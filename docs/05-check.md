@@ -437,8 +437,8 @@ Three leaves, plus an optional pool:
 - **`publisher`** — interactive, Check's closing work. Drafts the commit
   message and the PR description for an accepted bundle per your project's
   conventions (INTEGRATION §8), on a copy of the target that has no remote and
-  with none of your forge or git logins
-  ([03](03-plan.md#stop-discipline)). The driver, not the leaf, then cuts the
+  without the forge and git logins the driver removes from its environment
+  (the list and its limits: [03](03-plan.md#stop-discipline)). The driver, not the leaf, then cuts the
   branch, pushes it and opens the draft PR.
 - **`[[leaves.advisory]]`** (optional) — any number of extra reviewer-shaped
   leaves for other lenses (correctness, cleanup, refutation). Never gate.

@@ -76,8 +76,8 @@ steps *within* Check):
    clear the §6 items and decide `accept` / `iterate-do` / `iterate-plan`. The driver
    records §9 under the C6 guard.
 5. **Publish** (Check step, interactive, on accept) — Claude drafts the contribution
-   artifacts (commit-msg + PR description), with none of your logins and on a copy of the
-   target that has no remote; the driver pushes the branch and opens a **draft PR** — the
+   artifacts (commit-msg + PR description), without the forge and git logins the driver removes from its environment
+   and on a copy of the target that has no remote; the driver pushes the branch and opens a **draft PR** — the
    closing work of Check. `--no-publish` skips it; `--rehearse` dry-runs it.
 6. **Act** (interactive, on by default after COMPLETE; `--no-act` to skip) — Claude
    reviews the frozen cycle and suggests process improvements if any are warranted.
@@ -161,7 +161,7 @@ PCDA/               the generic model (reference docs)
 - **A batch runs in dependency waves.** Briefs declare `Depends on` / `Conflicts with`;
   `[driver].wave_mode` (`stack`, `merge` or `none`) says how one wave's accepted work
   reaches the next. A bundle the run cannot carry forward is held and named, the rest
-  goes on, and `{{ cli_name }} flow` then exits 3 (0 all done, 1 a bundle did not finish,
+  goes on, and `{{ cli_name }} flow` then exits 3 (0 all done, 1 a bundle failed, which wins over 3,
   2 bad input).
 - **Rendered from a template.** This project was generated from a Copier PDCA
   template; run `copier update` to pull upstream harness improvements.

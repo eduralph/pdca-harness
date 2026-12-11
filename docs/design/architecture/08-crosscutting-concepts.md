@@ -49,8 +49,9 @@ work. Interactive leaves hand the terminal to a person; headless leaves run unat
 
 ## 8.3 Evidence and gates
 
-`[[gates.checks]]` rows run in a reconstructed worktree. Exit 0 passes, 77 or a
-`PDCA-UNVERIFIABLE:` line is unverifiable, anything else fails. Only gating rows block; the
+`[[gates.checks]]` rows run in a reconstructed worktree. Exit 0 passes; exit 77, or exit 0
+with a line that starts `PDCA-UNVERIFIABLE:`, is unverifiable; any other exit fails, whatever
+the output says. Only gating rows block; the
 per-fix red→green C4 row gates by default (ADR-0006). A gating row that timed out or could
 not run rolls the result up to `unverifiable`, never to `pass` (#1060). The Check rubric is an
 11-row matrix, the 5/5/1 (`gates._FIVE_FIVE_ONE`): C1–C5 correctness, T1–T5 conformance and V,
@@ -155,9 +156,9 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 | builder (gemini) | The driver holds its sandbox on against a leftover environment variable or `.env`, and reports an `--include-directories` that widens it (#1098, #1099). |
 | any builder | A builder that runs unconfined says so on every Do, and such a build is refused when another bundle changed under it (#1038). Lane git state a builder could have written is never trusted (#1052, #1089). |
 | sizer | May leave only `sizing.json`; anything else is removed and the build refused (#918). |
-| reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, credential reads and environment tokens denied (#935, #936). |
+| reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, the named credential locations and environment tokens denied to sandboxed commands (#935, #936). A command named in `[leaves.sandbox].unsandboxed_commands` runs outside it; `pdca doctor` flags that. |
 | reviewer, advisory (codex, gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
-| publisher | No forge or git login in its environment; a copy of the target with no remote (#931, #932). |
+| publisher | The forge and git variables the driver knows of are removed and their config lookups redirected; a copy of the target with no remote (#931, #932). Not sandboxed: it keeps its model login, other credentials under other names, and the home directory. |
 
 **[OPEN]** known gaps: the sign-off session can edit §9 and nothing checks reviewer ≠ builder
 vendor (#710); the interactive leaves have no OS sandbox (#551); non-claude Check leaves are

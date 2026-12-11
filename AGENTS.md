@@ -35,12 +35,14 @@ instance; this one governs work on the template itself.)
   body that explains the why.
 - Keep the offline suite green:
   `cd template && PYTHONPATH=src python3 -m unittest discover -s tests`.
-- **Public information only.** What you write here (code, comments, docs, commit
-  messages, issues and PR text) draws only on what is already public in the project's
-  repositories. Leave out anything you know from elsewhere: a maintainer's machine or
-  local paths, private repositories and instances, accounts, personal details, and where
-  or how someone runs or tests the harness. If a change seems to need such a fact, ask
-  the maintainer instead of writing it down.
+- **No private context.** What you write here (code, comments, docs, commit messages,
+  issues and PR text) is read by everyone who can read this repository. Write from the
+  repository itself, from public sources, and from what you work out from them: new
+  code, tests, findings and reproduction steps are yours to write. Leave out what you
+  know from elsewhere and is not public: a maintainer's machine or local paths, other
+  private repositories and instances, accounts, personal details, and where or how
+  someone runs or tests the harness. If a change seems to need such a fact, ask the
+  maintainer instead of writing it down.
 
 ## Workflows
 

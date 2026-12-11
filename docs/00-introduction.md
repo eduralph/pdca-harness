@@ -83,9 +83,11 @@ depends on a maintainer remembering to ask for it on any given contribution:
   sign-off its work is judged by are files it cannot produce
   ([step 04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976));
 - keep your logins away from the leaves that read untrusted text — the publisher
-  starts with none of them, and a Claude Check leaf is denied reading them while
-  it re-runs the contribution's code; a Codex or Gemini one relies on its own
-  sandbox for now ([step 05](05-check.md#the-leaf-sandbox));
+  starts without the forge and git logins the driver knows to remove
+  ([step 03](03-plan.md#stop-discipline)), and a Claude Check leaf's sandboxed
+  commands are denied the credential locations its policy names while it re-runs
+  the contribution's code; a Codex or Gemini one relies on its own sandbox for
+  now ([step 05](05-check.md#the-leaf-sandbox));
 - decorrelate the reviewer from the builder — a different model family, no
   visibility into the builder's notes — so review isn't the same blind spot
   checking itself ([step 05](05-check.md));

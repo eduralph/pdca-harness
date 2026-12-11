@@ -55,7 +55,8 @@ status: active
   - **reviewer** — Check review step (headless, advisory): writes `check-review.md`.
   - **signoff** — Check sign-off step (interactive): records the human's decision token.
   - **publisher** — Check publish step (interactive): drafts the contribution artifacts,
-    with none of the operator's logins and on a copy of the target that has no remote.
+    without the forge and git logins the driver removes from its environment, and on a
+    copy of the target that has no remote.
   - **act** — Act (interactive): proposes process deltas.
   - **sizer** — Plan-adjacent (headless): judges a brief's size — `{band,
     independent_outcomes, proposed_seams, confidence}` — but never cuts a split itself.
@@ -261,11 +262,14 @@ status: active
 - **Flow / `pdca flow`** — the continuous orchestrator: Plan → Do → Check(gates → review →
   sign-off → publish) → Act as one run. `pdca flow <ids…>` (or `--from-csv`) runs it for
   several issues from one Plan session, as an ordered sequence of **dependency waves**.
-- **Hold** — an accepted bundle a run sets aside without stopping: kept out of its
-  integration line, or left with no PR for its accepted patch. The run goes on with the
-  rest, names the bundle and the way out, and exits 3 ([09](09-parallel-lanes.md)).
+- **Hold** — a bundle a run sets aside without stopping. An accepted one is kept out of its
+  integration line, or left with no PR for its accepted patch; one not built yet is held
+  because its base could not be built or, under `wave_mode = "none"`, its prerequisite has
+  not merged. The run goes on with the rest, names the bundle and the way out, and exits 3
+  unless another bundle failed ([09](09-parallel-lanes.md)).
 - **Flow exit status** — `0` every bundle finished and none was held · `1` a bundle did not
-  finish · `2` bad input · `3` every bundle finished, but the run held an accepted one.
+  finish and was not held (this wins over 3) · `2` bad input · `3` every bundle finished or
+  was held, and at least one was held.
 - **Batch** — N issues processed together: scrape → draft briefs → one human Plan session →
   `pdca flow <ids…>` (unattended Do+Check) → `pdca queue` (cheap-first sign-off).
 - **Batch selection** — the deliberate, Plan-front choice of *which* issues go in a batch:
@@ -355,8 +359,9 @@ status: active
   that mechanically blocks `gh pr ready` / `gh pr merge` for the builder (and publisher),
   not a global deny.
 - **Seeded policy** — the sandbox settings the driver writes for a Claude leaf and reads back
-  before every launch: sandbox on and failing closed, reads of the operator's credential
-  files denied. A leaf whose policy cannot be seeded or read back does not start.
+  before every launch: sandbox on and failing closed, the credential locations it names denied
+  to sandboxed commands. A leaf whose policy cannot be seeded or read back does not start; a
+  command the instance exempts from the sandbox is outside the policy.
 - **Reviewer sandbox posture** — the `pdca doctor` row for each Check leaf: pass under the
   seeded policy, fail for a leaf that rests on a weaker sandbox until the instance records
   why that is accepted.

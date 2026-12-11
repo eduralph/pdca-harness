@@ -56,8 +56,9 @@ Independence protects the review; **ownership** protects the evidence. Each bund
 file belongs to one beat, and a file its owner did not write is not evidence. The
 builder writes into an output directory outside the bundle and the driver copies
 in Do's files only, so a builder cannot write the gate results or the summary it
-is judged by. Leaves that read contribution text hold none of the operator's
-logins: the publisher drafts on a copy with no remote, and the driver pushes.
+is judged by. Leaves that read contribution text are kept from the operator's
+logins: the publisher starts without the forge and git logins the driver knows to
+remove and drafts on a copy with no remote, and the driver pushes.
 
 ## The driver — a state machine over files
 
@@ -80,8 +81,9 @@ Properties: **resumable** (crash resumes from file state), **inspectable**
 A batch runs as **dependency waves**: a brief declares `Depends on` and
 `Conflicts with`, the scheduler orders the builds, and `wave_mode` says how one
 wave's accepted work reaches the next (`stack`, `merge` or `none`). A run that
-cannot carry an accepted bundle forward **holds** that bundle, goes on with the
-rest and exits 3 ([Parallel Lanes](quality-cycle/09-parallel-lanes.md)).
+cannot carry a bundle forward **holds** it, before or after it is built, and goes
+on with the rest. Such a run exits 3, or 1 when another bundle failed
+([Parallel Lanes](quality-cycle/09-parallel-lanes.md)).
 
 ## Maturity ladder — build in order
 

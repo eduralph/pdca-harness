@@ -23,11 +23,11 @@ tags:
 | Q4 | Resumability | `^C` during a wave; the command is re-run | Every bundle resumes from its files; nothing is redone that has an artifact. |
 | Q5 | Maintainer attention | A bundle reaches sign-off | Every §6 row needs a person; the ritual rate is reported. **[OPEN]** #712. |
 | Q6 | Cost awareness | Act reviews a window of bundles | Tokens per bundle and per round are reported. **[OPEN]** #711, #718. |
-| Q7 | Fail closed | A run finishes every bundle but held one off its line, or one accepted fix reached no PR | Exit 3, with one line per held bundle naming the cause and the way out (#693, #926). **[OPEN]** a leaf that exits 0 without its artifact is not a typed failure yet (#714). |
+| Q7 | Fail closed | A run finishes every bundle but held one off its line, one accepted fix reached no PR, or a bundle was held before it was built | Exit 3, with one line per held bundle naming the cause and the way out (#693, #926). **[OPEN]** a leaf that exits 0 without its artifact is not a typed failure yet (#714). |
 | Q8 | Integrity of the accept | A builder writes `check-gates.json` and an accepted `SUMMARY.md` beside its patch | Nothing it wrote outside its output directory counts; the planted files hold every later Do, and the bundle never reads COMPLETE (#976). |
 | Q9 | Integrity of the accept | A build rewrites `brief.md` or clears a finding in the bundle | The Do is refused and every bundle input is put back as it was (#920). |
 | Q10 | Fail closed | A required gate times out or cannot run | `overall` is `unverifiable`, never `pass` (#1060). |
-| Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A claude Check leaf cannot read the operator's forge, SSH, cloud or registry logins (#935, #936). **[OPEN]** codex and gemini Check leaves (#981, #982). |
+| Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A sandboxed command of a claude Check leaf cannot read the forge, SSH, cloud or registry logins the seeded policy names (#935, #936). **[OPEN]** codex and gemini Check leaves (#981, #982). |
 | Q12 | Integrity of the accept | The maintainer merges one PR of a stacked batch | Only that PR's own work and the work it declares lands on the base (#727). |
 
 ## 11. Risks and technical debt
@@ -75,7 +75,7 @@ tags:
 | Per-bundle base | `<line>-b<id>`: the target base plus only the branches a bundle declares; what a stack-mode dependent is built on. |
 | Seam | An edge that keeps a bundle on the line instead of a base of its own: a carried prerequisite, an `Onto branch` member, a legacy `Stacks on`. |
 | Carry | Putting an earlier run's finished prerequisite onto the line before wave 0. |
-| Hold | Leaving one bundle, and what depends on it, out of the run's further work while the rest goes on. A run that held an accepted bundle exits 3. |
+| Hold | Leaving one bundle, and what depends on it, out of the run's further work while the rest goes on. A bundle can be held after accept or before it is built. A run that held one exits 3, or 1 if another bundle failed. |
 | Instance | A project rendered from the template. |
 | Release candidate | `vX.Y.0-rcN`, a pre-release tagged on `release/X.Y` ahead of the final `vX.Y.0`. |
 | Ritual rate | Share of §6 rows no leaf can clear (planned, #712). |

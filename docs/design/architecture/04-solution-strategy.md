@@ -34,9 +34,9 @@ not at all (`none`).
 | Template, not library | Copier render + `copier update` | ADR-0007 |
 | Vendor differences are data | `families.py` profiles; one place builds the argv (`leaves._invoke`) | ADR-0005 |
 | The builder is code under review | It writes to a staging directory; the driver copies in Do's files, refuses planted Check or sign-off files and puts back every bundle input a build changed | #977 (#976, #920, #918, #1029, #1052) |
-| Leaves hold no host credential | Seeded leaf policies deny credential reads; the publisher works on a copy of the target with no remote; only the driver pushes | #935, #936, #931, #932 |
+| Leaves are kept from host credentials | Seeded leaf policies deny sandboxed commands the named credential locations; the publisher loses the known forge and git logins and works on a copy of the target with no remote; only the driver pushes | #935, #936, #931, #932 |
 | A PR carries only what it declares | In stack mode a dependent is built on a base made from its declared prerequisites, not on everything the run accepted | #723, #727 |
-| Fail closed | A reconstructed worktree before every gate read; a self-reported external dependency counts only if a `doctor` probe confirms it; an unverifiable required gate is never a pass (#1060); a run that held a bundle exits 3, not 0 (#693) | — |
+| Fail closed | A reconstructed worktree before every gate read; a self-reported external dependency counts only if a `doctor` probe confirms it; an unverifiable required gate is never a pass (#1060); a run that held a bundle exits 3, or 1 if another failed, never 0 (#693) | — |
 
 ## 4.3 Build strategy
 
