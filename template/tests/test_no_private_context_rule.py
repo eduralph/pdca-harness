@@ -9,11 +9,11 @@ guidance, and it only works where the leaf reads it:
 
 * the instance's shared context, ``AGENTS.md`` (codex) and ``CLAUDE.md`` (claude), which
   must say the same thing, since which one a leaf loads depends on its vendor;
-* the role prompt of every leaf whose text reaches the records, the tracker or the
-  target's host, because a headless leaf does not start in the instance root and
-  ``AGENTS.md`` renders only for an instance with a codex leaf. That includes the sizer
-  and the splitter: the sizer's seams feed the splitter, and ``split --accept`` files the
-  splitter's child briefs as tracker issues.
+* every role prompt, because a headless leaf does not start in the instance root and
+  ``AGENTS.md`` renders only for an instance with a codex leaf. No role is exempt: the
+  sizer's seams feed the splitter, ``split --accept`` files the splitter's child briefs as
+  tracker issues, Act files reports in the tracker and upstream, and a sign-off note can
+  end up in a PR description. A role prompt added later is held to the rule too.
 
 This asserts the *property* per file, not one exact sentence, the way
 ``test_leaf_scratch_discipline.py`` does: the rule is named, it says what to leave out and
@@ -31,14 +31,13 @@ from pathlib import Path
 TEMPLATE = Path(__file__).resolve().parents[1]
 AGENTS = TEMPLATE / "agents"
 
-#: The leaves whose text reaches the bundle's records, the tracker or the target's host.
-PROSE_LEAVES = ("planner", "builder", "reviewer", "publisher",
-                "adversary", "code-review", "plan-reviewer", "sizer", "splitter")
 #: The copier answers that put a codex leaf in an instance; ``copier.yml`` renders
 #: ``AGENTS.md`` exactly when one of them is ``codex``.
 FAMILY_ANSWERS = ("builder_family", "reviewer_family", "interactive_family")
 
 NAMED = re.compile(r"\*\*No private context\.\*\*")
+#: A fenced block is an example, not an instruction: text in it does not state the rule.
+FENCED = re.compile(r"(?ms)^(```|~~~).*?^\1[^\n]*$")
 #: What the rule tells a leaf to leave out: each file must name these, not only the title.
 LEFT_OUT = (re.compile(r"(?i)\b(an)?other checkout\b"),
             re.compile(r"(?i)\bprivate repository or instance\b"),
@@ -74,9 +73,14 @@ def rule_paragraphs(path: Path) -> list[str]:
     """Each paragraph that names the rule where every instance renders it. The conditional
     is judged at the rule's own name, not at the start of its paragraph: an ``{% if %}``
     opened on the line above, with no blank line between, would otherwise hide it."""
-    text = path.read_text(encoding="utf-8")
+    text = FENCED.sub(lambda m: " " * len(m.group()), path.read_text(encoding="utf-8"))
     return [block_at(text, m.start()) for m in NAMED.finditer(text)
             if not inside_a_conditional(text, m.start())]
+
+
+def role_prompts() -> list[Path]:
+    """Every role prompt this checkout or instance ships, by either suffix."""
+    return sorted(p for p in AGENTS.iterdir() if p.name.endswith((".md.jinja", ".md")))
 
 
 def codex_leaf_rendered() -> bool | None:
@@ -106,12 +110,16 @@ class NoPrivateContextRule(unittest.TestCase):
             f"a ban on citing files at all")
         return hits[0]
 
-    def test_every_prose_leaf_states_the_rule_in_its_own_prompt(self) -> None:
-        for agent in PROSE_LEAVES:
-            with self.subTest(agent=agent):
-                path = shipped(AGENTS, agent)
-                self.assertIsNotNone(path, f"agents/{agent}.md is not shipped")
+    def test_every_role_prompt_states_the_rule_itself(self) -> None:
+        prompts = role_prompts()
+        self.assertGreaterEqual(len(prompts), 11, "role prompts are missing from agents/")
+        for path in prompts:
+            with self.subTest(agent=path.name):
                 self.assert_states_the_rule(path)
+
+    def test_a_fenced_example_does_not_state_the_rule(self) -> None:
+        fenced = "```\n**No private context.** an example\n```\n"
+        self.assertEqual(NAMED.findall(FENCED.sub(lambda m: " " * len(m.group()), fenced)), [])
 
     def test_the_shared_context_states_the_rule(self) -> None:
         claude = shipped(TEMPLATE, "CLAUDE")

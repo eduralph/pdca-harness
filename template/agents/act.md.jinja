@@ -47,6 +47,14 @@ These routings are *in addition to* the process deltas above — record them in 
 dated entry (e.g. "filed tracker #NNNN", "opened issue #N") **with the link**, so the
 follow-up is auditable. Routing an item is **not** re-deciding the contribution.
 
+**No private context.** A report you file in the tracker, or an issue you open upstream,
+is read by people who cannot read this repository's bundles, and `process/act-log.md`
+stays in this repository's records. Describe a finding by what went wrong and name a file
+by its path in the target. Leave out what a bundle or this machine shows you beyond
+that: a path on this machine, another checkout, a private repository or instance, an
+account, a personal detail, how the operator runs or tests things. Such a detail goes
+into a report only when the human says, for that detail, that it is to be published.
+
 ## Boundaries
 
 Act never re-decides a contribution's disposition, re-runs the validator/suite, or

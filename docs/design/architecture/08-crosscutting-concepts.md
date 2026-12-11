@@ -172,8 +172,8 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 | publisher | The forge and git variables the driver knows of are removed and their config lookups redirected; a copy of the target with no remote (#931, #932). Not sandboxed: it keeps its model login, other credentials under other names, and the home directory. |
 
 What a leaf writes into an artifact is bounded by a written rule only: "No private
-context", in the instance's `AGENTS.md` and `CLAUDE.md` and in the role prompts of the
-leaves that write prose (#1142). A leaf can see more of the operator's machine than any
+context", in the instance's `AGENTS.md` and `CLAUDE.md` and in every role prompt
+(#1142). A leaf can see more of the operator's machine than any
 repository holds, and nothing scans a brief, a review or a PR description for it.
 
 **[OPEN]** known gaps: the sign-off session can edit §9 and nothing checks reviewer ≠ builder
