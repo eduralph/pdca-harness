@@ -261,11 +261,13 @@ def has_patch(d: Path) -> bool | None:
         return None
 
 
-def patch_hash(d: Path) -> str | None:
+def patch_hash(d: Path, name: str = "patch.diff") -> str | None:
     """The sha256 of bundle ``d``'s ``patch.diff`` as it is now, every byte counting, or
-    ``None`` when it cannot be read (#839)."""
+    ``None`` when it cannot be read (#839). ``name`` digests another bundle file the same way:
+    the settled round's snapshot of ``patch.diff`` (#1040, ``gates``), so the digest it records
+    is the one :func:`_is_this_patch` compares the patch against."""
     try:
-        return hashlib.sha256((d / "patch.diff").read_bytes()).hexdigest()
+        return hashlib.sha256((d / name).read_bytes()).hexdigest()
     except OSError:
         return None
 

@@ -272,12 +272,25 @@ def accept_blockers(d: Path) -> list[str]:
     The row is written to, and C6 read from, the same §6: the one ``assemble`` wrote, never a
     ``## 6. NEEDS-HUMAN`` block a leaf quoted into §5 (``signoff._needs_human_section``).
     Read from the quote, a block of ticked rows passed an accept over open rows below it.
+
+    The settled round (#1040) refuses before §6 is read, from the files alone: a gate row
+    still ``pending``, the marker of a settling run that did not finish, or a ``patch.diff``
+    that is not the snapshot the round's rows ran on (``gates.settle_blockers``). No tick
+    waives one. Each is also put into §6 as above, so the human reads why and what to run; a
+    mismatch can arise after assembly, so only this read can carry it there.
     """
     problem = autoiterate.ledger_problem(d)
     if problem and signoff.ensure_needs_human_item(d / "SUMMARY.md",
                                                   autoiterate.UNREADABLE_LEDGER_ITEM):
         print(f"{d.name} — {problem}; added it to §6 NEEDS-HUMAN", file=sys.stderr)
-    return signoff.open_needs_human(d / "SUMMARY.md")
+    unsettled = gates.settle_blockers(d)
+    for why in unsettled:
+        if signoff.ensure_needs_human_item(d / "SUMMARY.md", why):
+            print(f"{d.name} — {why}; added it to §6 NEEDS-HUMAN", file=sys.stderr)
+    open_items = signoff.open_needs_human(d / "SUMMARY.md")
+    # Each blocker once: as its open §6 row while that row is open, bare once it is ticked.
+    shown = {" ".join(it.removeprefix("- [ ]").split()).casefold() for it in open_items}
+    return [w for w in unsettled if " ".join(w.split()).casefold() not in shown] + open_items
 
 
 def _same_wave_refused(cfg: Config, d: Path, same_wave: _SameWave) -> bool:
@@ -4163,12 +4176,22 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     names = {b.name for b in wave}
     _same_wave_starts(wave)
     used = 0
+    # Bundles whose settled round did not finish in this run (#1040): not retried in it, and
+    # never offered to sign-off while unsettled; `pdca run <id>` settles them.
+    settle_failed: set[str] = set()
     for _ in range(max_passes):
         used += 1
         before = [state.state(d) for d in wave]
         # A bundle whose iterate-plan is parked to the next run is not planned, so not
         # built, in this one (#782): it would be rebuilt beside the bundles it was refused for.
-        _build_all(cfg, [d for d in wave if not _replan_parked(d)])
+        # While this wave auto-iterates, the Check it drives records `rounds = "settled"` gate
+        # rows `pending` (#1040): a round the loop may rebuild cannot use their verdict. The
+        # flag is this build-all's alone — no other Check reads it set.
+        cfg.defer_settled_rows = cfg.auto_iterate
+        try:
+            _build_all(cfg, [d for d in wave if not _replan_parked(d)])
+        finally:
+            cfg.defer_settled_rows = False
         # Before the human sees the queue, take the bundles whose findings are purely
         # implementation-level off it (#264): they become ITERATE_DO, drop out of
         # `awaiting_signoff`, and the next pass's build-all rebuilds them — exactly as a
@@ -4180,10 +4203,33 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 if _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
                         cfg, d, by=by, today=today, apply_now=False)):
                     auto_iterated = True
+        # The settled round (#1040), whatever `cfg.auto_iterate` says now: a bundle that stops
+        # for the human with gate rows still `pending` (or a settling run's marker, from a run
+        # that died) runs them once on the round's pinned tree and re-assembles, before any
+        # session is offered (`driver.settle`). Its verdict may be implementation work, so the
+        # auto-iterate decision is taken once more on the settled SUMMARY. One that raises, or
+        # whose patch.diff is no longer the round's bytes, is named and left unsettled for this
+        # run, never retried in it.
+        for d in wave:
+            if (d.name in settle_failed or state.state(d) != state.AWAITING_SIGNOFF
+                    or not gates.unsettled(d)):
+                continue
+            if not _isolate(d, "settling the `pending` gate rows",
+                            lambda d=d: driver.settle(d, cfg)):
+                settle_failed.add(d.name)
+                why = "; ".join(gates.settle_blockers(d)) or "its settled round did not finish"
+                print(f"flow: {d.name} is not offered for sign-off: its gate rows (rounds = "
+                      f"\"settled\") are not settled — {why}. Once this run has ended, `pdca "
+                      f"run {d.name.removeprefix('issue_')}` settles it.", file=sys.stderr)
+            elif cfg.auto_iterate and _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
+                    cfg, d, by=by, today=today, apply_now=False)):
+                auto_iterated = True
         # A bundle the same-wave check refused that has had its one more session is left
-        # out (#782, `_parked`): nothing it carries can settle it this wave.
+        # out (#782, `_parked`): nothing it carries can settle it this wave. Nor is one that
+        # still owes its settled round (#1040): no session is opened over `pending` rows.
         pending = [e.bundle for e in queue.awaiting_signoff(cfg)
-                   if e.bundle.name in names and not _parked(e.bundle)]
+                   if e.bundle.name in names and not _parked(e.bundle)
+                   and not gates.unsettled(e.bundle)]
         if not pending:
             # A fired auto-iterate IS progress, even though it leaves the bundle in the state
             # the pass began in (PR #270 review). A bundle already ITERATE_DO gets rebuilt by

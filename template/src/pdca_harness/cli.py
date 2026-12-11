@@ -562,12 +562,46 @@ def _run(cfg: Config, issue_id: str) -> int:
               file=sys.stderr)
         return 1
     if final == state.AWAITING_SIGNOFF:
+        if not _settle_backstop(cfg, d):
+            return 1
         open_items = signoff.open_needs_human(d / "SUMMARY.md")
         if open_items:
             print(f"  §6 NEEDS-HUMAN ({len(open_items)} open) — clear before accept:")
             for it in open_items:
                 print(f"    {it}")
     return 0
+
+
+def _settle_backstop(cfg: Config, d: Path) -> bool:
+    """``pdca run``'s backstop for the settled round (issue #1040); False when the bundle may
+    not be handed over as it stands, with the reason printed.
+
+    ``run_issue`` returns at once from AWAITING_SIGNOFF, so a bundle an interrupted wave left
+    with gate rows still ``pending`` (or the marker a settling run or a ``pdca gates`` re-run
+    left, SUMMARY not yet re-assembled from the rows on record) is settled here
+    (``driver.settle``) — under the bundle's drive claim, taken without waiting as
+    :func:`_flow_claimed` takes one, so no second settling run starts beside a live ``flow``
+    that is settling it. A ``patch.diff`` that is not the bytes the round's rows ran on is
+    NOT settled, whether or not rows are still owed: the owed rows would run on other bytes,
+    and re-running the settled rows alone would leave every other row attesting the old ones.
+    Nothing runs, so no claim is taken. Whatever still refuses accept is named, each with
+    its remedy (``gates.settle_blockers``)."""
+    iid = d.name.removeprefix("issue_")
+    if gates.unsettled(d) and gates.snapshot_mismatch(d) is None:
+        with drive_claim.run(cfg) as claims:
+            why = claims.take(d)
+            if why is not None:
+                print(f"run: {d.name} is {why.reason} — its `pending` gate rows were not "
+                      f"settled and nothing was run. To settle them, "
+                      f"{'let that run finish' if why.held else why.remedy}, then "
+                      f"`pdca run {iid}`.", file=sys.stderr)
+                return False
+            driver.settle(d, cfg)
+    blockers = gates.settle_blockers(d)
+    for why in blockers:
+        print(f"run: {d.name} cannot be accepted yet (rounds = \"settled\") — {why}",
+              file=sys.stderr)
+    return not blockers
 
 
 def _flow(cfg: Config, args: argparse.Namespace) -> int:

@@ -102,7 +102,10 @@ def advance(d: Path, cfg: Config) -> None:
             dependency_halt.blocked_review_note(d, verdicts)  # stand-in for leaf 2 → §6
         else:
             _say(f"→ {d.name}: Check — running gates…")
-            gates.run_gates(d, cfg)  # deterministic gates
+            # Deterministic gates. Only the wave driver's auto-iterating build-all sets the
+            # flag (#1040): its rounds record `rounds = "settled"` rows `pending`, and the round
+            # it hands to the human runs them once (:func:`settle`). Every other Check runs all.
+            gates.run_gates(d, cfg, defer_settled=cfg.defer_settled_rows)
             # Measure what the patch ACTUALLY came to, before the reviewer runs (#324).
             # Recorded here rather than recomputed at assembly so §6 and any later audit
             # read the same numbers the decision was made on. Advisory only: it raises a
@@ -211,6 +214,39 @@ def held(final: str) -> bool:
     this is the one predicate a caller needs to tell "stopped for a human" from "done".
     """
     return final not in state.HALTED
+
+
+def settle(d: Path, cfg: Config) -> bool:
+    """Settle bundle ``d``'s Check round (issue #1040); True iff ``d`` is settled afterwards.
+
+    A round the wave driver deferred rows on hands the human nothing until each row it recorded
+    ``pending`` has run. Three steps, each idempotent, so a run that dies anywhere is resumed by
+    repeating them — from the wave's settle step on the next ``pdca flow``, or ``pdca run``:
+    write :data:`state.SETTLE_MARKER`; run what is still ``pending`` on the round's pinned tree
+    (``gates.run_settled``) and re-assemble SUMMARY from the result; only then remove the
+    marker, so a death before the SUMMARY is written leaves it, and accept refused. A marker a
+    ``pdca gates`` re-run left (``gates.run_gates``) is finished the same way: nothing is owed,
+    and SUMMARY is re-assembled from the rows it recorded.
+
+    Only at AWAITING_SIGNOFF: a §9 already recorded is never assembled over. The caller holds
+    the bundle's drive claim — the wave by its run, ``pdca run`` by taking it — so no second
+    settling run starts beside a live one. Nothing is touched while ``patch.diff`` is not the
+    bytes the round's rows ran on (``gates.snapshot_mismatch``): settling the owed rows on
+    other bytes would attest a patch the rest of the matrix never saw. Nor is anything
+    assembled from a ``check-gates.json`` that cannot be read; accept stays refused on both."""
+    owed, mismatch = gates.settle_due(d)   # one read of check-gates.json
+    if not owed or state.state(d) != state.AWAITING_SIGNOFF or mismatch:
+        return not owed
+    marker = d / state.SETTLE_MARKER
+    marker.write_text("a run is settling this round's `pending` gate rows (issue #1040)\n",
+                      encoding="utf-8")
+    _say(f"→ {d.name}: Check — settled round: running the gate rows still pending, if any…")
+    if gates.run_settled(d, cfg) is None:
+        return False
+    _say(f"→ {d.name}: assembling SUMMARY…")
+    assemble.assemble_summary(d, cfg)
+    marker.unlink(missing_ok=True)
+    return not gates.unsettled(d)
 
 
 # ----------------------------------------------------------------------------

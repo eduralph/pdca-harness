@@ -114,7 +114,12 @@ Advances a single bundle until the driver reaches a halted state
 (`AWAITING_SIGNOFF`, `COMPLETE`, …): Do, gates, reviewer, assembly, STOP. It
 never advances an `UNPLANNED` bundle — there is nothing to do without a brief —
 and it runs no Plan, sign-off, publish or Act. This is the L2 rung of the
-maturity ladder; `flow` wraps it. Covered in: [02](02-rehearse-offline.md).
+maturity ladder; `flow` wraps it. At `AWAITING_SIGNOFF` it also settles gate
+rows a `flow` run left `pending` (`rounds = "settled"`), or re-assembles SUMMARY
+after a `pdca gates` run re-ran them, under the bundle's drive claim, and exits
+non-zero while they are unsettled, while a live run holds that claim, or when
+`patch.diff` is no longer the snapshot the rows ran on
+([05](05-check.md#settled-rows)). Covered in: [02](02-rehearse-offline.md).
 
 ### `pdca init-issue` — seed a bundle from a brief you already wrote
 
@@ -272,14 +277,19 @@ usage: pdca gates [-h] [--working-tree] [--promotions] [issue_id]
 ```
 
 The same code the driver and CI call. With an id, that bundle's full gate set
-is run and printed, nothing recorded. `--working-tree` runs the repo-scoped
-rows only — the CI merge re-gate. `--promotions` lists the advisory rows that
-have passed in their `promote_after` most recent frozen cycles and so have
-earned promotion to gating (you flip `gating = true` yourself). The exit code
-is the gating overall's: 0 on `pass`, 1 on `fail`, and 77 on `unverifiable`,
+is run, printed and written to its `check-gates.json`, never to SUMMARY.
+`--working-tree` runs the repo-scoped rows only — the CI merge re-gate.
+`--promotions` lists the advisory rows that have passed in their
+`promote_after` most recent frozen cycles and so have earned promotion to
+gating (you flip `gating = true` yourself). The exit code is the gating
+overall's: 0 on `pass`, 1 on `fail`, and 77 on `unverifiable`,
 when no gating row failed but one could not reach a verdict (a timeout, a
 missing tool, a declared `PDCA-UNVERIFIABLE`). That is not a green exit, so a
-CI step running `--working-tree` goes red on it too. Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
+CI step running `--working-tree` goes red on it too. After a Check round that
+deferred a `rounds = "settled"` row, a run on that bundle keeps the round's pin
+and cannot clear a refusal: accept waits for `pdca run <id>` to re-assemble
+SUMMARY from the rows it re-ran, and rows re-run on other bytes leave it refused
+until iterate-do ([05](05-check.md#settled-rows)). Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
 [05](05-check.md#the-gates-run-automatically).
 
 ### `pdca registry-check` — a manifest line must point at a touched path
@@ -515,7 +525,10 @@ scripts can read them.
 
 The three base variables form a ladder the per-fix red→green row resolves in
 that order; Wyrd's `run-verify.sh` in [step 01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles)
-reads them exactly so. Every `pdca.toml` key those commands read is in the
+reads them exactly so. Each holds a `<remote>/<branch>` ref, except in a Check
+round that defers a `rounds = "settled"` row, where it holds the commit id that
+ref resolved to ([05](05-check.md#settled-rows)): use the value as it is. Every
+`pdca.toml` key those commands read is in the
 [configuration reference](09-configuration-reference.md).
 
 ← [07 Cross-cutting](07-crosscutting.md) · [Index](README.md) · next: [09 Configuration reference →](09-configuration-reference.md)

@@ -940,7 +940,9 @@ def lane_lock(d: Path, cfg: Config, *, wait: bool):
         fh.close()
 
 
-def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
+def rebuild_for_gate(d: Path, cfg: Config, *, patch_file: Path | None = None,
+                     base_commit: str | None = None,
+                     record: dict | None = None) -> Path | None:
     """Reconstruct the lane worktree as ``base + patch.diff`` — the tree a gate may trust.
 
     The per-lane worktree is reset-and-reused, historically swept only before each Do
@@ -978,6 +980,12 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
     best-effort contract). A missing lane is created off the base (crash/standby
     self-heal: the next gate run rebuilds from scratch). No fetch on the warm path —
     the base ref must stay the one Do built against.
+
+    The settled round (#1040) pins a round's tree; absent, these arguments change nothing.
+    ``patch_file`` is applied in place of ``patch.diff``. ``base_commit`` replaces the
+    commit ``base_ref`` names, with no fetch, so a base that moved since cannot change the
+    tree, and one gone from the object store fails closed like any base. ``record["base"]``
+    gets the commit this read built on, once built.
     """
     if not cfg.worktree:
         return None
@@ -985,6 +993,8 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
     if tgt is None:
         return None
     primary, base_ref = tgt
+    if base_commit is not None:
+        base_ref = base_commit  # resolved below like a ref, read from no ref (#1040)
     wt = _wt_dir(primary)
     # The base is read once, from the primary checkout, so the reset (or the add) and the
     # check below are of one commit (#1052).
@@ -1003,9 +1013,10 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
                 "checkout's own keys, remove the lane (`git worktree remove --force <lane>`, "
                 "from the main checkout); the next run makes it again.")
     else:
-        _git(primary, "fetch", cfg.base_remote)  # best-effort refresh of the base
-        if base_ref.startswith("origin/") and cfg.base_remote != "origin":
-            _git(primary, "fetch", "origin")  # a stacked base lives on origin (#123)
+        if base_commit is None:  # a pinned commit is not refreshed: it names itself (#1040)
+            _git(primary, "fetch", cfg.base_remote)  # best-effort refresh of the base
+            if base_ref.startswith("origin/") and cfg.base_remote != "origin":
+                _git(primary, "fetch", "origin")  # a stacked base lives on origin (#123)
         # Off the commit itself, detached: a lane made off a local branch (the
         # default-branch fallback) holds none (#1052); every file is checked out (`_FULL`).
         base = _commit_id(primary, base_ref)
@@ -1026,7 +1037,7 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
             f"{d.name}: {wt}, reset to '{base_ref}' ({base[:12]}) before the gate read, is "
             f"not that commit's tree: {why}. Failing closed — a green over it would attest "
             "content that is not base + patch.diff (#296).")
-    patch = d / "patch.diff"
+    patch = patch_file if patch_file is not None else d / "patch.diff"
     patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
     if patch_text.strip():
         if _GITLINK_RE.search(patch_text):
@@ -1051,6 +1062,8 @@ def rebuild_for_gate(d: Path, cfg: Config) -> Path | None:
                 "closed — a green over a tree that does not match patch.diff would attest "
                 "the wrong code (#296). Rebase/regenerate the patch, then retry.")
     _stamp_owner(wt, d)  # this bundle owns the reconstructed tree
+    if record is not None:
+        record["base"] = base  # the commit this tree was built on (#1040)
     return wt
 
 
@@ -1403,7 +1416,9 @@ def orphan_overflow_dirs(primary: Path) -> list[Path]:
     return out
 
 
-def _overflow_create(d: Path, primary: Path, base_ref: str) -> Path | None:
+def _overflow_create(d: Path, primary: Path, base_ref: str, *,
+                     patch_file: Path | None = None, base_commit: str | None = None,
+                     record: dict | None = None) -> Path | None:
     """Add a fresh overflow worktree off ``base_ref`` and apply this bundle's patch — the
     exceptional-read equivalent of :func:`rebuild_for_gate`, but on its own tree (never a
     shared lane). Best-effort: a git-add / patch-apply failure returns None (the caller
@@ -1412,11 +1427,12 @@ def _overflow_create(d: Path, primary: Path, base_ref: str) -> Path | None:
     out off the shared object store is checked against the base as the in-lane read checks
     it (:func:`_not_base`, #1052), and the patch goes on reading no object from that store
     (:func:`_apply`); a mismatch declines the overflow too, naming the path, and the in-lane
-    read then fails closed on it."""
+    read then fails closed on it. ``patch_file`` / ``base_commit`` / ``record``: as for
+    :func:`rebuild_for_gate` (#1040)."""
     ovf = _overflow_path(primary)
     try:
         _git(primary, "worktree", "prune")  # drop admin entries for any vanished trees first
-        base = _commit_id(primary, base_ref)
+        base = _commit_id(primary, base_commit or base_ref)
         if base is None or _git(primary, *_FULL, "worktree", "add", "--force", "--detach",
                                 str(ovf), base) != 0:
             return None
@@ -1425,7 +1441,7 @@ def _overflow_create(d: Path, primary: Path, base_ref: str) -> Path | None:
                   f"not that commit's tree: {why}; declined", file=sys.stderr)
             overflow_remove(primary, ovf)
             return None
-        patch = d / "patch.diff"
+        patch = patch_file if patch_file is not None else d / "patch.diff"
         patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
         if patch_text.strip():
             if _GITLINK_RE.search(patch_text):
@@ -1439,6 +1455,8 @@ def _overflow_create(d: Path, primary: Path, base_ref: str) -> Path | None:
             if _apply(ovf, patch) != 0:
                 overflow_remove(primary, ovf)  # patch didn't apply → not this bundle's build
                 return None
+        if record is not None:
+            record["base"] = base  # the commit this tree was built on (#1040)
         return ovf
     except Exception:  # noqa: BLE001 — overflow is best-effort; fall back to the heal
         overflow_remove(primary, ovf)
@@ -1509,7 +1527,9 @@ def for_publish(d: Path, primary: Path, base_commit: str) -> Path:
 
 
 def for_gate(d: Path, cfg: Config,
-             hold: contextlib.ExitStack | None = None) -> tuple[Path | None, Path | None]:
+             hold: contextlib.ExitStack | None = None, *, patch_file: Path | None = None,
+             base_commit: str | None = None,
+             record: dict | None = None) -> tuple[Path | None, Path | None]:
     """Resolve the worktree a gate should read for bundle ``d`` (issues #226, #296).
 
     Returns ``(worktree_path, overflow_primary)``:
@@ -1534,7 +1554,8 @@ def for_gate(d: Path, cfg: Config,
     ``ExitStack``) to keep the lock for the whole gate run — gates do, so a concurrent
     reconstruction can't clean their outputs mid-command; without it the lock guards only
     the reconstruction itself (direct/test callers). The overflow spill path never locks
-    the lane — it never touches it."""
+    the lane — it never touches it. ``patch_file`` / ``base_commit`` / ``record`` pin the
+    tree on either path (#1040): see :func:`rebuild_for_gate`."""
     if not cfg.worktree:
         return None, None
     tgt = _target(d, cfg)
@@ -1542,6 +1563,9 @@ def for_gate(d: Path, cfg: Config,
         return None, None
     primary, base_ref = tgt
     wt = _wt_dir(primary)
+    # Handed on only when given, so an unpinned read makes exactly today's calls.
+    pin = {k: v for k, v in (("patch_file", patch_file), ("base_commit", base_commit),
+                             ("record", record)) if v is not None}
     # Foreign-owned lane: prefer an overflow tree over mutating a lane another bundle may
     # still want — but only up to the configured cap. The count-check and the create are
     # held under one lock so concurrent Check threads can't both pass the cap before either
@@ -1550,7 +1574,7 @@ def for_gate(d: Path, cfg: Config,
     lane_owner = owner_of(wt) if (wt / ".git").exists() else None
     if lane_owner is not None and lane_owner != d.name and cfg.overflow > 0:
         with _ovf_cap_lock:
-            ovf = (_overflow_create(d, primary, base_ref)
+            ovf = (_overflow_create(d, primary, base_ref, **pin)
                    if len(_overflow_dirs(primary)) < cfg.overflow else None)
         if ovf is not None:
             print(f"worktree: {d.name} gate read spilled to an overflow tree {ovf.name} "
@@ -1558,6 +1582,14 @@ def for_gate(d: Path, cfg: Config,
             return ovf, primary
     if hold is not None:
         hold.enter_context(lane_lock(d, cfg, wait=False))
-        return rebuild_for_gate(d, cfg), None
+        return rebuild_for_gate(d, cfg, **pin), None
     with lane_lock(d, cfg, wait=False):
-        return rebuild_for_gate(d, cfg), None
+        return rebuild_for_gate(d, cfg, **pin), None
+
+
+def commit_of(d: Path, cfg: Config, ref: str) -> str | None:
+    """The commit ``ref`` names in bundle ``d``'s target checkout, or None (no git target,
+    or it does not resolve). The settled round (#1040) pins the per-fix verifier to it, so
+    both of a round's passes reset to one base however far the ref moves between them."""
+    tgt = _target(d, cfg)
+    return None if tgt is None else _commit_id(tgt[0], ref)

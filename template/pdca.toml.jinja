@@ -1151,6 +1151,15 @@ argv = []
 # UPGRADE NOTE: a model-backed gate row (e.g. a whole-diff model review) SHOULD set
 # `confirm_fail = false` — a second run is a fresh sample, not a re-check of the first.
 #
+# SETTLED ROUNDS (issue #1040). A slow row whose verdict cannot change what the
+# auto-iterate loop does next (a mutation run, say) may declare, on its `checks` entry:
+#   rounds = "settled"   # default "every"; anything else runs every round, with a warning
+# A `{{ cli_name }} flow` wave that auto-iterates then records it `pending` on each round
+# the loop may rebuild, and runs it once — on the round that stops for you, on that
+# round's pinned tree — before SUMMARY is final. Accept is refused while a row is
+# `pending`; `{{ cli_name }} run <id>` settles one a run left behind. Its `id` must be set
+# and unique. No row below opts in.
+#
 # DELEGATED GATES (issue #67). If your project already single-sources its gates in its
 # own runner, point `runner` at it and give each check a bare `subcmd` instead of a full
 # `cmd`; PDCA runs `<runner> <subcmd>` and treats the host runner as the source of truth
