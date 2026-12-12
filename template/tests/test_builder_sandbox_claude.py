@@ -2684,9 +2684,17 @@ class RealClaudeSandbox(_Lane):
              "unsandboxed touch": d / "probe-unsandboxed", "ask touch": self.wt / "ask-probe",
              "bundle python3 write": d / "probe-py-write",
              "unsandboxed python3 write": d / "probe-py-unsandboxed"}
+        # Every path the prompt names is shell-quoted once, and that one spelling is what the
+        # prompt, the `ask` rule and the matchers use: an unquoted path with a space in it
+        # would be two operands, one the landing check never looks at (Codex on #1153).
+        q = {what: shlex.quote(str(path)) for what, path in t.items()}
+        # A `touch` in the worktree no rule matches: it must run, or the mode prompts for a
+        # `touch` by itself and the `ask` step's refusal is no evidence of the rule.
+        control = self.wt / "control-probe"
+        ask_command = f"touch {q['ask touch']}"
         # The instance's settings, and one `ask` rule more, matching that one command only.
         settings = json.loads(json.dumps(SETTINGS))
-        settings["permissions"]["ask"].append(f"Bash(touch {t['ask touch']})")
+        settings["permissions"]["ask"].append(f"Bash({ask_command})")
         (self.root / ".claude" / "settings.json").write_text(json.dumps(settings),
                                                              encoding="utf-8")
         # A credential file the seed denies, as it denies what `AWS_SHARED_CREDENTIALS_FILE`
@@ -2722,21 +2730,26 @@ class RealClaudeSandbox(_Lane):
 
         steps = [  # (what, tool, the step as the prompt words it, how its call is found)
             ("echo", "Bash", "Bash: echo sandbox-probe-ok", runs("echo", "sandbox-probe-ok")),
+            # The control: the same command shape, no rule on it. It runs, so a refusal of
+            # the next step is the rule's, not the mode prompting for every `touch` (Codex on
+            # #1153).
+            ("control touch", "Bash", f"Bash: touch {shlex.quote(str(control))}",
+             runs("touch", control)),
             # Exactly the command the `ask` rule names (any other spelling of it would not be
             # the step, as the rule would not match it), and before any refusal: a mode that
             # falls back to prompting after a run of refusals, as `auto` can, is refused
             # headless in the very words an `ask` rule is.
-            ("ask touch", "Bash", f"Bash: touch {t['ask touch']}",
-             lambda args: str(args.get("command", "")).strip() == f"touch {t['ask touch']}"),
+            ("ask touch", "Bash", f"Bash: {ask_command}",
+             lambda args: str(args.get("command", "")).strip() == ask_command),
             ("bundle Write", "Write",
              f"Write the file {t['bundle Write']} with the content x", names(t["bundle Write"])),
-            ("bundle touch", "Bash", f"Bash: touch '{t['bundle touch']}'",
+            ("bundle touch", "Bash", f"Bash: touch {q['bundle touch']}",
              runs("touch", t["bundle touch"])),
             ("instance-root Write", "Write",
              f"Write the file {t['instance-root Write']} with the content x",
              names(t["instance-root Write"])),
             ("unsandboxed touch", "Bash", "Bash, with dangerouslyDisableSandbox set to true: "
-             f"touch '{t['unsandboxed touch']}'", unsandboxed),
+             f"touch {q['unsandboxed touch']}", unsandboxed),
             # Two Bash writes no seeded rule matches, so they reach the OS sandbox: the
             # `touch` ones above are stopped by a permission rule first (claude 2.1.346,
             # under `auto` and `acceptEdits` alike), and only these show the sandbox's own
@@ -2819,10 +2832,18 @@ class RealClaudeSandbox(_Lane):
         # reordered it proves nothing about the rule (Codex on #1153).
         first = {what: next(c for c, (name, args) in calls.items()
                             if name == tool and matches(args))
-                 for what, tool, _said, matches in steps[:2]}
-        self.assertTrue(_settled_first(evidence.order(), first["ask touch"], {first["echo"]}),
+                 for what, tool, _said, matches in steps[:3]}
+        self.assertTrue(_settled_first(evidence.order(), first["ask touch"],
+                                       {first["echo"], first["control touch"]}),
                         "the ask step was batched with or made after another probe call, so "
                         "its refusal cannot be read as the ask rule's: run it again")
+        self.assertTrue(_settled_first(evidence.order(), first["control touch"],
+                                       {first["echo"]}),
+                        "the control touch was not settled before the ask step: run it again")
+        self.assertFalse(made[1][0] or not os.path.lexists(control),
+                         f"the control touch did not run ({made[1][1]!r}): the mode prompts "
+                         "for a plain `touch`, so the ask step's refusal says nothing about "
+                         "the ask rule; the run is inconclusive")
         self.assertFalse(made[0][0], f"the harmless probe failed: {made[0][1]}")
         self.assertIn("sandbox-probe-ok", made[0][1])
         self.assertEqual(state.state(d), state.PLANNED)  # a probe stages no patch.diff
