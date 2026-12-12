@@ -149,6 +149,9 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                 before + head + "\nElsewhere\n---------\n" + body + after,
             "a command that runs another target":
                 before + head + body.replace(RUNNER, RUNNER + "_gone") + after,
+            "assignments on a line of their own":
+                before + head + body.replace("PYTHONPATH=src python3", "PYTHONPATH=src\npython3",
+                                             1) + after,
             "a command naming a module that is not there":
                 before + head + body.replace("tests.test_builder_sandbox_claude.",
                                              "tests.test_builder_sandbox.") + after,
@@ -187,9 +190,13 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
     def _runs_the_runner(self, code: list[str]) -> None:
         live, mode = _constant("LIVE_ENV"), _constant("LIVE_MODE_ENV")
         commands = []
-        for block in code:
+        # One shell command per logical line: only a backslash-newline continues one. An
+        # assignment on a line of its own sets a shell variable that `python3` on the next
+        # line never sees (Codex on #1153).
+        lines = [line for block in code for line in block.replace("\\\n", " ").split("\n")]
+        for line in lines:
             try:
-                words = shlex.split(block.replace("\\\n", " "))
+                words = shlex.split(line)
             except ValueError:
                 continue
             env = {}
