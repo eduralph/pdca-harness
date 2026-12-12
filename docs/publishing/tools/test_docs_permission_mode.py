@@ -222,8 +222,13 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                                       for w in said.split())
                 moved, n = re.subn(pattern, "", raw, count=1)
                 self.assertEqual(n, 1, f"{said!r} is not in docs 04")
-                end = moved.index("\n### ", moved.index(f"#### {PROCEDURE}"))
-                moved = moved[:end] + f"\n\n```text\nobsolete: {said}\n```\n" + moved[end:]
+                # The end of the procedure from the parsed headings, not their spelling.
+                lines = moved.splitlines(keepends=True)
+                heads = _headings(moved)
+                at = next(i for i, h in enumerate(heads) if h[:2] == (4, PROCEDURE))
+                end = next((h[2] for h in heads[at + 1:] if h[0] <= 3), len(lines))
+                moved = ("".join(lines[:end]) + f"\n```text\nobsolete: {said}\n```\n\n"
+                         + "".join(lines[end:]))
                 with self.assertRaises(AssertionError):
                     self._says_how_a_permission_mode_is_checked(moved)
 
