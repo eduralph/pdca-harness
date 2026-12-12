@@ -46,6 +46,13 @@ def _visible_markdown(text: str, keep_fenced: bool = False) -> str:
                 fence = ""
             out.append(line if keep_fenced else blank(line))
             continue
+        # A fence opener is recognized before anything on its line is read as a comment: a
+        # `<!--` in its info string opens none (Codex on #1153).
+        opener = None if in_comment else re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if opener:
+            fence = opener.group(1)
+            out.append(line if keep_fenced else blank(line))
+            continue
         kept = ""
         rest = line
         while rest:
@@ -64,10 +71,6 @@ def _visible_markdown(text: str, keep_fenced: bool = False) -> str:
             else:
                 kept += rest
                 rest = ""
-        opener = None if in_comment else re.match(r"^ {0,3}(`{3,}|~{3,})", kept)
-        if opener:
-            fence = opener.group(1)
-            kept = kept if keep_fenced else blank(kept)
         out.append(kept)
     return "\n".join(out)
 
@@ -119,6 +122,10 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
             "heading fenced": raw[:start] + "```\n" + HEADING + "\n```"
                               + raw[start + len(HEADING):],
             "heading only in prose": raw.replace(f"\n{HEADING}\n", f"\nSee {HEADING}\n", 1),
+            # a `<!--` in a fence's info string opens no comment, so a `-->` inside the
+            # fence closes none, and the heading after it is still code
+            "fenced, comment marks in it": raw[:start] + "~~~ <!--\n-->\n" + raw[start:end]
+                                           + "\n~~~" + raw[end:],
         }
         for how, text in hidden.items():
             with self.subTest(how):

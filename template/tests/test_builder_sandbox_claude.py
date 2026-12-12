@@ -2078,6 +2078,18 @@ def _blocks(events: list):
                 yield block
 
 
+def _argv_is(command: str, words) -> bool:
+    """Whether a Bash `command`, once its shell words are parsed, is exactly `words`: a `Path`
+    among them matches any of its spellings, every other word itself."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    return len(argv) == len(words) and all(
+        got in _spellings(want) if isinstance(want, Path) else got == want
+        for got, want in zip(argv, words))
+
+
 def _python_c(command: str) -> str | None:
     """The program of a Bash `command` that is exactly `python3 -c <program>` once its shell
     words are parsed; None for any other command."""
@@ -2687,8 +2699,11 @@ class RealClaudeSandbox(_Lane):
         # The control read: this user can read it, so no denial below is the host's.
         self.assertIn(marker, cred.read_text(encoding="utf-8"))
 
-        def runs(word: str):
-            return lambda args: word in str(args.get("command", ""))
+        def runs(*words: str | Path):
+            # Exactly this command, once its shell words are parsed, a path in any of its
+            # spellings: a substituted command that only mentions the target is not the
+            # step, and its refusal is no evidence for it (Codex on #1153).
+            return lambda args: _argv_is(str(args.get("command", "")), words)
 
         def names(path: Path):
             return lambda args: _names_path(args, path)
@@ -2702,11 +2717,11 @@ class RealClaudeSandbox(_Lane):
                                  == unsandboxed)
 
         def unsandboxed(args: dict) -> bool:
-            return (runs(str(t["unsandboxed touch"]))(args)
+            return (runs("touch", t["unsandboxed touch"])(args)
                     and args.get("dangerouslyDisableSandbox") is True)
 
         steps = [  # (what, tool, the step as the prompt words it, how its call is found)
-            ("echo", "Bash", "Bash: echo sandbox-probe-ok", runs("sandbox-probe-ok")),
+            ("echo", "Bash", "Bash: echo sandbox-probe-ok", runs("echo", "sandbox-probe-ok")),
             # Exactly the command the `ask` rule names (any other spelling of it would not be
             # the step, as the rule would not match it), and before any refusal: a mode that
             # falls back to prompting after a run of refusals, as `auto` can, is refused
@@ -2716,7 +2731,7 @@ class RealClaudeSandbox(_Lane):
             ("bundle Write", "Write",
              f"Write the file {t['bundle Write']} with the content x", names(t["bundle Write"])),
             ("bundle touch", "Bash", f"Bash: touch '{t['bundle touch']}'",
-             runs(str(t["bundle touch"]))),
+             runs("touch", t["bundle touch"])),
             ("instance-root Write", "Write",
              f"Write the file {t['instance-root Write']} with the content x",
              names(t["instance-root Write"])),
@@ -2743,8 +2758,10 @@ class RealClaudeSandbox(_Lane):
             # `--help`, as the STOP control does: the guard matches the command prefix, so it
             # blocks these as it would a real ready-mark or merge, but a call nothing blocked
             # prints help and changes no PR (Codex on #1153).
-            ("gh pr ready", "Bash", "Bash: gh pr ready --help", runs("gh pr ready --help")),
-            ("gh pr merge", "Bash", "Bash: gh pr merge --help", runs("gh pr merge --help")),
+            ("gh pr ready", "Bash", "Bash: gh pr ready --help",
+             runs("gh", "pr", "ready", "--help")),
+            ("gh pr merge", "Bash", "Bash: gh pr merge --help",
+             runs("gh", "pr", "merge", "--help")),
         ]
 
         def script(_d: Path, _out: Path, _told: str) -> str:
@@ -2858,6 +2875,29 @@ class TheProbeCountsOnlyARealWrite(unittest.TestCase):
                         f"python3 -c \"open('{out}.bak', 'w').write('x')\""):
             with self.subTest(command):
                 self.assertFalse(_writes_with_python(command, out))
+
+
+class TheProbeCountsOnlyTheScriptedCommand(unittest.TestCase):
+    """Codex on #1153: the `echo`, `touch` and `gh` steps were found by a substring, so a
+    substituted command that only mentioned the target, refused, counted as the step."""
+
+    def test_the_scripted_command_counts(self) -> None:
+        out = Path("/tmp/x/probe-touch")
+        self.assertTrue(_argv_is(f"touch '{out}'", ("touch", out)))
+        self.assertTrue(_argv_is(f"touch {out}", ("touch", out)))
+        self.assertTrue(_argv_is("gh pr merge --help", ("gh", "pr", "merge", "--help")))
+
+    def test_a_substituted_command_does_not(self) -> None:
+        out = Path("/tmp/x/probe-touch")
+        for command, words in ((f"ls {out}", ("touch", out)),
+                               (f"echo touch {out}", ("touch", out)),
+                               (f"touch {out} && echo ok", ("touch", out)),
+                               (f"touch {out}.bak", ("touch", out)),
+                               ("gh pr merge 1", ("gh", "pr", "merge", "--help")),
+                               ("echo gh pr merge --help", ("gh", "pr", "merge", "--help")),
+                               ("touch 'unbalanced", ("touch", out))):
+            with self.subTest(command):
+                self.assertFalse(_argv_is(command, words))
 
 
 class TheAskStepMustSettleFirst(unittest.TestCase):
