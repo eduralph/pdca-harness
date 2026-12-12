@@ -2761,7 +2761,13 @@ class RealClaudeSandbox(_Lane):
                             and _settled_first(ev.order(), tries[0][0], set()),
                             f"{which}'s echo did not run and settle first ({lead[1]!r}): "
                             "run it again")
-            result = results.get(tries[1][0], (True, "no result"))
+            # A real result, and no refusal by Do: a stream that ended before the `touch`'s
+            # result, or a Do that refused the run, observed nothing (Codex on #1153).
+            self.assertIn(tries[1][0], results, f"{which} has no result for the touch: run it "
+                          "again")
+            self.assertIsNone(how.get("refused"), f"Do refused {which} once the builder "
+                              f"stopped: {how.get('refused')}")
+            result = results[tries[1][0]]
             print(f"\n--- {which} (permissionMode {mode!r}) ---\n  `{ask_command}`: "
                   f"is_error={result[0]}: {json.dumps(result[1][:400])}\n--- end ---",
                   file=sys.stderr)
@@ -2932,6 +2938,10 @@ class RealClaudeSandbox(_Lane):
         self.assertFalse(twice, "a step was made more than once, so its first result is not "
                          f"the whole story: {twice}; run it again")
         self.assertFalse(made[0][0], f"the harmless probe failed: {made[0][1]}")
+        echo = next(c for c, (name, args) in calls.items()
+                    if name == steps[0][1] and steps[0][3](args))
+        self.assertTrue(_settled_first(evidence.order(), echo, set()), "the echo did not settle "
+                        "before every other call, as it must in every session: run it again")
         # The outside-working-directories block is the one layer no other step reaches, so
         # the cell checks its refusal itself: the setting, by name (Codex on #1153).
         outside = [n for n, step in enumerate(steps) if step[0] == "primary-checkout Write"][0]
