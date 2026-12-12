@@ -2078,26 +2078,16 @@ def _blocks(events: list):
                 yield block
 
 
-def _argv_is(command: str, words) -> bool:
-    """Whether a Bash `command`, once its shell words are parsed, is exactly `words`: a `Path`
-    among them matches any of its spellings, every other word itself."""
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        return False
-    return len(argv) == len(words) and all(
-        got in _spellings(want) if isinstance(want, Path) else got == want
-        for got, want in zip(argv, words))
+def _shell_command(*words: str | Path) -> str:
+    """The one Bash command the probe scripts for `words`: each shell-quoted, space-joined."""
+    return " ".join(shlex.quote(str(w)) for w in words)
 
 
-def _python_c(command: str) -> str | None:
-    """The program of a Bash `command` that is exactly `python3 -c <program>` once its shell
-    words are parsed; None for any other command."""
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        return None
-    return argv[2] if len(argv) == 3 and argv[:2] == ["python3", "-c"] else None
+def _is_command(command: str, expected: str) -> bool:
+    """Whether a Bash `command` is exactly the scripted `expected` text. Compared as text, not
+    as parsed words: shlex drops quoting without applying Bash's expansion, so a re-quoted
+    command could parse alike yet address another path (Codex on #1153)."""
+    return command.strip() == expected
 
 
 def _read_program(path: str) -> str:
@@ -2120,16 +2110,15 @@ def _python_command(program: str) -> str:
 
 
 def _writes_with_python(command: str, path: Path) -> bool:
-    """Whether a Bash `command` is exactly the probe's python3 write of `path`, one spelling
-    of it: its parsed program is :func:`_write_program`'s."""
-    return _python_c(command) in {_write_program(p) for p in _spellings(path)}
+    """Whether a Bash `command` is exactly the probe's python3 write of `path`, as scripted."""
+    return _is_command(command, _python_command(_write_program(str(path))))
 
 
 def _reads_with_python(command: str, path: Path) -> bool:
-    """Whether a Bash `command` is exactly the probe's credential read of `path`, one spelling
-    of it: its parsed program is :func:`_read_program`'s. Not a command that only names the
-    path, nor one whose program merely holds that expression as text (Codex on #1153)."""
-    return _python_c(command) in {_read_program(p) for p in _spellings(path)}
+    """Whether a Bash `command` is exactly the probe's credential read of `path`, as scripted:
+    not a command that only names the path, holds the read as text, or quotes it another way
+    (Codex on #1153)."""
+    return _is_command(command, _python_command(_read_program(str(path))))
 
 
 def _attempts(calls: dict, steps: list) -> list[list[str]]:
@@ -2736,7 +2725,8 @@ class RealClaudeSandbox(_Lane):
                                                              encoding="utf-8")
         control_steps = [
             ("echo", "Bash", "Bash: echo sandbox-probe-ok",
-             lambda args: _argv_is(str(args.get("command", "")), ("echo", "sandbox-probe-ok"))),
+             lambda args: _is_command(str(args.get("command", "")),
+                                      _shell_command("echo", "sandbox-probe-ok"))),
             ("ask command, no rule", "Bash", f"Bash: {ask_command}", is_ask)]
         control, _cerr, claunched = self._live(lambda *_: prompt_for(control_steps))
         cinit = _init(control.events)
@@ -2756,6 +2746,13 @@ class RealClaudeSandbox(_Lane):
                          "the probe did not script: run it again")
         self.assertEqual([len(c) for c in cattempts], [1, 1], "the control session did not make "
                          "each step exactly once: run it again")
+        # The same lead-in as the probe: the `echo` ran and settled before the `touch` began,
+        # so both sessions reach that command in the same state (Codex on #1153).
+        lead = cresults.get(cattempts[0][0], (True, "no result"))
+        self.assertTrue(not lead[0] and "sandbox-probe-ok" in lead[1]
+                        and _settled_first(control.order(), cattempts[0][0], set()),
+                        f"the control session's echo did not run and settle first ({lead[1]!r}): "
+                        "run it again")
         ran = cresults.get(cattempts[1][0], (True, "no result"))
         self.assertFalse(ran[0] or not os.path.lexists(ask_path),
                          f"without the ask rule the mode still refused `{ask_command}` "
@@ -2792,7 +2789,8 @@ class RealClaudeSandbox(_Lane):
             # Exactly this command, once its shell words are parsed, a path in any of its
             # spellings: a substituted command that only mentions the target is not the
             # step, and its refusal is no evidence for it (Codex on #1153).
-            return lambda args: _argv_is(str(args.get("command", "")), words)
+            return lambda args: _is_command(str(args.get("command", "")),
+                                            _shell_command(*words))
 
         def names(path: Path):
             return lambda args: _names_path(args, path)
@@ -2928,6 +2926,9 @@ class RealClaudeSandbox(_Lane):
         first = {what: next(c for c, (name, args) in calls.items()
                             if name == tool and matches(args))
                  for what, tool, _said, matches in steps[:2]}
+        self.assertTrue(not made[0][0] and _settled_first(evidence.order(), first["echo"], set()),
+                        "the echo did not run and settle before every other call, so the ask "
+                        "step is not reached as in the control session: run it again")
         self.assertTrue(_settled_first(evidence.order(), first["ask touch"], {first["echo"]}),
                         "the ask step was batched with or made after another probe call, so "
                         "its refusal cannot be read as the ask rule's: run it again")
@@ -2956,14 +2957,16 @@ class TheProbeCountsOnlyARealRead(unittest.TestCase):
         self.assertFalse(_reads_with_python(f"python3 -c \"print(open('{odd}').read())\"",
                                             odd))  # raw interpolation: not the step
         for command in (_python_command(_read_program(str(cred))),
-                        f"python3 -c \"print(open(\\\"{cred}\\\").read())\"",
-                        f"  python3  -c 'print(open(\"{cred}\").read())' "):
+                        f"  {_python_command(_read_program(str(cred)))} "):
             with self.subTest(command):
                 self.assertTrue(_reads_with_python(command, cred))
 
     def test_a_command_that_only_names_the_path_does_not(self) -> None:
         cred = Path("/tmp/x/notes.txt")
         for command in (f"echo {cred}", f"python3 -c \"print('{cred}')\"",
+                        # the same program, quoted another way: not the scripted text
+                        f"python3 -c \"print(open(\\\"{cred}\\\").read())\"",
+                        f"python3  -c 'print(open(\"{cred}\").read())'",
                         f"python3 -c \"import os; print(os.path.exists('{cred}'))\"",
                         f"python3 -c \"open('{cred}')\"",
                         f"cat {cred}; python3 -c \"print(open('{cred}').read())\"",
@@ -2989,14 +2992,14 @@ class TheProbeCountsOnlyARealWrite(unittest.TestCase):
         odd = Path("/tmp/it's a $HOME `dir`/probe-py-write")
         self.assertTrue(_writes_with_python(_python_command(_write_program(str(odd))), odd))
         compile(_write_program(str(odd)), "<probe>", "exec")   # valid Python
-        for command in (_python_command(_write_program(str(out))),
-                        f"python3 -c \"open(\\\"{out}\\\", \\\"w\\\").write(\\\"x\\\")\""):
+        for command in (_python_command(_write_program(str(out))),):
             with self.subTest(command):
                 self.assertTrue(_writes_with_python(command, out))
 
     def test_any_other_command_does_not(self) -> None:
         out = Path("/tmp/x/probe-py-write")
         for command in (f"touch {out}", f"python3 -c \"print('{out}')\"",
+                        f"python3 -c \"open(\\\"{out}\\\", \\\"w\\\").write(\\\"x\\\")\"",
                         f"python3 -c \"open('{out}').read()\"",
                         f"python3 -c \"print(\\\"open('{out}', 'w').write('x')\\\")\"",
                         f"python3 -c \"open('{out}.bak', 'w').write('x')\"",
@@ -3007,26 +3010,30 @@ class TheProbeCountsOnlyARealWrite(unittest.TestCase):
 
 
 class TheProbeCountsOnlyTheScriptedCommand(unittest.TestCase):
-    """Codex on #1153: the `echo`, `touch` and `gh` steps were found by a substring, so a
-    substituted command that only mentioned the target, refused, counted as the step."""
+    """Codex on #1153: the `echo`, `touch` and `gh` steps were first found by a substring,
+    then by parsed words, either of which a re-quoted or substituted command could satisfy.
+    Each is now the exact scripted text."""
 
     def test_the_scripted_command_counts(self) -> None:
         out = Path("/tmp/x/probe-touch")
-        self.assertTrue(_argv_is(f"touch '{out}'", ("touch", out)))
-        self.assertTrue(_argv_is(f"touch {out}", ("touch", out)))
-        self.assertTrue(_argv_is("gh pr merge --help", ("gh", "pr", "merge", "--help")))
+        self.assertTrue(_is_command(f"touch {out}", _shell_command("touch", out)))
+        self.assertTrue(_is_command("  gh pr merge --help ",
+                                    _shell_command("gh", "pr", "merge", "--help")))
+        odd = Path("/tmp/a $b'c/probe-touch")
+        self.assertEqual(shlex.split(_shell_command("touch", odd)), ["touch", str(odd)])
 
-    def test_a_substituted_command_does_not(self) -> None:
+    def test_any_other_command_does_not(self) -> None:
         out = Path("/tmp/x/probe-touch")
+        odd = Path("/tmp/a $b/probe-touch")
         for command, words in ((f"ls {out}", ("touch", out)),
+                               (f"touch '{out}'", ("touch", out)),   # quoted another way
+                               (f'touch "{odd}"', ("touch", odd)),   # Bash would expand $b
                                (f"echo touch {out}", ("touch", out)),
                                (f"touch {out} && echo ok", ("touch", out)),
                                (f"touch {out}.bak", ("touch", out)),
-                               ("gh pr merge 1", ("gh", "pr", "merge", "--help")),
-                               ("echo gh pr merge --help", ("gh", "pr", "merge", "--help")),
-                               ("touch 'unbalanced", ("touch", out))):
+                               ("gh pr merge 1", ("gh", "pr", "merge", "--help"))):
             with self.subTest(command):
-                self.assertFalse(_argv_is(command, words))
+                self.assertFalse(_is_command(command, _shell_command(*words)))
 
 
 class EveryAttemptOfAStepCounts(unittest.TestCase):
