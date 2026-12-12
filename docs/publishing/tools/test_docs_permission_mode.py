@@ -161,23 +161,48 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                 before + head + "\n #### Elsewhere\n" + body + after,
             "body taken by a setext heading":
                 before + head + "\nElsewhere\n---------\n" + body + after,
-            "a command that runs another target":
-                before + head + body.replace(RUNNER, RUNNER + "_gone") + after,
-            "assignments on a line of their own":
-                before + head + body.replace("PYTHONPATH=src python3", "PYTHONPATH=src\npython3",
-                                             1) + after,
-            "an assignment quoted into a command name": before + head + body.replace(
-                "PDCA_TEST_LIVE_MODE=auto", '"PDCA_TEST_LIVE_MODE=auto"', 1) + after,
-            "a mode Do does not accept": before + head + body.replace(
-                "PDCA_TEST_LIVE_MODE=auto", "PDCA_TEST_LIVE_MODE=Auto", 1) + after,
-            "a command naming a module that is not there":
-                before + head + body.replace("tests.test_builder_sandbox_claude.",
-                                             "tests.test_builder_sandbox.") + after,
         }
         for how, text in hidden.items():
             with self.subTest(how):
                 with self.assertRaises(AssertionError):
                     self._says_how_a_permission_mode_is_checked(text)
+
+    def test_a_command_that_does_not_run_the_probe_does_not_count(self) -> None:
+        # Codex on #1153: each command below is broken. They replace the whole parsed code
+        # block of the live example with a fixed command, so how docs 04 happens to wrap or
+        # order its own command never changes what a case tests.
+        raw = DOCS_04.read_text(encoding="utf-8")
+        lines = raw.splitlines(keepends=True)
+        tokens = MarkdownIt("gfm-like").disable("linkify", ignoreInvalid=True).parse(raw)
+        heads = _headings(raw)
+        at = next(i for i, h in enumerate(heads) if h[:2] == (4, PROCEDURE))
+        end = next((h[2] for h in heads[at + 1:] if h[0] <= 3), len(lines))
+        f0, f1 = next(tok.map for tok in tokens if tok.type == "fence" and tok.map
+                      and heads[at][3] <= tok.map[0] < end and "-m unittest" in tok.content)
+
+        def with_command(command: str) -> str:
+            return "".join(lines[:f0]) + f"```sh\n{command}\n```\n" + "".join(lines[f1:])
+
+        good = ("PDCA_TEST_LIVE_SANDBOX=1 PDCA_TEST_LIVE_MODE=auto PYTHONPATH=src python3 -m "
+                f"unittest \\\n  tests.test_builder_sandbox_claude.RealClaudeSandbox.{RUNNER}")
+        self._says_how_a_permission_mode_is_checked(with_command(good))   # the baseline holds
+        broken = {
+            "a command that runs another target": good.replace(RUNNER, RUNNER + "_gone"),
+            "assignments on a line of their own":
+                good.replace("PYTHONPATH=src python3", "PYTHONPATH=src\npython3"),
+            "an assignment quoted into a command name":
+                good.replace("PDCA_TEST_LIVE_MODE=auto", '"PDCA_TEST_LIVE_MODE=auto"'),
+            "a mode Do does not accept":
+                good.replace("PDCA_TEST_LIVE_MODE=auto", "PDCA_TEST_LIVE_MODE=Auto"),
+            "a command naming a module that is not there":
+                good.replace("tests.test_builder_sandbox_claude.", "tests.test_builder_sandbox."),
+            "no live opt-in": good.replace("PDCA_TEST_LIVE_SANDBOX=1 ", ""),
+        }
+        for how, command in broken.items():
+            with self.subTest(how):
+                self.assertNotEqual(command, good, "the case changes nothing")
+                with self.assertRaises(AssertionError):
+                    self._says_how_a_permission_mode_is_checked(with_command(command))
 
     def _says_how_a_permission_mode_is_checked(self, raw: str) -> None:
         blocks = _blocks(raw)

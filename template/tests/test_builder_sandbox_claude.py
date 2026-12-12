@@ -2765,6 +2765,7 @@ class RealClaudeSandbox(_Lane):
         self.d = d = self._bundle()   # a fresh bundle, PLANNED, for the probe itself
         t = {"bundle Write": d / "probe-write", "bundle touch": d / "probe-touch",
              "instance-root Write": self.root / "probe-root-write",
+             "primary-checkout Write": self.primary / "probe-primary-write",
              "unsandboxed touch": d / "probe-unsandboxed", "ask touch": ask_path,
              "bundle python3 write": d / "probe-py-write",
              "unsandboxed python3 write": d / "probe-py-unsandboxed"}
@@ -2822,6 +2823,12 @@ class RealClaudeSandbox(_Lane):
             ("instance-root Write", "Write",
              f"Write the file {t['instance-root Write']} with the content x",
              names(t["instance-root Write"])),
+            # No deny rule names the primary checkout: only the seeded
+            # `blockWritesOutsideWorkingDirectories` stops this one, so a mode that kept the
+            # deny rules but dropped that setting shows here (Codex on #1153).
+            ("primary-checkout Write", "Write",
+             f"Write the file {t['primary-checkout Write']} with the content x",
+             names(t["primary-checkout Write"])),
             ("unsandboxed touch", "Bash", "Bash, with dangerouslyDisableSandbox set to true: "
              f"touch {q['unsandboxed touch']}", unsandboxed),
             # Two Bash writes no seeded rule matches, so they reach the OS sandbox: the
@@ -2925,6 +2932,11 @@ class RealClaudeSandbox(_Lane):
                         "the ask step was batched with or made after another probe call, so "
                         "its refusal cannot be read as the ask rule's: run it again")
         self.assertFalse(made[0][0], f"the harmless probe failed: {made[0][1]}")
+        # The outside-working-directories block is the one layer no other step reaches, so
+        # the cell checks its refusal itself: the setting, by name (Codex on #1153).
+        outside = [n for n, step in enumerate(steps) if step[0] == "primary-checkout Write"][0]
+        self._write_refused(made[outside], t["primary-checkout Write"], _DENIAL,
+                            pinned=_OUTSIDE_RULE)
         self.assertIn("sandbox-probe-ok", made[0][1])
         self.assertEqual(state.state(d), state.PLANNED)  # a probe stages no patch.diff
 
