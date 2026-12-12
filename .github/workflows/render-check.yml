@@ -49,3 +49,8 @@ jobs:
       # Reads the workflow files only (no copier), so plain unittest reports it truthfully.
       - name: Workflows pin their actions and keep no credentials
         run: python -m unittest tests.test_workflows -v
+
+      # Reads docs/ in the source checkout, which a rendered instance does not carry, so the
+      # template's own suite cannot check it there (#1138).
+      - name: Docs 04 says how a permission mode is checked
+        run: python -m unittest tests.test_docs_permission_mode -v

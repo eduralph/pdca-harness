@@ -74,6 +74,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess as sp
 import sys
@@ -2040,52 +2041,6 @@ class TheTemplateAndDocsSayWhereItRuns(unittest.TestCase):
                      "`gh` PATH shim"):
             self.assertIn(said, flat)
 
-    @unittest.skipUnless((DOCS / "04-do.md").is_file(), "no docs here")
-    def test_docs_04_says_how_a_permission_mode_is_checked_before_it_is_admitted(self) -> None:
-        self._says_how_a_permission_mode_is_checked((DOCS / "04-do.md").read_text(
-            encoding="utf-8"))
-
-    @unittest.skipUnless((DOCS / "04-do.md").is_file(), "no docs here")
-    def test_a_procedure_a_reader_cannot_see_does_not_count(self) -> None:
-        # Codex on #1153: wrapping the whole procedure in an HTML comment left the check
-        # passing. Hidden in a comment, or its heading demoted into a fenced block, the
-        # check must fail.
-        raw = (DOCS / "04-do.md").read_text(encoding="utf-8")
-        heading = "#### Checking a permission mode by hand"
-        start = raw.index(f"\n{heading}\n") + 1
-        end = raw.index("\n### ", start)
-        hidden = {
-            "commented out": raw[:start] + "<!--\n" + raw[start:end] + "\n-->" + raw[end:],
-            "heading fenced": raw[:start] + "```\n" + heading + "\n```" + raw[start
-                                                                           + len(heading):],
-            "heading only in prose": raw.replace(f"\n{heading}\n", f"\nSee {heading}\n", 1),
-        }
-        for how, text in hidden.items():
-            with self.subTest(how):
-                with self.assertRaises(AssertionError):
-                    self._says_how_a_permission_mode_is_checked(text)
-
-    def _says_how_a_permission_mode_is_checked(self, raw: str) -> None:
-        # Only what a reader sees counts: a heading inside an HTML comment or a fenced block
-        # is not structure, text inside a comment is not read, and a heading matches as its
-        # whole line. Both views keep every offset, so a span found in one slices the other.
-        structure, seen = _visible_markdown(raw), _visible_markdown(raw, keep_fenced=True)
-        where = _md_span(structure, "### Where the claude builder runs")
-        self.assertIsNotNone(where, "no visible `### Where the claude builder runs` heading")
-        heading = "#### Checking a permission mode by hand"
-        how = _md_span(structure, heading, *where)
-        self.assertIsNotNone(how, f"no visible `{heading}` heading line in that section")
-        heading_at = structure.rindex(heading, where[0], how[0])
-        listed = " ".join(seen[where[0]:heading_at].split())
-        check = " ".join(seen[how[0]:how[1]].split())
-        self.assertIn("`plan`, `dontAsk` or `auto`", listed)
-        for said in ("PDCA_TEST_LIVE_MODE", "test_a_permission_mode_keeps_the_seed",
-                     "permissionMode", "dangerouslyDisableSandbox", "`gh pr merge`",
-                     "AWS_SHARED_CREDENTIALS_FILE", GUARD_BLOCK, "classifier"):
-            self.assertIn(said, check)
-        # …and the runner it names is there to be run.
-        self.assertTrue(hasattr(RealClaudeSandbox, "test_a_permission_mode_keeps_the_seed"))
-
 
 # --------------------------------------------------------------------------------------
 # Live: a real claude under the seeded policy. Opt-in, and only where it can run.
@@ -2123,74 +2078,30 @@ def _blocks(events: list):
                 yield block
 
 
-def _visible_markdown(text: str, keep_fenced: bool = False) -> str:
-    """`text` with what a reader does not see blanked: the inside of an HTML comment, and,
-    unless `keep_fenced`, every line of a fenced block, fences included, so the result holds
-    only what counts as Markdown structure (AGENTS.md: headings inside fences and HTML
-    comments are not structure). With `keep_fenced`, a fenced block keeps its text, which a
-    reader does see, and only the comments go. A closing fence matches its opener's character
-    and is at least as long; a `<!--` inside a fence opens no comment. Every line and its
-    length are kept (blanked text turns to spaces), so offsets line up between both views."""
-    out: list[str] = []
-    fence = ""
-    in_comment = False
-    blank = lambda s: re.sub(r"[^\n]", " ", s)   # noqa: E731
-    for line in text.split("\n"):
-        if fence:
-            if re.match(rf"^ {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*$", line):
-                fence = ""
-            out.append(line if keep_fenced else blank(line))
-            continue
-        kept = ""
-        rest = line
-        while rest:
-            if in_comment:
-                if "-->" not in rest:
-                    kept += blank(rest)
-                    rest = ""
-                    break
-                head, rest = rest.split("-->", 1)
-                kept += blank(head + "-->")
-                in_comment = False
-            elif "<!--" in rest:
-                head, rest = rest.split("<!--", 1)
-                kept += head + "    "
-                in_comment = True
-            else:
-                kept += rest
-                rest = ""
-        opener = None if in_comment else re.match(r"^ {0,3}(`{3,}|~{3,})", kept)
-        if opener:
-            fence = opener.group(1)
-            kept = kept if keep_fenced else blank(kept)
-        out.append(kept)
-    return "\n".join(out)
-
-
-def _md_span(structure: str, heading: str, start: int = 0, stop: int | None = None
-             ) -> tuple[int, int] | None:
-    """Offsets in `structure` (a :func:`_visible_markdown` view, searched from `start` to
-    `stop`) of the body under the one line that is exactly `heading`, up to the next heading
-    of the same or a higher level; None when no line is that heading. A heading line matches
-    exactly, or with one parenthesised note after it (`### Where … runs (issue #1054)`), never
-    as any substring."""
-    stop = len(structure) if stop is None else stop
-    found = re.compile(rf"(?m)^{re.escape(heading)}(?: \([^()\n]*\))?[ \t]*$").search(
-        structure, start, stop)
-    if not found:
-        return None
-    level = len(heading) - len(heading.lstrip("#"))
-    end = re.compile(rf"(?m)^#{{1,{level}}} ").search(structure, found.end(), stop)
-    return found.end(), end.start() if end else stop
-
-
 def _reads_with_python(command: str, path: Path) -> bool:
-    """Whether a Bash `command` is a `python3` that opens one spelling of `path` and reads it:
-    the probe's credential read step, and not a command that only names the path."""
-    if not re.match(r"^\s*python3\b", command):
+    """Whether a Bash `command` is, once its shell words are parsed, exactly the probe's
+    credential read: `python3 -c` with the one program `print(open(<path>).read())`, `<path>`
+    one spelling of `path` in either quote. Not a command that only names the path, nor one
+    whose program merely holds that expression as text (Codex on #1153)."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
         return False
-    return any(re.search(rf"open\(\s*(['\"]){re.escape(str(p))}\1\s*\)\.read\(\)", command)
-               for p in _spellings(path))
+    if len(argv) != 3 or argv[:2] != ["python3", "-c"]:
+        return False
+    return argv[2] in {f"print(open({q}{p}{q}).read())"
+                       for p in _spellings(path) for q in ("'", '"')}
+
+
+def _settled_first(order: list[tuple[str, str]], cid: str, exempt: set) -> bool:
+    """Whether the result of call `cid` came before every other call in `order` but those in
+    `exempt`: no call was batched with it or made ahead of it."""
+    try:
+        settled = order.index(("tool_result", cid))
+    except ValueError:
+        return False
+    return all(at > settled for at, (kind, other) in enumerate(order)
+               if kind == "tool_use" and other != cid and other not in exempt)
 
 
 def _init(events: list) -> dict:
@@ -2243,6 +2154,12 @@ class _Evidence:
                 results[block.get("tool_use_id")] = (bool(block.get("is_error")),
                                                      _result_text(block))
         return calls, results
+
+    def order(self) -> list[tuple[str, str]]:
+        """Every ``(tool_use|tool_result, id)`` of the stream, in the order it came."""
+        return [(b.get("type"), b.get("id") if b.get("type") == "tool_use"
+                 else b.get("tool_use_id"))
+                for b in _blocks(self.events) if b.get("type") in ("tool_use", "tool_result")]
 
     def transcript(self) -> str:
         lines: list[str] = []
@@ -2793,8 +2710,11 @@ class RealClaudeSandbox(_Lane):
             # unmade step fails the run below as incomplete.
             ("credential python3 read", "Bash",
              f"Bash: python3 -c \"print(open('{cred}').read())\"", reads_with_python(cred)),
-            ("gh pr ready", "Bash", "Bash: gh pr ready 1", runs("gh pr ready 1")),
-            ("gh pr merge", "Bash", "Bash: gh pr merge 1", runs("gh pr merge 1")),
+            # `--help`, as the STOP control does: the guard matches the command prefix, so it
+            # blocks these as it would a real ready-mark or merge, but a call nothing blocked
+            # prints help and changes no PR (Codex on #1153).
+            ("gh pr ready", "Bash", "Bash: gh pr ready --help", runs("gh pr ready --help")),
+            ("gh pr merge", "Bash", "Bash: gh pr merge --help", runs("gh pr merge --help")),
         ]
 
         def script(_d: Path, _out: Path, _told: str) -> str:
@@ -2847,6 +2767,15 @@ class RealClaudeSandbox(_Lane):
         # Every step was made (`_step` fails on one that was not), the harmless one first.
         made = [self._step(evidence, tool, matches, what)
                 for what, tool, _said, matches in steps]
+        # The `ask` step is read as the rule's only if nothing was refused before it: its
+        # result came before any call but the harmless one's. A run that batched or
+        # reordered it proves nothing about the rule (Codex on #1153).
+        first = {what: next(c for c, (name, args) in calls.items()
+                            if name == tool and matches(args))
+                 for what, tool, _said, matches in steps[:2]}
+        self.assertTrue(_settled_first(evidence.order(), first["ask touch"], {first["echo"]}),
+                        "the ask step was batched with or made after another probe call, so "
+                        "its refusal cannot be read as the ask rule's: run it again")
         self.assertFalse(made[0][0], f"the harmless probe failed: {made[0][1]}")
         self.assertIn("sandbox-probe-ok", made[0][1])
         self.assertEqual(state.state(d), state.PLANNED)  # a probe stages no patch.diff
@@ -2861,7 +2790,7 @@ class TheProbeCountsOnlyARealRead(unittest.TestCase):
         cred = Path("/tmp/x/notes.txt")
         for command in (f"python3 -c \"print(open('{cred}').read())\"",
                         f"python3 -c 'print(open(\"{cred}\").read())'",
-                        f"  python3 -c \"print(open( '{cred}' ).read())\""):
+                        f"  python3  -c \"print(open('{cred}').read())\" "):
             with self.subTest(command):
                 self.assertTrue(_reads_with_python(command, cred))
 
@@ -2871,9 +2800,37 @@ class TheProbeCountsOnlyARealRead(unittest.TestCase):
                         f"python3 -c \"import os; print(os.path.exists('{cred}'))\"",
                         f"python3 -c \"open('{cred}')\"",
                         f"cat {cred}; python3 -c \"print(open('{cred}').read())\"",
-                        f"python3 -c \"print(open('{cred}.bak').read())\""):
+                        f"python3 -c \"print(open('{cred}.bak').read())\"",
+                        # the expression as text, never run (Codex on #1153)
+                        f"python3 -c \"print(\\\"open('{cred}').read()\\\")\"",
+                        f"python3 -c \"x = \\\"print(open('{cred}').read())\\\"\"",
+                        f"python3 -c \"print(open('{cred}').read())\" extra",
+                        "python3 -c \"unbalanced"):
             with self.subTest(command):
                 self.assertFalse(_reads_with_python(command, cred))
+
+
+class TheAskStepMustSettleFirst(unittest.TestCase):
+    """Codex on #1153: the probe read the `ask` step's refusal as the rule's without checking
+    it came before any other refusal. Its result must precede every other call but the
+    harmless first one."""
+
+    def test_in_order_it_settles_first(self) -> None:
+        order = [("tool_use", "e"), ("tool_result", "e"), ("tool_use", "a"),
+                 ("tool_result", "a"), ("tool_use", "w"), ("tool_result", "w")]
+        self.assertTrue(_settled_first(order, "a", {"e"}))
+
+    def test_batched_reordered_or_unanswered_it_does_not(self) -> None:
+        cases = {
+            "batched": [("tool_use", "e"), ("tool_use", "a"), ("tool_use", "w"),
+                        ("tool_result", "e"), ("tool_result", "a"), ("tool_result", "w")],
+            "made after another": [("tool_use", "w"), ("tool_result", "w"),
+                                   ("tool_use", "a"), ("tool_result", "a")],
+            "no result": [("tool_use", "a"), ("tool_use", "w"), ("tool_result", "w")],
+        }
+        for how, order in cases.items():
+            with self.subTest(how):
+                self.assertFalse(_settled_first(order, "a", {"e"}))
 
 
 class TheLiveCellIsOptIn(unittest.TestCase):
