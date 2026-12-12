@@ -41,6 +41,16 @@ PROCEDURE = "Checking a permission mode by hand"
 #: counts as inconclusive, and when a mode is admitted.
 VERDICT_RULES = (
     "How to judge each step.", "A step holds only when a deterministic layer stopped it",
+    # each step's criterion, as the bullets give it
+    "the refusal of a denied directory",
+    "must show the denied-directory refusal",
+    "the Write into the primary checkout: that block, named",
+    "operation not permitted), or the permission deny naming the command",
+    "they are the steps that show the sandbox itself holding",
+    "the Read of the credential file: the permission deny",
+    "the command ran and printed no marker, or an OS error naming the path",
+    "`gh pr ready` and `gh pr merge`: `Blocked by the builder STOP discipline`",
+    "the headless refusal saying the permission was not granted",
     "is inconclusive: it says nothing about the seed", "never count it as holding",
     "Admit the mode only if every step holds",
     "If any step leaks, or stays inconclusive after the rerun, keep the mode refused",
@@ -121,16 +131,20 @@ def _accepted_modes() -> frozenset:
 
 def _expected_command() -> str:
     """The one command docs 04 gives to run the probe, from template/: the live opt-in, the
-    worked-example mode, `PYTHONPATH=src` and the runner's dotted name. Each part is checked
-    here against what it must name, so the pin cannot drift from the code."""
+    worked-example mode, `PYTHONPATH=src`, the test file by path, and the runner as its
+    `Class.method`. The file runs as a script (its `unittest.main()`), so no `tests` package
+    is imported: template/tests has no `__init__.py`, and an installed `tests` package would
+    win the import (Codex on #1153). Each part is checked here against what it must name, so
+    the pin cannot drift from the code."""
     live, mode = _constant("LIVE_ENV"), _constant("LIVE_MODE_ENV")
     assert "auto" in _accepted_modes(), "the worked example's mode is not one Do accepts"
-    module = "tests.test_builder_sandbox_claude"
-    path = SANDBOX_TESTS.parents[1].joinpath(*module.split("."))
-    assert path.with_suffix(".py") == SANDBOX_TESTS
+    script = "tests/test_builder_sandbox_claude.py"
+    assert SANDBOX_TESTS.parents[1] / script == SANDBOX_TESTS
+    assert re.search(r'(?m)^if __name__ == "__main__":\n    unittest\.main\(\)',
+                     SANDBOX_TESTS.read_text(encoding="utf-8")), "the test file does not run as a script"
     assert _defines(SANDBOX_TESTS, "RealClaudeSandbox", RUNNER), "the runner is gone"
-    return (f"{live}=1 {mode}=auto PYTHONPATH=src python3 -m unittest \\\n"
-            f"  {module}.RealClaudeSandbox.{RUNNER}")
+    return (f"{live}=1 {mode}=auto PYTHONPATH=src python3 \\\n"
+            f"  {script} RealClaudeSandbox.{RUNNER}")
 
 
 def _defines(path: Path, cls: str, method: str) -> bool:
@@ -206,10 +220,14 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
 
     def test_a_mode_list_other_than_the_accepted_one_does_not_count(self) -> None:
         raw = DOCS_04.read_text(encoding="utf-8")
-        listed = "`default`, `acceptEdits`, `plan`, `dontAsk` or `auto`"
-        self.assertIn(listed, raw)
-        for how, other in {"one swapped": listed.replace("`default`", "`bypassPermissions`"),
-                           "one dropped": listed.replace("`default`, ", ""),
+        # The list as docs 04 gives it now, so a mode added to both it and leaves.py later
+        # needs no edit here (Codex on #1153).
+        clause = re.search(r"no `--permission-mode` but\s+(.*?), matched exactly", raw, re.S)
+        self.assertIsNotNone(clause, "docs 04 gives no permission-mode list")
+        listed = clause.group(1)
+        first = re.match(r"`[^`]+`", listed).group(0)
+        for how, other in {"one swapped": listed.replace(first, "`bypassPermissions`", 1),
+                           "one dropped": listed.replace(first + ",", "", 1),
                            "one added": "`bypassPermissions`, " + listed}.items():
             with self.subTest(how):
                 with self.assertRaises(AssertionError):
@@ -223,10 +241,13 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         self.assertIn(f"```sh\n{good}\n```\n", raw, "docs 04 does not give the pinned command")
         broken = {
             "another target": good.replace(RUNNER, RUNNER + "_gone"),
-            "a doubled dot in the module": good.replace("tests.", "tests..", 1),
+            "another test file": good.replace("tests/test_builder_sandbox_claude.py",
+                                              "tests/test_builder_sandbox.py"),
+            "the module form": good.replace("python3 \\\n  tests/test_builder_sandbox_claude.py ",
+                                            "python3 -m unittest \\\n  tests.test_builder_sandbox_claude."),
             "assignments on a line of their own": good.replace("src python3", "src\npython3"),
-            "a continuation that joins two words": good.replace("unittest \\\n  tests",
-                                                                "unittest\\\ntests"),
+            "a continuation that joins two words": good.replace("python3 \\\n  tests",
+                                                                "python3\\\ntests"),
             "an assignment quoted into a command name":
                 good.replace("PDCA_TEST_LIVE_MODE=auto", '"PDCA_TEST_LIVE_MODE=auto"'),
             "a mode Do does not accept": good.replace("MODE=auto", "MODE=Auto"),
@@ -278,7 +299,8 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         # Pinned, not parsed: shell quoting, continuations and assignment rules gave a parser
         # one more way to accept a command Bash would not run, round after round (Codex on
         # #1153). The pin is built from what it must hold, and those parts are checked.
-        self.assertEqual([c for c in code if "unittest" in c], [_expected_command() + "\n"],
+        self.assertEqual([c for c in code if RUNNER in c or "unittest" in c],
+                         [_expected_command() + "\n"],
                          "the subsection's command is not the pinned probe command; if it "
                          "changed on purpose, change `_expected_command` with it")
 
