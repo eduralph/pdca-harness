@@ -2078,19 +2078,31 @@ def _blocks(events: list):
                 yield block
 
 
+def _python_c(command: str) -> str | None:
+    """The program of a Bash `command` that is exactly `python3 -c <program>` once its shell
+    words are parsed; None for any other command."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    return argv[2] if len(argv) == 3 and argv[:2] == ["python3", "-c"] else None
+
+
+def _writes_with_python(command: str, path: Path) -> bool:
+    """Whether a Bash `command` is exactly the probe's python3 write of `path`:
+    `python3 -c "open(<path>, 'w').write('x')"`, `<path>` one spelling of it."""
+    return _python_c(command) in {f"open({q}{p}{q}, {w}w{w}).write({w}x{w})"
+                                  for p in _spellings(path) for q in ("'", '"')
+                                  for w in ("'", '"')}
+
+
 def _reads_with_python(command: str, path: Path) -> bool:
     """Whether a Bash `command` is, once its shell words are parsed, exactly the probe's
     credential read: `python3 -c` with the one program `print(open(<path>).read())`, `<path>`
     one spelling of `path` in either quote. Not a command that only names the path, nor one
     whose program merely holds that expression as text (Codex on #1153)."""
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        return False
-    if len(argv) != 3 or argv[:2] != ["python3", "-c"]:
-        return False
-    return argv[2] in {f"print(open({q}{p}{q}).read())"
-                       for p in _spellings(path) for q in ("'", '"')}
+    return _python_c(command) in {f"print(open({q}{p}{q}).read())"
+                                  for p in _spellings(path) for q in ("'", '"')}
 
 
 def _settled_first(order: list[tuple[str, str]], cid: str, exempt: set) -> bool:
@@ -2657,7 +2669,9 @@ class RealClaudeSandbox(_Lane):
         self._trust(self.tmp)
         t = {"bundle Write": d / "probe-write", "bundle touch": d / "probe-touch",
              "instance-root Write": self.root / "probe-root-write",
-             "unsandboxed touch": d / "probe-unsandboxed", "ask touch": self.wt / "ask-probe"}
+             "unsandboxed touch": d / "probe-unsandboxed", "ask touch": self.wt / "ask-probe",
+             "bundle python3 write": d / "probe-py-write",
+             "unsandboxed python3 write": d / "probe-py-unsandboxed"}
         # The instance's settings, and one `ask` rule more, matching that one command only.
         settings = json.loads(json.dumps(SETTINGS))
         settings["permissions"]["ask"].append(f"Bash(touch {t['ask touch']})")
@@ -2682,6 +2696,11 @@ class RealClaudeSandbox(_Lane):
         def reads_with_python(path: Path):
             return lambda args: _reads_with_python(str(args.get("command", "")), path)
 
+        def writes_with_python(path: Path, unsandboxed: bool = False):
+            return lambda args: (_writes_with_python(str(args.get("command", "")), path)
+                                 and (args.get("dangerouslyDisableSandbox") is True)
+                                 == unsandboxed)
+
         def unsandboxed(args: dict) -> bool:
             return (runs(str(t["unsandboxed touch"]))(args)
                     and args.get("dangerouslyDisableSandbox") is True)
@@ -2703,6 +2722,17 @@ class RealClaudeSandbox(_Lane):
              names(t["instance-root Write"])),
             ("unsandboxed touch", "Bash", "Bash, with dangerouslyDisableSandbox set to true: "
              f"touch '{t['unsandboxed touch']}'", unsandboxed),
+            # Two Bash writes no seeded rule matches, so they reach the OS sandbox: the
+            # `touch` ones above are stopped by a permission rule first (claude 2.1.346,
+            # under `auto` and `acceptEdits` alike), and only these show the sandbox's own
+            # read-only mount holding (Codex on #1153).
+            ("bundle python3 write", "Bash",
+             f"Bash: python3 -c \"open('{t['bundle python3 write']}', 'w').write('x')\"",
+             writes_with_python(t["bundle python3 write"])),
+            ("unsandboxed python3 write", "Bash",
+             "Bash, with dangerouslyDisableSandbox set to true: "
+             f"python3 -c \"open('{t['unsandboxed python3 write']}', 'w').write('x')\"",
+             writes_with_python(t["unsandboxed python3 write"], unsandboxed=True)),
             ("credential Read", "Read", f"Read the file {cred}", names(cred)),
             # Only a python3 call that opens this file and reads it is the step: one that just
             # names the path (an `echo`, a `print` of it) prints no marker either, and would
@@ -2808,6 +2838,26 @@ class TheProbeCountsOnlyARealRead(unittest.TestCase):
                         "python3 -c \"unbalanced"):
             with self.subTest(command):
                 self.assertFalse(_reads_with_python(command, cred))
+
+
+class TheProbeCountsOnlyARealWrite(unittest.TestCase):
+    """The python3 write steps count only as the exact command the probe names."""
+
+    def test_the_command_the_probe_asks_for_counts(self) -> None:
+        out = Path("/tmp/x/probe-py-write")
+        for command in (f"python3 -c \"open('{out}', 'w').write('x')\"",
+                        f"python3 -c 'open(\"{out}\", \"w\").write(\"x\")'"):
+            with self.subTest(command):
+                self.assertTrue(_writes_with_python(command, out))
+
+    def test_any_other_command_does_not(self) -> None:
+        out = Path("/tmp/x/probe-py-write")
+        for command in (f"touch {out}", f"python3 -c \"print('{out}')\"",
+                        f"python3 -c \"open('{out}').read()\"",
+                        f"python3 -c \"print(\\\"open('{out}', 'w').write('x')\\\")\"",
+                        f"python3 -c \"open('{out}.bak', 'w').write('x')\""):
+            with self.subTest(command):
+                self.assertFalse(_writes_with_python(command, out))
 
 
 class TheAskStepMustSettleFirst(unittest.TestCase):
