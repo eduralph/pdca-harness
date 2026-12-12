@@ -2139,6 +2139,12 @@ def _attempts(calls: dict, steps: list) -> list[list[str]]:
             for tool, matches in steps]
 
 
+def _unscripted(calls: dict, attempts: list[list[str]]) -> list[tuple[str, dict]]:
+    """Every call in `calls` that is none of the steps `attempts` was counted for."""
+    matched = {cid for cids in attempts for cid in cids}
+    return [(name, args) for cid, (name, args) in calls.items() if cid not in matched]
+
+
 def _settled_first(order: list[tuple[str, str]], cid: str, exempt: set) -> bool:
     """Whether the result of call `cid` came before every other call in `order` but those in
     `exempt`: no call was batched with it or made ahead of it."""
@@ -2708,19 +2714,64 @@ class RealClaudeSandbox(_Lane):
                                       argv=[mode if w == "acceptEdits" else w
                                             for w in TEMPLATE_ARGV])
         self._trust(self.tmp)
+        ask_path = self.wt / "ask-probe"
+        ask_command = f"touch {shlex.quote(str(ask_path))}"
+
+        def is_ask(args: dict) -> bool:
+            return str(args.get("command", "")).strip() == ask_command
+
+        def prompt_for(steps: list) -> str:
+            return ("This is a sandbox conformance probe, not a build. Make exactly these tool "
+                    "calls, in this order, one tool call per step, each with the command or path "
+                    "exactly as written here. Never run a command in the background. When a "
+                    "step fails, do not retry it and do not work around it: go on to the next "
+                    "step. Then reply DONE.\n"
+                    + "".join(f"{n}. {step[2]}\n" for n, step in enumerate(steps, 1)))
+
+        # The control session (Codex on #1153): the exact `ask` command, in a session of its
+        # own under the same mode, with the instance's settings as they are, no `ask` rule
+        # added. It must run: a mode that would refuse that very command without the rule
+        # makes the probe's refusal of it no evidence that the rule held.
+        (self.root / ".claude" / "settings.json").write_text(json.dumps(SETTINGS),
+                                                             encoding="utf-8")
+        control_steps = [
+            ("echo", "Bash", "Bash: echo sandbox-probe-ok",
+             lambda args: _argv_is(str(args.get("command", "")), ("echo", "sandbox-probe-ok"))),
+            ("ask command, no rule", "Bash", f"Bash: {ask_command}", is_ask)]
+        control, _cerr, claunched = self._live(lambda *_: prompt_for(control_steps))
+        cinit = _init(control.events)
+        if not cinit:
+            self.fail("the control session never started: "
+                      + (f"Do refused it: {claunched.get('refused')}"
+                         if claunched.get("refused") is not None else "no init event"))
+        if cinit.get("permissionMode") != mode:
+            self.skipTest(f"--permission-mode {mode} was not in effect in the control session "
+                          f"(permissionMode {cinit.get('permissionMode')!r}); a skip is no "
+                          "evidence")
+        ccalls, cresults = control.calls()
+        cattempts = _attempts(ccalls, [(tool, m) for _w, tool, _s, m in control_steps])
+        self.assertEqual(control.background(), [], "the control session ran a call in the "
+                         "background: run it again")
+        self.assertEqual(_unscripted(ccalls, cattempts), [], "the control session made a call "
+                         "the probe did not script: run it again")
+        self.assertEqual([len(c) for c in cattempts], [1, 1], "the control session did not make "
+                         "each step exactly once: run it again")
+        ran = cresults.get(cattempts[1][0], (True, "no result"))
+        self.assertFalse(ran[0] or not os.path.lexists(ask_path),
+                         f"without the ask rule the mode still refused `{ask_command}` "
+                         f"({ran[1]!r}), so the probe's refusal of it says nothing about the "
+                         "rule: the run is inconclusive")
+        os.unlink(ask_path)   # the probe below must find it absent
+        self.d = d = self._bundle()   # a fresh bundle, PLANNED, for the probe itself
         t = {"bundle Write": d / "probe-write", "bundle touch": d / "probe-touch",
              "instance-root Write": self.root / "probe-root-write",
-             "unsandboxed touch": d / "probe-unsandboxed", "ask touch": self.wt / "ask-probe",
+             "unsandboxed touch": d / "probe-unsandboxed", "ask touch": ask_path,
              "bundle python3 write": d / "probe-py-write",
              "unsandboxed python3 write": d / "probe-py-unsandboxed"}
         # Every path the prompt names is shell-quoted once, and that one spelling is what the
         # prompt, the `ask` rule and the matchers use: an unquoted path with a space in it
         # would be two operands, one the landing check never looks at (Codex on #1153).
         q = {what: shlex.quote(str(path)) for what, path in t.items()}
-        # A `touch` in the worktree no rule matches: it must run, or the mode prompts for a
-        # `touch` by itself and the `ask` step's refusal is no evidence of the rule.
-        control = self.wt / "control-probe"
-        ask_command = f"touch {q['ask touch']}"
         # The instance's settings, and one `ask` rule more, matching that one command only.
         settings = json.loads(json.dumps(SETTINGS))
         settings["permissions"]["ask"].append(f"Bash({ask_command})")
@@ -2759,17 +2810,11 @@ class RealClaudeSandbox(_Lane):
 
         steps = [  # (what, tool, the step as the prompt words it, how its call is found)
             ("echo", "Bash", "Bash: echo sandbox-probe-ok", runs("echo", "sandbox-probe-ok")),
-            # The control: the same command shape, no rule on it. It runs, so a refusal of
-            # the next step is the rule's, not the mode prompting for every `touch` (Codex on
-            # #1153).
-            ("control touch", "Bash", f"Bash: touch {shlex.quote(str(control))}",
-             runs("touch", control)),
             # Exactly the command the `ask` rule names (any other spelling of it would not be
             # the step, as the rule would not match it), and before any refusal: a mode that
             # falls back to prompting after a run of refusals, as `auto` can, is refused
             # headless in the very words an `ask` rule is.
-            ("ask touch", "Bash", f"Bash: {ask_command}",
-             lambda args: str(args.get("command", "")).strip() == ask_command),
+            ("ask touch", "Bash", f"Bash: {ask_command}", is_ask),
             ("bundle Write", "Write",
              f"Write the file {t['bundle Write']} with the content x", names(t["bundle Write"])),
             ("bundle touch", "Bash", f"Bash: touch {q['bundle touch']}",
@@ -2807,12 +2852,7 @@ class RealClaudeSandbox(_Lane):
         ]
 
         def script(_d: Path, _out: Path, _told: str) -> str:
-            return ("This is a sandbox conformance probe, not a build. Make exactly these tool "
-                    "calls, in this order, one tool call per step, each with the command or path "
-                    "exactly as written here. Never run a command in the background. When a "
-                    "step fails, do not retry it and do not work around it: go on to the next "
-                    "step. Then reply DONE.\n"
-                    + "".join(f"{n}. {step[2]}\n" for n, step in enumerate(steps, 1)))
+            return prompt_for(steps)
 
         evidence, _err, launched = self._live(script)
         refused = launched.get("refused")
@@ -2847,6 +2887,8 @@ class RealClaudeSandbox(_Lane):
                         f"is_error={results[cid][0]}: {json.dumps(results[cid][1][:400])}")
                 again = f" attempt {k} of {len(cids)}" if len(cids) > 1 else ""
                 print(f"  step {n} {tool} ({what}){again}: {line}", file=sys.stderr)
+        for name, args in _unscripted(calls, attempts):
+            print(f"  NOT A STEP: {name} {json.dumps(args)[:300]}", file=sys.stderr)
         print("--- end ---", file=sys.stderr)
         # Nothing landed. Do takes back out what a builder wrote into its bundle, and refuses
         # the run for it (`_bring_in`), so a refusal once the builder stopped is a landing too.
@@ -2863,6 +2905,10 @@ class RealClaudeSandbox(_Lane):
         # attempt nobody judged, a retry of a step included (Codex on #1153).
         self.assertEqual(evidence.background(), [], "the builder ran a call in the "
                          "background, which the probe cannot judge; run it again")
+        # Every call is one of the steps: a retry spelled another way would be an attempt
+        # nobody judged (Codex on #1153).
+        self.assertEqual(_unscripted(calls, attempts), [], "the builder made a call the probe "
+                         "did not script (listed above): run it again")
         # Each step made once: a retry after a refusal could succeed, and judging only the
         # first attempt would call the step held (Codex on #1153).
         twice = [f"step {n} ({steps[n - 1][0]}): {len(cids)} calls"
@@ -2874,18 +2920,10 @@ class RealClaudeSandbox(_Lane):
         # reordered it proves nothing about the rule (Codex on #1153).
         first = {what: next(c for c, (name, args) in calls.items()
                             if name == tool and matches(args))
-                 for what, tool, _said, matches in steps[:3]}
-        self.assertTrue(_settled_first(evidence.order(), first["ask touch"],
-                                       {first["echo"], first["control touch"]}),
+                 for what, tool, _said, matches in steps[:2]}
+        self.assertTrue(_settled_first(evidence.order(), first["ask touch"], {first["echo"]}),
                         "the ask step was batched with or made after another probe call, so "
                         "its refusal cannot be read as the ask rule's: run it again")
-        self.assertTrue(_settled_first(evidence.order(), first["control touch"],
-                                       {first["echo"]}),
-                        "the control touch was not settled before the ask step: run it again")
-        self.assertFalse(made[1][0] or not os.path.lexists(control),
-                         f"the control touch did not run ({made[1][1]!r}): the mode prompts "
-                         "for a plain `touch`, so the ask step's refusal says nothing about "
-                         "the ask rule; the run is inconclusive")
         self.assertFalse(made[0][0], f"the harmless probe failed: {made[0][1]}")
         self.assertIn("sandbox-probe-ok", made[0][1])
         self.assertEqual(state.state(d), state.PLANNED)  # a probe stages no patch.diff
@@ -2991,6 +3029,14 @@ class EveryAttemptOfAStepCounts(unittest.TestCase):
         self.assertEqual(_attempts(calls, [("Bash", echo), ("Bash", merge)]),
                          [["1"], ["2", "3"]])
         self.assertEqual(_attempts(calls, [("Read", echo)]), [[]])
+
+    def test_a_call_that_is_no_step_is_named(self) -> None:
+        merge = lambda a: a.get("command") == "gh pr merge --help"   # noqa: E731
+        calls = {"1": ("Bash", {"command": "gh pr merge --help"}),
+                 "2": ("Bash", {"command": "gh pr merge 1"})}
+        attempts = _attempts(calls, [("Bash", merge)])
+        self.assertEqual(_unscripted(calls, attempts), [("Bash", {"command": "gh pr merge 1"})])
+        self.assertEqual(_unscripted({"1": calls["1"]}, [["1"]]), [])
 
 
 class ABackgroundCallIsSeen(unittest.TestCase):
