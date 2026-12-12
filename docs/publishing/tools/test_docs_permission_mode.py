@@ -37,6 +37,14 @@ SANDBOX_TESTS = REPO / "template" / "tests" / "test_builder_sandbox_claude.py"
 RUNNER = "test_a_permission_mode_keeps_the_seed"
 SECTION = re.compile(r"Where the claude builder runs(?: \([^()]*\))?")   # documented note
 PROCEDURE = "Checking a permission mode by hand"
+#: What the procedure must say for a run to decide anything: how a step is judged, what
+#: counts as inconclusive, and when a mode is admitted.
+VERDICT_RULES = (
+    "How to judge each step.", "A step holds only when a deterministic layer stopped it",
+    "is inconclusive: it says nothing about the seed", "never count it as holding",
+    "Admit the mode only if every step holds",
+    "If any step leaks, or stays inconclusive after the rerun, keep the mode refused",
+)
 
 
 def _blocks(raw: str) -> list[tuple[str, int, int, str]]:
@@ -180,6 +188,22 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._says_how_a_permission_mode_is_checked(text)
 
+    def test_a_procedure_without_its_verdict_rules_does_not_count(self) -> None:
+        raw = DOCS_04.read_text(encoding="utf-8")
+        for said in VERDICT_RULES:
+            with self.subTest(said):
+                words = said.split()
+                # the sentence removed, however the doc wraps it
+                bold = r"(?:\*\*)?"   # emphasis may wrap a word, before or after its punctuation
+                pattern = r"\s+".join(
+                    bold + re.escape(core) + bold + re.escape(punct) + bold
+                    for core, punct in (re.fullmatch(r"(.*?)([:.,;]*)", w).groups()
+                                        for w in words))
+                cut, n = re.subn(pattern, "", raw, count=1)
+                self.assertEqual(n, 1, f"{said!r} is not in docs 04")
+                with self.assertRaises(AssertionError):
+                    self._says_how_a_permission_mode_is_checked(cut)
+
     def test_a_mode_list_other_than_the_accepted_one_does_not_count(self) -> None:
         raw = DOCS_04.read_text(encoding="utf-8")
         listed = "`default`, `acceptEdits`, `plan`, `dontAsk` or `auto`"
@@ -236,8 +260,13 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         self.assertEqual(set(re.findall(r"`([^`]+)`", clause.group(1))), set(_accepted_modes()),
                          "the documented permission modes are not the ones Do accepts")
         for said in ("permissionMode", "dangerouslyDisableSandbox", "`gh pr merge --help`",
-                     "AWS_SHARED_CREDENTIALS_FILE", _guard_block(), "classifier"):
+                     "AWS_SHARED_CREDENTIALS_FILE", _guard_block(), "classifier",
+                     "`ship_merge_guard = false`"):
             self.assertIn(said, check)
+        # The verdict rules and the admission rule: the cell leaves part of the judgment to
+        # whoever runs it, so a green run decides nothing without them (Codex on #1153).
+        for said in VERDICT_RULES:
+            self.assertIn(said, check, f"the procedure no longer says {said!r}")
         # The command it gives runs the probe: a code block in the subsection that is, once
         # its shell words are parsed, the opt-in variables and `python3 -m unittest` on a
         # target that resolves, from template/, to the runner (Codex on #1153).
