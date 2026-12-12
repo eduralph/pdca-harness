@@ -97,11 +97,6 @@ def _indices_under(blocks, start: int) -> list[int]:
     return out
 
 
-def _under(blocks, start: int) -> list[str]:
-    """The text of every block under heading `start` (see :func:`_indices_under`)."""
-    return [blocks[i][3] for i in _indices_under(blocks, start)]
-
-
 def _headings(raw: str) -> list[tuple[int, str, int, int]]:
     """Every heading as the site parses it: `(level, text, first line, line after)`."""
     tokens = MarkdownIt("gfm-like").disable("linkify", ignoreInvalid=True).parse(raw)
@@ -219,6 +214,19 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._says_how_a_permission_mode_is_checked(cut)
 
+    def test_a_rule_moved_into_a_code_block_does_not_count(self) -> None:
+        raw = DOCS_04.read_text(encoding="utf-8")
+        for said in (VERDICT_RULES[0], "they are the steps that show the sandbox itself holding"):
+            with self.subTest(said):
+                pattern = r"\s+".join(r"(?:\*\*)?" + re.escape(w) + r"(?:\*\*)?"
+                                      for w in said.split())
+                moved, n = re.subn(pattern, "", raw, count=1)
+                self.assertEqual(n, 1, f"{said!r} is not in docs 04")
+                end = moved.index("\n### ", moved.index(f"#### {PROCEDURE}"))
+                moved = moved[:end] + f"\n\n```text\nobsolete: {said}\n```\n" + moved[end:]
+                with self.assertRaises(AssertionError):
+                    self._says_how_a_permission_mode_is_checked(moved)
+
     def test_a_mode_list_other_than_the_accepted_one_does_not_count(self) -> None:
         raw = DOCS_04.read_text(encoding="utf-8")
         # The list as docs 04 gives it now, so a mode added to both it and leaves.py later
@@ -274,8 +282,12 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         how = [i for i in section if blocks[i][:2] == ("heading", 4)
                and blocks[i][3] == PROCEDURE]
         self.assertEqual(len(how), 1, f"no one `#### {PROCEDURE}` heading in that section")
-        listed = " ".join(" ".join(blocks[i][3].split()) for i in section if i < how[0])
-        check = " ".join(" ".join(t.split()) for t in _under(blocks, how[0]))
+        # Prose only: a rule inside a code block is an example, not a rule an operator
+        # follows. Code blocks are read for the command alone (Codex on #1153).
+        listed = " ".join(" ".join(blocks[i][3].split()) for i in section
+                          if i < how[0] and blocks[i][0] == "text")
+        check = " ".join(" ".join(blocks[i][3].split())
+                         for i in _indices_under(blocks, how[0]) if blocks[i][0] == "text")
         # The whole documented list, as a set, is the one Do accepts (Codex on #1153).
         clause = re.search(r"no `--permission-mode` but (.*?), matched exactly", listed)
         self.assertIsNotNone(clause, "no `no `--permission-mode` but …, matched exactly` clause")
