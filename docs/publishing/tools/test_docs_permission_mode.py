@@ -5,10 +5,12 @@ docs/04-do.md, section "Where the claude builder runs", must list the accepted
 "Checking a permission mode by hand" subsection that names the live probe runner and what
 it checks. The runner it names must exist in template/tests/test_builder_sandbox_claude.py.
 
-It lives here, not in the template's suite, because docs/ is not rendered into an instance:
-render-check runs the template's tests in a rendered instance, where a docs check can only
-skip. This one reads the source checkout, fails when the file is missing, and runs in the
-docs-check workflow (Codex on #1153).
+It lives here, beside the renderer whose parser it uses, and not in the template's suite or
+the root suite. docs/ is not rendered into an instance, so in the template's suite (which
+render-check runs in a rendered instance) a docs check can only skip. And the root suite
+runs without third-party packages, while this check needs markdown-it-py. It reads the
+source checkout, fails when the file is missing, and docs-check runs it by name, after
+installing markdown-it-py (Codex on #1153).
 
 Only what a reader sees counts. The document is parsed with the docs site's own Markdown
 parser (markdown-it-py, `gfm-like`, as docs/publishing/tools/render_site.py does), so a
@@ -17,7 +19,7 @@ heading is one, and comment text is not read (AGENTS.md "Hand-written Markdown p
 a hand-written scanner kept missing CommonMark cases).
 
 Needs markdown-it-py (docs-check installs it); no network.
-Run with: python -m unittest tests.test_docs_permission_mode
+Run with: python3 docs/publishing/tools/test_docs_permission_mode.py -v
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from pathlib import Path
 
 from markdown_it import MarkdownIt
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[3]
 DOCS_04 = REPO / "docs" / "04-do.md"
 SANDBOX_TESTS = REPO / "template" / "tests" / "test_builder_sandbox_claude.py"
 RUNNER = "test_a_permission_mode_keeps_the_seed"
