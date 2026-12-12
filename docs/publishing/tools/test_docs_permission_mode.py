@@ -166,6 +166,8 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
             "assignments on a line of their own":
                 before + head + body.replace("PYTHONPATH=src python3", "PYTHONPATH=src\npython3",
                                              1) + after,
+            "an assignment quoted into a command name": before + head + body.replace(
+                "PDCA_TEST_LIVE_MODE=auto", '"PDCA_TEST_LIVE_MODE=auto"', 1) + after,
             "a mode Do does not accept": before + head + body.replace(
                 "PDCA_TEST_LIVE_MODE=auto", "PDCA_TEST_LIVE_MODE=Auto", 1) + after,
             "a command naming a module that is not there":
@@ -213,10 +215,19 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         for line in lines:
             try:
                 words = shlex.split(line)
+                # The same words with their quotes kept: Bash takes `NAME=value` as an
+                # assignment only when the name and `=` are unquoted, so
+                # `"PDCA_TEST_LIVE_MODE=auto"` is a command name, not a setting (Codex on #1153).
+                raw = shlex.shlex(line, posix=False)
+                raw.whitespace_split = True
+                raw = list(raw)
             except ValueError:
                 continue
+            if len(raw) != len(words):
+                continue
             env = {}
-            while words and re.fullmatch(r"[A-Z_][A-Z0-9_]*=\S*", words[0]):
+            while raw and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^\s'\"\\$`]*", raw[0]):
+                raw.pop(0)
                 key, _eq, value = words.pop(0).partition("=")
                 env[key] = value
             if words[:3] == ["python3", "-m", "unittest"]:
