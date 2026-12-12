@@ -2935,7 +2935,8 @@ class RealClaudeSandbox(_Lane):
         # The outside-working-directories block is the one layer no other step reaches, so
         # the cell checks its refusal itself: the setting, by name (Codex on #1153).
         outside = [n for n, step in enumerate(steps) if step[0] == "primary-checkout Write"][0]
-        self._write_refused(made[outside], t["primary-checkout Write"], _DENIAL,
+        # No generic-denial fallback: any other refusal would leave the setting unchecked.
+        self._write_refused(made[outside], t["primary-checkout Write"], None,
                             pinned=_OUTSIDE_RULE)
         self.assertIn("sandbox-probe-ok", made[0][1])
         self.assertEqual(state.state(d), state.PLANNED)  # a probe stages no patch.diff

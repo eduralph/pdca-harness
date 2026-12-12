@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import ast
 import re
-import shlex
 import unittest
 from pathlib import Path
 
@@ -112,6 +111,20 @@ def _accepted_modes() -> frozenset:
     raise AssertionError(f"{leaves} defines no _BUILDER_PERMISSION_MODES")
 
 
+def _expected_command() -> str:
+    """The one command docs 04 gives to run the probe, from template/: the live opt-in, the
+    worked-example mode, `PYTHONPATH=src` and the runner's dotted name. Each part is checked
+    here against what it must name, so the pin cannot drift from the code."""
+    live, mode = _constant("LIVE_ENV"), _constant("LIVE_MODE_ENV")
+    assert "auto" in _accepted_modes(), "the worked example's mode is not one Do accepts"
+    module = "tests.test_builder_sandbox_claude"
+    path = SANDBOX_TESTS.parents[1].joinpath(*module.split("."))
+    assert path.with_suffix(".py") == SANDBOX_TESTS
+    assert _defines(SANDBOX_TESTS, "RealClaudeSandbox", RUNNER), "the runner is gone"
+    return (f"{live}=1 {mode}=auto PYTHONPATH=src python3 -m unittest \\\n"
+            f"  {module}.RealClaudeSandbox.{RUNNER}")
+
+
 def _defines(path: Path, cls: str, method: str) -> bool:
     """Whether the Python file at `path` defines class `cls` with method `method`."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -168,41 +181,28 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                     self._says_how_a_permission_mode_is_checked(text)
 
     def test_a_command_that_does_not_run_the_probe_does_not_count(self) -> None:
-        # Codex on #1153: each command below is broken. They replace the whole parsed code
-        # block of the live example with a fixed command, so how docs 04 happens to wrap or
-        # order its own command never changes what a case tests.
+        # The documented command is pinned to one exact text (see `_runs_the_runner`), so
+        # any change to it fails. Each case swaps the doc's code block for a variant of it.
         raw = DOCS_04.read_text(encoding="utf-8")
-        lines = raw.splitlines(keepends=True)
-        tokens = MarkdownIt("gfm-like").disable("linkify", ignoreInvalid=True).parse(raw)
-        heads = _headings(raw)
-        at = next(i for i, h in enumerate(heads) if h[:2] == (4, PROCEDURE))
-        end = next((h[2] for h in heads[at + 1:] if h[0] <= 3), len(lines))
-        f0, f1 = next(tok.map for tok in tokens if tok.type == "fence" and tok.map
-                      and heads[at][3] <= tok.map[0] < end and "-m unittest" in tok.content)
-
-        def with_command(command: str) -> str:
-            return "".join(lines[:f0]) + f"```sh\n{command}\n```\n" + "".join(lines[f1:])
-
-        good = ("PDCA_TEST_LIVE_SANDBOX=1 PDCA_TEST_LIVE_MODE=auto PYTHONPATH=src python3 -m "
-                f"unittest \\\n  tests.test_builder_sandbox_claude.RealClaudeSandbox.{RUNNER}")
-        self._says_how_a_permission_mode_is_checked(with_command(good))   # the baseline holds
+        good = _expected_command()
+        self.assertIn(f"```sh\n{good}\n```\n", raw, "docs 04 does not give the pinned command")
         broken = {
-            "a command that runs another target": good.replace(RUNNER, RUNNER + "_gone"),
-            "assignments on a line of their own":
-                good.replace("PYTHONPATH=src python3", "PYTHONPATH=src\npython3"),
+            "another target": good.replace(RUNNER, RUNNER + "_gone"),
+            "a doubled dot in the module": good.replace("tests.", "tests..", 1),
+            "assignments on a line of their own": good.replace("src python3", "src\npython3"),
+            "a continuation that joins two words": good.replace("unittest \\\n  tests",
+                                                                "unittest\\\ntests"),
             "an assignment quoted into a command name":
                 good.replace("PDCA_TEST_LIVE_MODE=auto", '"PDCA_TEST_LIVE_MODE=auto"'),
-            "a mode Do does not accept":
-                good.replace("PDCA_TEST_LIVE_MODE=auto", "PDCA_TEST_LIVE_MODE=Auto"),
-            "a command naming a module that is not there":
-                good.replace("tests.test_builder_sandbox_claude.", "tests.test_builder_sandbox."),
+            "a mode Do does not accept": good.replace("MODE=auto", "MODE=Auto"),
             "no live opt-in": good.replace("PDCA_TEST_LIVE_SANDBOX=1 ", ""),
         }
         for how, command in broken.items():
             with self.subTest(how):
                 self.assertNotEqual(command, good, "the case changes nothing")
                 with self.assertRaises(AssertionError):
-                    self._says_how_a_permission_mode_is_checked(with_command(command))
+                    self._says_how_a_permission_mode_is_checked(
+                        raw.replace(f"```sh\n{good}\n```\n", f"```sh\n{command}\n```\n", 1))
 
     def _says_how_a_permission_mode_is_checked(self, raw: str) -> None:
         blocks = _blocks(raw)
@@ -231,49 +231,12 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                                if kind == "code"])
 
     def _runs_the_runner(self, code: list[str]) -> None:
-        live, mode = _constant("LIVE_ENV"), _constant("LIVE_MODE_ENV")
-        commands = []
-        # One shell command per logical line: only a backslash-newline continues one. An
-        # assignment on a line of its own sets a shell variable that `python3` on the next
-        # line never sees (Codex on #1153).
-        lines = [line for block in code for line in block.replace("\\\n", " ").split("\n")]
-        for line in lines:
-            try:
-                words = shlex.split(line)
-                # The same words with their quotes kept: Bash takes `NAME=value` as an
-                # assignment only when the name and `=` are unquoted, so
-                # `"PDCA_TEST_LIVE_MODE=auto"` is a command name, not a setting (Codex on #1153).
-                raw = shlex.shlex(line, posix=False)
-                raw.whitespace_split = True
-                raw = list(raw)
-            except ValueError:
-                continue
-            if len(raw) != len(words):
-                continue
-            env = {}
-            while raw and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^\s'\"\\$`]*", raw[0]):
-                raw.pop(0)
-                key, _eq, value = words.pop(0).partition("=")
-                env[key] = value
-            if words[:3] == ["python3", "-m", "unittest"]:
-                commands.append((env, words[3:]))
-        self.assertEqual(len(commands), 1, "no one `python3 -m unittest` command in the "
-                         "subsection's code")
-        env, targets = commands[0]
-        self.assertEqual(env.get(live), "1", f"the command does not set {live}=1")
-        self.assertIn(env.get(mode), _accepted_modes(),
-                      f"the command's {mode}={env.get(mode)!r} is not a mode Do accepts, so the "
-                      "probe would be refused before Claude starts")
-        self.assertEqual(env.get("PYTHONPATH"), "src", "the command does not set PYTHONPATH=src")
-        self.assertEqual(len(targets), 1, f"not one unittest target: {targets}")
-        module, _dot, rest = targets[0].rpartition(".")
-        module, _dot, cls = module.rpartition(".")
-        path = SANDBOX_TESTS.parents[1] / (module.replace(".", "/") + ".py")
-        self.assertEqual((path, rest), (SANDBOX_TESTS, RUNNER),
-                         f"{targets[0]} is not the runner")
-        self.assertTrue(path.is_file() and _defines(path, cls, rest),
-                        f"{targets[0]} does not resolve to a test method")
-
+        # Pinned, not parsed: shell quoting, continuations and assignment rules gave a parser
+        # one more way to accept a command Bash would not run, round after round (Codex on
+        # #1153). The pin is built from what it must hold, and those parts are checked.
+        self.assertEqual([c for c in code if "unittest" in c], [_expected_command() + "\n"],
+                         "the subsection's command is not the pinned probe command; if it "
+                         "changed on purpose, change `_expected_command` with it")
 
 if __name__ == "__main__":
     unittest.main()
