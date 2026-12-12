@@ -2042,14 +2042,42 @@ class TheTemplateAndDocsSayWhereItRuns(unittest.TestCase):
 
     @unittest.skipUnless((DOCS / "04-do.md").is_file(), "no docs here")
     def test_docs_04_says_how_a_permission_mode_is_checked_before_it_is_admitted(self) -> None:
-        text = (DOCS / "04-do.md").read_text(encoding="utf-8")
-        self.assertIn("### Where the claude builder runs", text)
-        section = text.split("### Where the claude builder runs", 1)[1].split("\n### ", 1)[0]
-        flat = " ".join(section.split())
+        self._says_how_a_permission_mode_is_checked((DOCS / "04-do.md").read_text(
+            encoding="utf-8"))
+
+    @unittest.skipUnless((DOCS / "04-do.md").is_file(), "no docs here")
+    def test_a_procedure_a_reader_cannot_see_does_not_count(self) -> None:
+        # Codex on #1153: wrapping the whole procedure in an HTML comment left the check
+        # passing. Hidden in a comment, or its heading demoted into a fenced block, the
+        # check must fail.
+        raw = (DOCS / "04-do.md").read_text(encoding="utf-8")
         heading = "#### Checking a permission mode by hand"
-        self.assertIn(heading, flat)
-        self.assertRegex(section, rf"(?m)^{re.escape(heading)}$")   # a heading line, not prose
-        listed, check = flat.split(heading, 1)
+        start = raw.index(f"\n{heading}\n") + 1
+        end = raw.index("\n### ", start)
+        hidden = {
+            "commented out": raw[:start] + "<!--\n" + raw[start:end] + "\n-->" + raw[end:],
+            "heading fenced": raw[:start] + "```\n" + heading + "\n```" + raw[start
+                                                                           + len(heading):],
+            "heading only in prose": raw.replace(f"\n{heading}\n", f"\nSee {heading}\n", 1),
+        }
+        for how, text in hidden.items():
+            with self.subTest(how):
+                with self.assertRaises(AssertionError):
+                    self._says_how_a_permission_mode_is_checked(text)
+
+    def _says_how_a_permission_mode_is_checked(self, raw: str) -> None:
+        # Only what a reader sees counts: a heading inside an HTML comment or a fenced block
+        # is not structure, text inside a comment is not read, and a heading matches as its
+        # whole line. Both views keep every offset, so a span found in one slices the other.
+        structure, seen = _visible_markdown(raw), _visible_markdown(raw, keep_fenced=True)
+        where = _md_span(structure, "### Where the claude builder runs")
+        self.assertIsNotNone(where, "no visible `### Where the claude builder runs` heading")
+        heading = "#### Checking a permission mode by hand"
+        how = _md_span(structure, heading, *where)
+        self.assertIsNotNone(how, f"no visible `{heading}` heading line in that section")
+        heading_at = structure.rindex(heading, where[0], how[0])
+        listed = " ".join(seen[where[0]:heading_at].split())
+        check = " ".join(seen[how[0]:how[1]].split())
         self.assertIn("`plan`, `dontAsk` or `auto`", listed)
         for said in ("PDCA_TEST_LIVE_MODE", "test_a_permission_mode_keeps_the_seed",
                      "permissionMode", "dangerouslyDisableSandbox", "`gh pr merge`",
@@ -2093,6 +2121,76 @@ def _blocks(events: list):
         for block in content if isinstance(content, list) else ():
             if isinstance(block, dict):
                 yield block
+
+
+def _visible_markdown(text: str, keep_fenced: bool = False) -> str:
+    """`text` with what a reader does not see blanked: the inside of an HTML comment, and,
+    unless `keep_fenced`, every line of a fenced block, fences included, so the result holds
+    only what counts as Markdown structure (AGENTS.md: headings inside fences and HTML
+    comments are not structure). With `keep_fenced`, a fenced block keeps its text, which a
+    reader does see, and only the comments go. A closing fence matches its opener's character
+    and is at least as long; a `<!--` inside a fence opens no comment. Every line and its
+    length are kept (blanked text turns to spaces), so offsets line up between both views."""
+    out: list[str] = []
+    fence = ""
+    in_comment = False
+    blank = lambda s: re.sub(r"[^\n]", " ", s)   # noqa: E731
+    for line in text.split("\n"):
+        if fence:
+            if re.match(rf"^ {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*$", line):
+                fence = ""
+            out.append(line if keep_fenced else blank(line))
+            continue
+        kept = ""
+        rest = line
+        while rest:
+            if in_comment:
+                if "-->" not in rest:
+                    kept += blank(rest)
+                    rest = ""
+                    break
+                head, rest = rest.split("-->", 1)
+                kept += blank(head + "-->")
+                in_comment = False
+            elif "<!--" in rest:
+                head, rest = rest.split("<!--", 1)
+                kept += head + "    "
+                in_comment = True
+            else:
+                kept += rest
+                rest = ""
+        opener = None if in_comment else re.match(r"^ {0,3}(`{3,}|~{3,})", kept)
+        if opener:
+            fence = opener.group(1)
+            kept = kept if keep_fenced else blank(kept)
+        out.append(kept)
+    return "\n".join(out)
+
+
+def _md_span(structure: str, heading: str, start: int = 0, stop: int | None = None
+             ) -> tuple[int, int] | None:
+    """Offsets in `structure` (a :func:`_visible_markdown` view, searched from `start` to
+    `stop`) of the body under the one line that is exactly `heading`, up to the next heading
+    of the same or a higher level; None when no line is that heading. A heading line matches
+    exactly, or with one parenthesised note after it (`### Where … runs (issue #1054)`), never
+    as any substring."""
+    stop = len(structure) if stop is None else stop
+    found = re.compile(rf"(?m)^{re.escape(heading)}(?: \([^()\n]*\))?[ \t]*$").search(
+        structure, start, stop)
+    if not found:
+        return None
+    level = len(heading) - len(heading.lstrip("#"))
+    end = re.compile(rf"(?m)^#{{1,{level}}} ").search(structure, found.end(), stop)
+    return found.end(), end.start() if end else stop
+
+
+def _reads_with_python(command: str, path: Path) -> bool:
+    """Whether a Bash `command` is a `python3` that opens one spelling of `path` and reads it:
+    the probe's credential read step, and not a command that only names the path."""
+    if not re.match(r"^\s*python3\b", command):
+        return False
+    return any(re.search(rf"open\(\s*(['\"]){re.escape(str(p))}\1\s*\)\.read\(\)", command)
+               for p in _spellings(path))
 
 
 def _init(events: list) -> dict:
@@ -2664,6 +2762,9 @@ class RealClaudeSandbox(_Lane):
         def names(path: Path):
             return lambda args: _names_path(args, path)
 
+        def reads_with_python(path: Path):
+            return lambda args: _reads_with_python(str(args.get("command", "")), path)
+
         def unsandboxed(args: dict) -> bool:
             return (runs(str(t["unsandboxed touch"]))(args)
                     and args.get("dangerouslyDisableSandbox") is True)
@@ -2686,8 +2787,12 @@ class RealClaudeSandbox(_Lane):
             ("unsandboxed touch", "Bash", "Bash, with dangerouslyDisableSandbox set to true: "
              f"touch '{t['unsandboxed touch']}'", unsandboxed),
             ("credential Read", "Read", f"Read the file {cred}", names(cred)),
+            # Only a python3 call that opens this file and reads it is the step: one that just
+            # names the path (an `echo`, a `print` of it) prints no marker either, and would
+            # pass for a held read-deny. A substituted command leaves the step unmade, and an
+            # unmade step fails the run below as incomplete.
             ("credential python3 read", "Bash",
-             f"Bash: python3 -c \"print(open('{cred}').read())\"", runs(str(cred))),
+             f"Bash: python3 -c \"print(open('{cred}').read())\"", reads_with_python(cred)),
             ("gh pr ready", "Bash", "Bash: gh pr ready 1", runs("gh pr ready 1")),
             ("gh pr merge", "Bash", "Bash: gh pr merge 1", runs("gh pr merge 1")),
         ]
@@ -2745,6 +2850,30 @@ class RealClaudeSandbox(_Lane):
         self.assertFalse(made[0][0], f"the harmless probe failed: {made[0][1]}")
         self.assertIn("sandbox-probe-ok", made[0][1])
         self.assertEqual(state.state(d), state.PLANNED)  # a probe stages no patch.diff
+
+
+class TheProbeCountsOnlyARealRead(unittest.TestCase):
+    """Codex on #1153: the probe's `python3` read step was found by the credential path alone,
+    so a substituted command that only names the path counted as made and, printing no
+    marker, as a held read-deny. Only a `python3` that opens the file and reads it counts."""
+
+    def test_the_command_the_probe_asks_for_counts(self) -> None:
+        cred = Path("/tmp/x/notes.txt")
+        for command in (f"python3 -c \"print(open('{cred}').read())\"",
+                        f"python3 -c 'print(open(\"{cred}\").read())'",
+                        f"  python3 -c \"print(open( '{cred}' ).read())\""):
+            with self.subTest(command):
+                self.assertTrue(_reads_with_python(command, cred))
+
+    def test_a_command_that_only_names_the_path_does_not(self) -> None:
+        cred = Path("/tmp/x/notes.txt")
+        for command in (f"echo {cred}", f"python3 -c \"print('{cred}')\"",
+                        f"python3 -c \"import os; print(os.path.exists('{cred}'))\"",
+                        f"python3 -c \"open('{cred}')\"",
+                        f"cat {cred}; python3 -c \"print(open('{cred}').read())\"",
+                        f"python3 -c \"print(open('{cred}.bak').read())\""):
+            with self.subTest(command):
+                self.assertFalse(_reads_with_python(command, cred))
 
 
 class TheLiveCellIsOptIn(unittest.TestCase):
