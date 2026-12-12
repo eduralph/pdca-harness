@@ -24,7 +24,9 @@ Run with: python3 docs/publishing/tools/test_docs_permission_mode.py -v
 
 from __future__ import annotations
 
+import ast
 import re
+import shlex
 import unittest
 from pathlib import Path
 
@@ -50,7 +52,7 @@ def _blocks(raw: str) -> list[tuple[str, int, int, str]]:
         elif tok.type == "inline" and tokens[i - 1].type != "heading_open":
             out.append(("text", 0, tok.map[0] if tok.map else -1, _inline(tok)))
         elif tok.type in ("fence", "code_block"):
-            out.append(("text", 0, tok.map[0], tok.content))
+            out.append(("code", 0, tok.map[0], tok.content))
     return out
 
 
@@ -66,16 +68,42 @@ def _inline(tok) -> str:
     return "".join(parts)
 
 
-def _under(blocks, start: int) -> list[str]:
-    """The text of every block after heading `start`, up to the next heading of the same or
+def _indices_under(blocks, start: int) -> list[int]:
+    """The index of every block after heading `start`, up to the next heading of the same or
     a higher level."""
-    level = blocks[start][1]
-    texts = []
-    for kind, lvl, _line, text in blocks[start + 1:]:
-        if kind == "heading" and lvl <= level:
+    level, out = blocks[start][1], []
+    for i in range(start + 1, len(blocks)):
+        if blocks[i][0] == "heading" and blocks[i][1] <= level:
             break
-        texts.append(text)
-    return texts
+        out.append(i)
+    return out
+
+
+def _under(blocks, start: int) -> list[str]:
+    """The text of every block under heading `start` (see :func:`_indices_under`)."""
+    return [blocks[i][3] for i in _indices_under(blocks, start)]
+
+
+def _headings(raw: str) -> list[tuple[int, str, int, int]]:
+    """Every heading as the site parses it: `(level, text, first line, line after)`."""
+    tokens = MarkdownIt("gfm-like").disable("linkify", ignoreInvalid=True).parse(raw)
+    return [(int(tok.tag[1]), _inline(tokens[i + 1]), tok.map[0], tok.map[1])
+            for i, tok in enumerate(tokens) if tok.type == "heading_open"]
+
+
+def _constant(name: str) -> str:
+    """A string constant of the sandbox suite (`NAME = "value"` at module level)."""
+    found = re.search(rf'(?m)^{name} = "([^"\n]+)"$', SANDBOX_TESTS.read_text(encoding="utf-8"))
+    assert found, f"{SANDBOX_TESTS} defines no {name}"
+    return found.group(1)
+
+
+def _defines(path: Path, cls: str, method: str) -> bool:
+    """Whether the Python file at `path` defines class `cls` with method `method`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return any(isinstance(node, ast.ClassDef) and node.name == cls
+               and any(isinstance(f, ast.FunctionDef) and f.name == method for f in node.body)
+               for node in tree.body)
 
 
 def _guard_block() -> str:
@@ -92,33 +120,38 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         self.assertTrue(DOCS_04.is_file(), f"{DOCS_04} is missing")
         self._says_how_a_permission_mode_is_checked(DOCS_04.read_text(encoding="utf-8"))
 
-    def test_the_runner_it_names_is_there_to_be_run(self) -> None:
-        self.assertRegex(SANDBOX_TESTS.read_text(encoding="utf-8"),
-                         rf"(?m)^    def {RUNNER}\(self\)")
-
     def test_a_procedure_a_reader_cannot_see_does_not_count(self) -> None:
         # Codex on #1153: each of these left a hand-written check green. Hidden, demoted
         # to code or prose, or moved out of its section by a valid heading, it must fail.
+        # The cut points come from the parsed headings, not from the heading's spelling, so
+        # a valid change to how docs 04 writes them keeps this test working.
         raw = DOCS_04.read_text(encoding="utf-8")
-        heading = f"#### {PROCEDURE}"
-        start = raw.index(f"\n{heading}\n") + 1
-        end = raw.index("\n### ", start)
-        body = raw[start + len(heading):end]
+        lines = raw.splitlines(keepends=True)
+        heads = _headings(raw)
+        at = next(i for i, h in enumerate(heads) if h[:2] == (4, PROCEDURE))
+        h0, h1 = heads[at][2:]
+        end = next((h[2] for h in heads[at + 1:] if h[0] <= 3), len(lines))
+        before, head = "".join(lines[:h0]), "".join(lines[h0:h1])
+        body, after = "".join(lines[h1:end]), "".join(lines[end:])
         hidden = {
-            "commented out": raw[:start] + "<!--\n" + raw[start:end] + "\n-->" + raw[end:],
-            "heading fenced": raw[:start] + "```\n" + heading + "\n```" + raw[start
-                                                                           + len(heading):],
-            "heading only in prose": raw.replace(f"\n{heading}\n", f"\nSee {heading}\n", 1),
+            "commented out": before + "<!--\n" + head + body + "-->\n" + after,
+            "heading fenced": before + "```\n" + head + "```\n" + body + after,
+            "heading only in prose": before + "See " + head + body + after,
             "fenced, comment marks in its info string":
-                raw[:start] + "~~~ <!--\n-->\n" + raw[start:end] + "\n~~~" + raw[end:],
+                before + "~~~ <!--\n-->\n" + head + body + "~~~\n" + after,
             "fenced, after an invalid backtick opener":
-                raw[:start] + "``` a`b\n\n```\n" + raw[start:end] + "\n```" + raw[end:],
+                before + "``` a`b\n\n```\n" + head + body + "```\n" + after,
             "moved out by a tab-delimited heading":
-                raw[:start] + "###\tElsewhere\n\n" + raw[start:],
+                before + "###\tElsewhere\n\n" + head + body + after,
             "body taken by an indented sibling heading":
-                raw[:start] + heading + "\n\n #### Elsewhere\n" + body + raw[end:],
+                before + head + "\n #### Elsewhere\n" + body + after,
             "body taken by a setext heading":
-                raw[:start] + heading + "\n\nElsewhere\n---------\n" + body + raw[end:],
+                before + head + "\nElsewhere\n---------\n" + body + after,
+            "a command that runs another target":
+                before + head + body.replace(RUNNER, RUNNER + "_gone") + after,
+            "a command naming a module that is not there":
+                before + head + body.replace("tests.test_builder_sandbox_claude.",
+                                             "tests.test_builder_sandbox.") + after,
         }
         for how, text in hidden.items():
             with self.subTest(how):
@@ -141,10 +174,44 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         listed = " ".join(" ".join(blocks[i][3].split()) for i in section if i < how[0])
         check = " ".join(" ".join(t.split()) for t in _under(blocks, how[0]))
         self.assertIn("`plan`, `dontAsk` or `auto`", listed)
-        for said in ("PDCA_TEST_LIVE_MODE", RUNNER, "permissionMode",
-                     "dangerouslyDisableSandbox", "`gh pr merge --help`",
+        for said in ("permissionMode", "dangerouslyDisableSandbox", "`gh pr merge --help`",
                      "AWS_SHARED_CREDENTIALS_FILE", _guard_block(), "classifier"):
             self.assertIn(said, check)
+        # The command it gives runs the probe: a code block in the subsection that is, once
+        # its shell words are parsed, the opt-in variables and `python3 -m unittest` on a
+        # target that resolves, from template/, to the runner (Codex on #1153).
+        self._runs_the_runner([t for kind, _l, _n, t in
+                               (blocks[i] for i in _indices_under(blocks, how[0]))
+                               if kind == "code"])
+
+    def _runs_the_runner(self, code: list[str]) -> None:
+        live, mode = _constant("LIVE_ENV"), _constant("LIVE_MODE_ENV")
+        commands = []
+        for block in code:
+            try:
+                words = shlex.split(block.replace("\\\n", " "))
+            except ValueError:
+                continue
+            env = {}
+            while words and re.fullmatch(r"[A-Z_][A-Z0-9_]*=\S*", words[0]):
+                key, _eq, value = words.pop(0).partition("=")
+                env[key] = value
+            if words[:3] == ["python3", "-m", "unittest"]:
+                commands.append((env, words[3:]))
+        self.assertEqual(len(commands), 1, "no one `python3 -m unittest` command in the "
+                         "subsection's code")
+        env, targets = commands[0]
+        self.assertEqual(env.get(live), "1", f"the command does not set {live}=1")
+        self.assertTrue(env.get(mode), f"the command names no mode in {mode}")
+        self.assertEqual(env.get("PYTHONPATH"), "src", "the command does not set PYTHONPATH=src")
+        self.assertEqual(len(targets), 1, f"not one unittest target: {targets}")
+        module, _dot, rest = targets[0].rpartition(".")
+        module, _dot, cls = module.rpartition(".")
+        path = SANDBOX_TESTS.parents[1] / (module.replace(".", "/") + ".py")
+        self.assertEqual((path, rest), (SANDBOX_TESTS, RUNNER),
+                         f"{targets[0]} is not the runner")
+        self.assertTrue(path.is_file() and _defines(path, cls, rest),
+                        f"{targets[0]} does not resolve to a test method")
 
 
 if __name__ == "__main__":
