@@ -46,6 +46,12 @@ jobs:
       # The checkers' own tests, so a change to one is tested before it gates anything.
       - name: Test the checkers
         run: python3 -I -m unittest discover -s .github/docs-check -v
+
+      # Reads docs/ in the source checkout, which a rendered instance does not carry, so the
+      # template's own suite cannot check it; parses it with the renderer's markdown-it,
+      # installed above (#1138).
+      - name: Docs 04 says how a permission mode is checked
+        run: python3 -m unittest tests.test_docs_permission_mode -v
       # Each step runs the BASE commit's copy of its checker, so a PR cannot switch off
       # its own check by editing it. Only the PR that first adds a checker runs its own
       # copy. `-I` (isolated mode) keeps the checkout off sys.path, so a PR cannot plant
