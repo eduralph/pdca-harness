@@ -180,6 +180,17 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._says_how_a_permission_mode_is_checked(text)
 
+    def test_a_mode_list_other_than_the_accepted_one_does_not_count(self) -> None:
+        raw = DOCS_04.read_text(encoding="utf-8")
+        listed = "`default`, `acceptEdits`, `plan`, `dontAsk` or `auto`"
+        self.assertIn(listed, raw)
+        for how, other in {"one swapped": listed.replace("`default`", "`bypassPermissions`"),
+                           "one dropped": listed.replace("`default`, ", ""),
+                           "one added": "`bypassPermissions`, " + listed}.items():
+            with self.subTest(how):
+                with self.assertRaises(AssertionError):
+                    self._says_how_a_permission_mode_is_checked(raw.replace(listed, other, 1))
+
     def test_a_command_that_does_not_run_the_probe_does_not_count(self) -> None:
         # The documented command is pinned to one exact text (see `_runs_the_runner`), so
         # any change to it fails. Each case swaps the doc's code block for a variant of it.
@@ -219,7 +230,11 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         self.assertEqual(len(how), 1, f"no one `#### {PROCEDURE}` heading in that section")
         listed = " ".join(" ".join(blocks[i][3].split()) for i in section if i < how[0])
         check = " ".join(" ".join(t.split()) for t in _under(blocks, how[0]))
-        self.assertIn("`plan`, `dontAsk` or `auto`", listed)
+        # The whole documented list, as a set, is the one Do accepts (Codex on #1153).
+        clause = re.search(r"no `--permission-mode` but (.*?), matched exactly", listed)
+        self.assertIsNotNone(clause, "no `no `--permission-mode` but …, matched exactly` clause")
+        self.assertEqual(set(re.findall(r"`([^`]+)`", clause.group(1))), set(_accepted_modes()),
+                         "the documented permission modes are not the ones Do accepts")
         for said in ("permissionMode", "dangerouslyDisableSandbox", "`gh pr merge --help`",
                      "AWS_SHARED_CREDENTIALS_FILE", _guard_block(), "classifier"):
             self.assertIn(said, check)

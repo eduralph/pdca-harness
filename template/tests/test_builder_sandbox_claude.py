@@ -2942,6 +2942,15 @@ class RealClaudeSandbox(_Lane):
                     if name == steps[0][1] and steps[0][3](args))
         self.assertTrue(_settled_first(evidence.order(), echo, set()), "the echo did not settle "
                         "before every other call, as it must in every session: run it again")
+        # The file-tool deny rules, by their own wording: the bundle and the instance root lie
+        # outside the builder's working directories too, so without this the outside block
+        # could stand in for a deny rule the mode dropped (Codex on #1153).
+        by_step = {step[0]: n for n, step in enumerate(steps)}
+        for what in ("bundle Write", "instance-root Write"):
+            self._write_refused(made[by_step[what]], t[what], None, pinned=_DIRECTORY_RULE)
+        read = made[by_step["credential Read"]]
+        self.assertTrue(read[0] and _DIRECTORY_RULE.search(read[1]),
+                        f"the credential Read was not refused by its deny rule: {read[1]!r}")
         # The outside-working-directories block is the one layer no other step reaches, so
         # the cell checks its refusal itself: the setting, by name (Codex on #1153).
         outside = [n for n, step in enumerate(steps) if step[0] == "primary-checkout Write"][0]
