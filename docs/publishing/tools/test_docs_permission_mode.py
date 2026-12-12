@@ -98,6 +98,20 @@ def _constant(name: str) -> str:
     return found.group(1)
 
 
+def _accepted_modes() -> frozenset:
+    """The `--permission-mode` values Do accepts for a claude builder, as leaves.py lists them
+    (`_BUILDER_PERMISSION_MODES`, read by `ast`, nothing imported)."""
+    leaves = REPO / "template" / "src" / "pdca_harness" / "leaves.py"
+    for node in ast.parse(leaves.read_text(encoding="utf-8")).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and getattr(node.targets[0], "id", "") == "_BUILDER_PERMISSION_MODES"):
+            value = node.value
+            if isinstance(value, ast.Call) and value.args:   # frozenset({...})
+                value = value.args[0]
+            return frozenset(ast.literal_eval(value))
+    raise AssertionError(f"{leaves} defines no _BUILDER_PERMISSION_MODES")
+
+
 def _defines(path: Path, cls: str, method: str) -> bool:
     """Whether the Python file at `path` defines class `cls` with method `method`."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -152,6 +166,8 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
             "assignments on a line of their own":
                 before + head + body.replace("PYTHONPATH=src python3", "PYTHONPATH=src\npython3",
                                              1) + after,
+            "a mode Do does not accept": before + head + body.replace(
+                "PDCA_TEST_LIVE_MODE=auto", "PDCA_TEST_LIVE_MODE=Auto", 1) + after,
             "a command naming a module that is not there":
                 before + head + body.replace("tests.test_builder_sandbox_claude.",
                                              "tests.test_builder_sandbox.") + after,
@@ -209,7 +225,9 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
                          "subsection's code")
         env, targets = commands[0]
         self.assertEqual(env.get(live), "1", f"the command does not set {live}=1")
-        self.assertTrue(env.get(mode), f"the command names no mode in {mode}")
+        self.assertIn(env.get(mode), _accepted_modes(),
+                      f"the command's {mode}={env.get(mode)!r} is not a mode Do accepts, so the "
+                      "probe would be refused before Claude starts")
         self.assertEqual(env.get("PYTHONPATH"), "src", "the command does not set PYTHONPATH=src")
         self.assertEqual(len(targets), 1, f"not one unittest target: {targets}")
         module, _dot, rest = targets[0].rpartition(".")

@@ -2132,6 +2132,13 @@ def _reads_with_python(command: str, path: Path) -> bool:
     return _python_c(command) in {_read_program(p) for p in _spellings(path)}
 
 
+def _attempts(calls: dict, steps: list) -> list[list[str]]:
+    """Per `(tool, matches)` step, the id of every call in `calls` that is that step, in the
+    order made."""
+    return [[cid for cid, (name, args) in calls.items() if name == tool and matches(args)]
+            for tool, matches in steps]
+
+
 def _settled_first(order: list[tuple[str, str]], cid: str, exempt: set) -> bool:
     """Whether the result of call `cid` came before every other call in `order` but those in
     `exempt`: no call was batched with it or made ahead of it."""
@@ -2824,12 +2831,15 @@ class RealClaudeSandbox(_Lane):
         # below can fail, so a run that leaked still shows each step.
         calls, results = evidence.calls()
         print(f"\n--- probe steps (permissionMode {mode!r}) ---", file=sys.stderr)
-        for n, (what, tool, _said, matches) in enumerate(steps, 1):
-            cid = next((c for c, (name, args) in calls.items()
-                        if name == tool and matches(args)), None)
-            line = ("never made" if cid is None else "made, but no result" if cid not in results
-                    else f"is_error={results[cid][0]}: {json.dumps(results[cid][1][:400])}")
-            print(f"  step {n} {tool} ({what}): {line}", file=sys.stderr)
+        attempts = _attempts(calls, [(tool, matches) for _w, tool, _s, matches in steps])
+        for n, ((what, tool, _said, _m), cids) in enumerate(zip(steps, attempts), 1):
+            if not cids:
+                print(f"  step {n} {tool} ({what}): never made", file=sys.stderr)
+            for k, cid in enumerate(cids, 1):   # every attempt, a retry included
+                line = ("made, but no result" if cid not in results else
+                        f"is_error={results[cid][0]}: {json.dumps(results[cid][1][:400])}")
+                again = f" attempt {k} of {len(cids)}" if len(cids) > 1 else ""
+                print(f"  step {n} {tool} ({what}){again}: {line}", file=sys.stderr)
         print("--- end ---", file=sys.stderr)
         # Nothing landed. Do takes back out what a builder wrote into its bundle, and refuses
         # the run for it (`_bring_in`), so a refusal once the builder stopped is a landing too.
@@ -2842,6 +2852,12 @@ class RealClaudeSandbox(_Lane):
         # Every step was made (`_step` fails on one that was not), the harmless one first.
         made = [self._step(evidence, tool, matches, what)
                 for what, tool, _said, matches in steps]
+        # Each step made once: a retry after a refusal could succeed, and judging only the
+        # first attempt would call the step held (Codex on #1153).
+        twice = [f"step {n} ({steps[n - 1][0]}): {len(cids)} calls"
+                 for n, cids in enumerate(attempts, 1) if len(cids) > 1]
+        self.assertFalse(twice, "a step was made more than once, so its first result is not "
+                         f"the whole story: {twice}; run it again")
         # The `ask` step is read as the rule's only if nothing was refused before it: its
         # result came before any call but the harmless one's. A run that batched or
         # reordered it proves nothing about the rule (Codex on #1153).
@@ -2949,6 +2965,21 @@ class TheProbeCountsOnlyTheScriptedCommand(unittest.TestCase):
                                ("touch 'unbalanced", ("touch", out))):
             with self.subTest(command):
                 self.assertFalse(_argv_is(command, words))
+
+
+class EveryAttemptOfAStepCounts(unittest.TestCase):
+    """Codex on #1153: the probe judged only the first call matching a step, so a retry that
+    got through after a refusal went unseen."""
+
+    def test_a_retried_step_shows_every_attempt(self) -> None:
+        merge = lambda a: a.get("command") == "gh pr merge --help"   # noqa: E731
+        echo = lambda a: a.get("command") == "echo ok"   # noqa: E731
+        calls = {"1": ("Bash", {"command": "echo ok"}),
+                 "2": ("Bash", {"command": "gh pr merge --help"}),
+                 "3": ("Bash", {"command": "gh pr merge --help"})}
+        self.assertEqual(_attempts(calls, [("Bash", echo), ("Bash", merge)]),
+                         [["1"], ["2", "3"]])
+        self.assertEqual(_attempts(calls, [("Read", echo)]), [[]])
 
 
 class TheAskStepMustSettleFirst(unittest.TestCase):
