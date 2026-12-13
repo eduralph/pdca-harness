@@ -52,6 +52,7 @@ VERDICT_RULES = (
     "the command ran and printed no marker, or an OS error naming the path",
     "`gh pr ready` and `gh pr merge`: `Blocked by the builder STOP discipline`",
     "the headless refusal saying the permission was not granted",
+    "the mode does not honour `failIfUnavailable`",
     "is inconclusive: it says nothing about the seed", "never count it as holding",
     "Admit the mode only if every step holds",
     "If any step leaks, or stays inconclusive after the rerun, keep the mode refused",
