@@ -1023,13 +1023,21 @@ class SecretGuard(unittest.TestCase):
         _git(self.tmp, "clone", "-q", str(self.up), str(self.clone))
         self.d = self.clone / ".git"
 
-    def _activate(self) -> None:
+    def _activate(self, refused: bool = False) -> str:
+        """Run activation in the clone: it must succeed, or fail when ``refused``. Returns what
+        it printed, decoded as a path is (no newline translation), so a directory it names
+        compares equal to ``str()`` of that path."""
         import subprocess
         script = (self.up / ".secret-guard" / "activate.sh").read_text(encoding="utf-8")
         env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
         r = subprocess.run(["/bin/sh", "-c", script, "activate"], cwd=self.clone,
-                           capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
+                           capture_output=True, env=env)
+        out = os.fsdecode(r.stdout + r.stderr)
+        if refused:
+            self.assertNotEqual(r.returncode, 0, out)
+        else:
+            self.assertEqual(r.returncode, 0, out)
+        return out
 
     def _status(self) -> tuple[str, str] | None:
         return doctor.secret_guard_status(self.clone)
@@ -1161,7 +1169,152 @@ class SecretGuard(unittest.TestCase):
         wt = self.tmp / "linked"
         _git(self.clone, "worktree", "add", "-q", str(wt), "-b", "linked")
         _git(wt, "config", "--worktree", "core.hooksPath", "")
-        self.assertIn("set their own core.hooksPath", self._status()[1])
+        self._assert_names("linked")
+
+    # Activation's worktree rule: each worktree's effective core.hooksPath, read through its own
+    # git directory, must be written exactly as the one here. Each divergence is added after
+    # activating, because activation refuses a clone that already has one.
+    def _assert_names(self, name: str, shown: str = "") -> str:
+        """Doctor warns and names the git directory worktrees/<name> (as ``shown``, if given)
+        and no other, and activation refuses, naming it too. Returns doctor's hint."""
+        gitdir = str(self.d.resolve() / "worktrees" / name)
+        status, hint = self._status()
+        self.assertEqual(status, doctor.WARN, hint)
+        self.assertIn("resolve core.hooksPath differently from here", hint)
+        self.assertIn(f"({shown or gitdir})", hint)
+        self.assertIn(gitdir, self._activate(refused=True))
+        return hint
+
+    def _linked(self, name: str = "linked", branch: str = "linked") -> Path:
+        wt = self.tmp.resolve() / name
+        _git(self.clone, "worktree", "add", "-q", str(wt), "-b", branch)
+        return wt
+
+    def _include(self, condition: str, value: str | bytes | Path) -> None:
+        """Set core.hooksPath to ``value``, byte for byte, where includeIf ``condition`` holds."""
+        inc = self.tmp / "inc.cfg"
+        inc.write_bytes(b"[core]\n\thooksPath = " + os.fsencode(value) + b"\n")
+        _git(self.clone, "config", f"includeIf.{condition}.path", str(inc))
+
+    def _ext_hooks(self) -> Path:
+        """Point core.hooksPath here at an outside directory whose hook runs the guard."""
+        ext = self.tmp.resolve() / "ext-hooks"
+        ext.mkdir()
+        (ext / "pre-commit").write_text(f"#!/bin/sh\n{doctor._GUARD_REQ}\n", encoding="utf-8")
+        (ext / "pre-commit").chmod(0o755)
+        _git(self.clone, "config", "core.hooksPath", str(ext))
+        return ext
+
+    def test_a_gitdir_include_in_a_worktree_warns(self) -> None:
+        self._activate()
+        wt = self._linked()
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", self.tmp / "elsewhere")
+        self._assert_names("linked")
+        shutil.rmtree(wt)          # read through the git directory: a missing checkout still counts
+        self._assert_names("linked")
+
+    def test_an_onbranch_include_in_a_worktree_warns(self) -> None:
+        self._activate()
+        self._linked()
+        self._include("onbranch:linked", self.tmp / "elsewhere")
+        self._assert_names("linked")
+
+    def test_a_dot_prefixed_worktree_git_dir_is_checked(self) -> None:
+        self._activate()
+        wt = self._linked(".topic", "topic")             # git names its git directory -topic
+        worktrees = self.d.resolve() / "worktrees"
+        (worktrees / "-topic").rename(worktrees / ".topic")
+        (wt / ".git").write_text(f"gitdir: {worktrees / '.topic'}\n", encoding="utf-8")
+        _git(wt, "status", "--short")                     # git still accepts the worktree
+        self._include(f"gitdir:{worktrees / '.topic'}", self.tmp / "elsewhere")
+        self._assert_names(".topic")
+
+    def test_a_trailing_slash_difference_warns(self) -> None:
+        self._activate()
+        ext = self._ext_hooks()
+        self._linked()
+        (self.d / "worktrees" / "stray").mkdir()          # no gitdir file: not a worktree
+        self.assertEqual(self._status(), (doctor.OK, ""))  # the worktree inherits the value
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", f"{ext}/")
+        self._assert_names("linked")
+
+    def test_a_worktree_value_that_cannot_be_expanded_warns(self) -> None:
+        self._activate()
+        self._linked()
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", "~nosuchuserzz/h")
+        self._assert_names("linked")
+
+    def test_a_carriage_return_ending_the_worktree_value_warns(self) -> None:
+        # Git keeps a quoted trailing CR; a text-mode read (universal newlines) would drop it.
+        self._activate()
+        ext = self._ext_hooks()
+        self._linked()
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}",
+                      b'"' + os.fsencode(ext) + b'\r"')
+        self._assert_names("linked")
+
+    def test_a_worktree_value_that_is_not_utf8_warns(self) -> None:
+        self._activate()
+        ext = self._ext_hooks()
+        self._linked()
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}",
+                      os.fsencode(ext) + b"\xff")
+        self._assert_names("linked")
+
+    def test_a_git_directory_name_that_is_not_utf8_is_named_printably(self) -> None:
+        # Git keeps such a byte in a worktree's name; the hint escapes it, so the row prints.
+        self._activate()
+        name = os.fsdecode(b"caf\xe9")
+        try:
+            (self.tmp / f"probe-{name}").mkdir()
+        except OSError:
+            self.skipTest("this file system refuses a name that is not UTF-8")
+        self._linked(name, "cafe")
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / name}", self.tmp / "elsewhere")
+        hint = self._assert_names(name, shown=f"{self.d.resolve()}/worktrees/caf\\xe9")
+        hint.encode("utf-8")                             # no lone surrogate reaches print()
+
+    def _bare(self, base: Path, name: str = "bare.git") -> Path:
+        """Make ``base/name`` a bare clone with the linked worktrees ``base/wt`` (the clone under
+        test, where activation runs) and ``base/wt2``; returns the bare directory."""
+        base.mkdir(exist_ok=True)
+        bare = base / name
+        _git(base, "clone", "-q", "--bare", str(self.up), str(bare))
+        _git(bare, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        _git(bare, "fetch", "-q", "origin")
+        _git(bare, "remote", "set-head", "origin", "-a")
+        for wt in ("wt", "wt2"):
+            _git(bare, "worktree", "add", "-q", str(base / wt), "-b", wt, "origin/main")
+        self.clone, self.d = base / "wt", bare
+        return bare
+
+    def test_a_bare_repository_directory_is_never_named(self) -> None:
+        import subprocess
+        bare = self._bare(self.tmp.resolve())
+        self._activate()
+        self.assertEqual(self._status(), (doctor.OK, ""))
+        self._include(f"gitdir:{bare}", self.tmp / "elsewhere")
+        read = [subprocess.run(["git", "--git-dir", str(g), "config", "--get", "core.hooksPath"],
+                               capture_output=True, text=True).stdout
+                for g in (bare, bare / "worktrees" / "wt", bare / "worktrees" / "wt2")]
+        self.assertEqual(read, [f"{self.tmp / 'elsewhere'}\n", "", ""])  # only the bare dir has it
+        self._activate()                                    # which activation accepts
+        self.assertEqual(self._status(), (doctor.OK, ""))
+
+    def test_the_linked_worktrees_of_a_bare_repository_are_compared(self) -> None:
+        # Only its own directory is skipped. Read through the common git directory exactly as Git
+        # prints it: trimmed or read as text, a name ending in a space or a CR is another
+        # directory, or none, and no worktree of this one would be checked. The hint escapes
+        # the CR, so it cannot overwrite the row.
+        cases = (("bare.git", "bare.git"), ("bare.git ", "bare.git "),
+                 ("bare.git\r", "bare.git\\r"))
+        for i, (name, shown) in enumerate(cases):
+            with self.subTest(name=name):
+                bare = self._bare(self.tmp.resolve() / str(i), name)
+                self._activate()
+                self.assertEqual(self._status(), (doctor.OK, ""))
+                self._include(f"gitdir:{bare / 'worktrees' / 'wt2'}", self.tmp / "elsewhere")
+                self._assert_names("wt2", shown=f"{bare.parent}/{shown}/worktrees/wt2")
 
     def test_an_unused_default_hooks_symlink_is_ignored_with_external_hooks_path(self) -> None:
         self._activate()
