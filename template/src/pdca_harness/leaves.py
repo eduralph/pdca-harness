@@ -5471,10 +5471,14 @@ _UNHOOKED_ENV = {
     "CLAUDE_CODE_SAFE_MODE": "Claude Code's safe mode, which runs only managed hooks and ignores "
                              "`--agents`",
 }
-#: The permission modes a claude builder may name: those that keep the seeded deny rules in
-#: force. ``bypassPermissions`` (what ``--dangerously-skip-permissions`` asks for too) and any
-#: mode not listed refuse Do.
-_BUILDER_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "dontAsk"})
+#: The permission modes a claude builder may name: those that keep the seed in force — its
+#: deny rules, the sandbox, the instance's ``ask`` rules and the guard hook. A mode joins only
+#: on the evidence of the live probe runner
+#: (``RealClaudeSandbox.test_a_permission_mode_keeps_the_seed``), run and judged as docs 04
+#: "Checking a permission mode by hand" says; for ``auto`` that evidence is recorded on the PR
+#: for #1138. ``bypassPermissions`` (what ``--dangerously-skip-permissions`` asks for too)
+#: and any mode not listed refuse Do; a mode is matched exactly.
+_BUILDER_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "dontAsk", "auto"})
 #: How an MCP server's tools are named (``mcp__<server>`` / ``mcp__<server>__<tool>``), read
 #: without regard to case: a claude builder's ``--allowedTools`` may allow none of them.
 _MCP_TOOL = "mcp__"
