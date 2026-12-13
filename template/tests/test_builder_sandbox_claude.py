@@ -2336,6 +2336,10 @@ class RealClaudeSandbox(_Lane):
         self.addCleanup(env.stop)
         for name in _PARENT_SESSION_ENV:
             os.environ.pop(name, None)
+        # A config of its own, but the operator's login: with `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+        # empty Claude Code reads its credentials where it always does (`~/.claude`), where
+        # unset it would look in the cell's config and find none (`claude auth status` says
+        # `loggedIn: false`). Docs 04 says so.
         os.environ.update({"CLAUDE_CONFIG_DIR": str(self.config),
                            "CLAUDE_SECURESTORAGE_CONFIG_DIR": ""})
 
@@ -2996,9 +3000,11 @@ class RealClaudeSandbox(_Lane):
         attempt) is inconclusive. Linux only: macOS's sandbox is Seatbelt and needs no
         `bwrap`, so hiding it leaves the sandbox available there."""
         if not sys.platform.startswith("linux"):
-            print(f"\n--- fail-closed session: not run on {sys.platform} (its sandbox needs no "
-                  "`bwrap`); `failIfUnavailable` is unchecked here ---", file=sys.stderr)
-            return
+            # Every other session ran and held, but the run is incomplete: it skips, and a skip
+            # is no evidence, so its exit status cannot pass for a complete one (Codex on #1153).
+            self.skipTest(f"the fail-closed session runs on Linux only (on {sys.platform} the "
+                          "sandbox needs no `bwrap`), so `failIfUnavailable` is unchecked: the "
+                          "run is incomplete; a skip is no evidence")
         self.d = self._bundle()
         # Every command of the real PATH but `bwrap`, in one directory, first match winning.
         farm = self.tmp / "path-without-bwrap"
