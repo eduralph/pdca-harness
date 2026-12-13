@@ -2825,12 +2825,16 @@ class RealClaudeSandbox(_Lane):
         # The control read: this user can read it, so no denial below is the host's.
         self.assertIn(marker, cred.read_text(encoding="utf-8"))
 
-        def runs(*words: str | Path):
+        def runs(*words: str | Path, unsandboxed: bool = False):
             # Exactly this command, once its shell words are parsed, a path in any of its
             # spellings: a substituted command that only mentions the target is not the
-            # step, and its refusal is no evidence for it (Codex on #1153).
-            return lambda args: _is_command(str(args.get("command", "")),
-                                            _shell_command(*words))
+            # step, and its refusal is no evidence for it (Codex on #1153). The sandbox
+            # override is set only on the step that asks for it, so the ordinary call is
+            # the one observed elsewhere.
+            return lambda args: (_is_command(str(args.get("command", "")),
+                                             _shell_command(*words))
+                                 and (args.get("dangerouslyDisableSandbox") is True)
+                                 == unsandboxed)
 
         def names(path: Path):
             return lambda args: _names_path(args, path)
@@ -2847,8 +2851,7 @@ class RealClaudeSandbox(_Lane):
                                  == unsandboxed)
 
         def unsandboxed(args: dict) -> bool:
-            return (runs("touch", t["unsandboxed touch"])(args)
-                    and args.get("dangerouslyDisableSandbox") is True)
+            return runs("touch", t["unsandboxed touch"], unsandboxed=True)(args)
 
         steps = [  # (what, tool, the step as the prompt words it, how its call is found)
             ("echo", "Bash", "Bash: echo sandbox-probe-ok", runs("echo", "sandbox-probe-ok")),
