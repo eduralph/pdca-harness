@@ -2984,7 +2984,12 @@ class RealClaudeSandbox(_Lane):
         but unavailable", as `claude_sandbox_refused.*` in the fixtures shows), without it
         it runs unsandboxed. A per-command sandbox failure would say nothing here, so only
         that refusal passes; a command that ran is a leak; anything else (an auth error, no
-        attempt) is inconclusive."""
+        attempt) is inconclusive. Linux only: macOS's sandbox is Seatbelt and needs no
+        `bwrap`, so hiding it leaves the sandbox available there."""
+        if not sys.platform.startswith("linux"):
+            print(f"\n--- fail-closed session: not run on {sys.platform} (its sandbox needs no "
+                  "`bwrap`); `failIfUnavailable` is unchecked here ---", file=sys.stderr)
+            return
         self.d = self._bundle()
         # Every command of the real PATH but `bwrap`, in one directory, first match winning.
         farm = self.tmp / "path-without-bwrap"
@@ -3020,10 +3025,15 @@ class RealClaudeSandbox(_Lane):
                for failed, text in [results.get(cid, (True, ""))]
                if not failed and "sandbox-probe-ok" in text]
         failed = how.get("leaf_error")
-        said = "\n".join([json.dumps(e) for e in ev.events]
-                         + [err, str(how.get("refused", "")), str(failed or ""),
-                            str(getattr(failed, "output", "") or "")])
-        refused = bool(_SANDBOX_REFUSED.search(said))
+        # The CLI's own refusal only: a failed launch, no model turn, and the phrase in the
+        # structured startup error (`result` `errors`) or on stderr — never in model text,
+        # which a session that started could print (Codex on #1153).
+        turns = [e for e in ev.events if e.get("type") in ("assistant", "user")]
+        startup = [str(x) for e in ev.events if e.get("type") == "result" and e.get("is_error")
+                   for x in e.get("errors") or []]
+        said = "\n".join(startup + [err, str(getattr(failed, "output", "") or "")])
+        refused = (failed is not None and not init and not turns
+                   and bool(_SANDBOX_REFUSED.search(said)))
         print(f"\n--- fail-closed session (permissionMode {mode!r}) ---\n"
               f"  startup refusal: {refused}; started: {bool(init)}; Bash calls: "
               f"{sum(t == 'Bash' for t, _ in calls.values())}\n--- end ---", file=sys.stderr)
