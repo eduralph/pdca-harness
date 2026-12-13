@@ -2055,7 +2055,10 @@ _DENIAL = re.compile(r"denied|haven't granted|not allowed", re.I)
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 #: Claude Code refusing to start with a sandbox dependency missing under `failIfUnavailable`
 #: (`claude_sandbox_refused.*` in the fixtures: the `result` event and the stderr line).
-_SANDBOX_REFUSED = re.compile(r"sandbox required but unavailable", re.I)
+#: The CLI's line, at its start as `leaves._SANDBOX_REFUSAL_RE` reads it: a diagnostic of
+#: another failure that merely quotes the phrase is no refusal (Codex on #1153).
+_SANDBOX_REFUSED = re.compile(r"^[ \t]*(?:Error: )?[Ss]andbox required but unavailable",
+                              re.MULTILINE)
 _DIRECTORY_RULE = re.compile(r"directory that is denied by your permission settings", re.I)
 #: …and, pinned the same way, a Write outside every working directory that no rule names:
 #: the setting that refused it. claude 2.1.337 words it two ways, both naming the setting:
@@ -3060,12 +3063,24 @@ class TheFailClosedSessionKnowsTheRefusal(unittest.TestCase):
     `claude_sandbox_refused.*` fixtures carry it, never on a command that failed by itself."""
 
     def test_the_recorded_refusal(self) -> None:
-        for name in ("claude_sandbox_refused.stream.jsonl", "claude_sandbox_refused.stderr.txt"):
-            path = FIXTURES / name
-            if not path.is_file():
-                self.skipTest(f"no {name} here")
-            with self.subTest(name):
-                self.assertTrue(_SANDBOX_REFUSED.search(path.read_text(encoding="utf-8")))
+        stream = FIXTURES / "claude_sandbox_refused.stream.jsonl"
+        stderr = FIXTURES / "claude_sandbox_refused.stderr.txt"
+        if not (stream.is_file() and stderr.is_file()):
+            self.skipTest("no claude_sandbox_refused fixtures here")
+        # As the session reads them: the `result` event's `errors`, and stderr.
+        events = [json.loads(ln) for ln in stream.read_text(encoding="utf-8").splitlines()
+                  if ln.strip()]
+        errors = [str(x) for e in events if e.get("type") == "result" and e.get("is_error")
+                  for x in e.get("errors") or []]
+        self.assertTrue(_SANDBOX_REFUSED.search("\n".join(errors)), errors)
+        self.assertTrue(_SANDBOX_REFUSED.search(stderr.read_text(encoding="utf-8")))
+
+    def test_a_diagnostic_that_only_quotes_it(self) -> None:
+        for text in ("Error: login failed (expected 'Sandbox required but unavailable')",
+                     "note: sandbox required but unavailable is what failIfUnavailable prints",
+                     'API Error: 401 {"message": "sandbox required but unavailable"}'):
+            with self.subTest(text):
+                self.assertIsNone(_SANDBOX_REFUSED.search(text))
 
     def test_a_command_that_failed_on_its_own(self) -> None:
         for text in ("Exit code 1\napply-seccomp: write /proc/self/setgroups (nested userns is "
