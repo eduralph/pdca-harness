@@ -49,3 +49,7 @@ jobs:
       # Reads the workflow files only (no copier), so plain unittest reports it truthfully.
       - name: Workflows pin their actions and keep no credentials
         run: python -m unittest tests.test_workflows -v
+
+      # Reads the guard files only (no copier), so plain unittest reports it truthfully.
+      - name: Template ships the same secret guard as the repo
+        run: python -m unittest tests.test_secret_guard_sync -v
