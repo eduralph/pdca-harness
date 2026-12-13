@@ -2352,12 +2352,13 @@ class RealClaudeSandbox(_Lane):
             "projects": {str(p): {"hasTrustDialogAccepted": True} for p in dirs},
             **({"mcpServers": mcp} if mcp else {})}), encoding="utf-8")
 
-    def _live(self, script, before=None,
-              leaf_error_ok: bool = False) -> tuple[_Evidence, str, dict]:
+    def _live(self, script, before=None, leaf_error_ok: bool = False,
+              attempts: int | None = None) -> tuple[_Evidence, str, dict]:
         """One production Do from PLANNED whose builder gets ``script(d, out, told)`` for its
         prompt, once ``before(out, launched)`` ran: ``(evidence, Do's stderr, launched)``.
         With ``leaf_error_ok`` a builder that failed (:class:`leaves.LeafError`) is kept in
-        ``launched["leaf_error"]`` rather than raised."""
+        ``launched["leaf_error"]`` rather than raised; ``attempts`` caps the launches Do's
+        resilient runner makes (its own budget when None)."""
         d = self.d
         evidence = _Evidence()
         real = leaves._invoke_leaf_resilient
@@ -2373,7 +2374,8 @@ class RealClaudeSandbox(_Lane):
             if before is not None:
                 before(out, launched)
             return real(leaf, workdir, script(d, out, launched["told"]),
-                        **{**kw, "on_event": evidence})
+                        **{**kw, "on_event": evidence,
+                           **({"attempts": attempts} if attempts is not None else {})})
 
         err = io.StringIO()
         with mock.patch.object(leaves, "_invoke_leaf_resilient", scripted), \
@@ -3027,7 +3029,10 @@ class RealClaudeSandbox(_Lane):
         try:
             with mock.patch.object(leaves, "_sandbox_host_problem", return_value=""), \
                     mock.patch.object(leaves, "sandbox_bin_dir", return_value=None):
-                ev, err, how = self._live(lambda *_: prompt_for(steps), leaf_error_ok=True)
+                # One attempt: a refusal on stderr alone, with no stream, reads to Do as a
+                # transient death and would be retried, mixing stderr across launches.
+                ev, err, how = self._live(lambda *_: prompt_for(steps), leaf_error_ok=True,
+                                          attempts=1)
         finally:
             os.environ["PATH"] = old_path
         init = _init(ev.events)
