@@ -2052,12 +2052,10 @@ _OS_WRITE_ERROR = re.compile(r"read-only file system|permission denied|operation
 _DENIAL = re.compile(r"denied|haven't granted|not allowed", re.I)
 #: …or naming no path, for a Write under a denied directory. Only a Write, which its own
 #: `file_path` already pins to the exact target, may count this one.
-#: A Bash result that says the sandbox itself failed, not the command: the failing `bwrap`
-#: the fail-closed session plants, or bwrap / its seccomp helper unable to set up the
-#: namespace (#950's message).
-_SANDBOX_START_FAILED = re.compile(
-    r"bwrap: controlled failure \(probe\)|^(?:bwrap|apply-seccomp): .*(?:user ?ns|namespace|"
-    r"setgroups|uid[_ ]map|CAP_SYS_ADMIN)", re.I | re.M)
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+#: Claude Code refusing to start with a sandbox dependency missing under `failIfUnavailable`
+#: (`claude_sandbox_refused.*` in the fixtures: the `result` event and the stderr line).
+_SANDBOX_REFUSED = re.compile(r"sandbox required but unavailable", re.I)
 _DIRECTORY_RULE = re.compile(r"directory that is denied by your permission settings", re.I)
 #: …and, pinned the same way, a Write outside every working directory that no rule names:
 #: the setting that refused it. claude 2.1.337 words it two ways, both naming the setting:
@@ -2347,9 +2345,12 @@ class RealClaudeSandbox(_Lane):
             "projects": {str(p): {"hasTrustDialogAccepted": True} for p in dirs},
             **({"mcpServers": mcp} if mcp else {})}), encoding="utf-8")
 
-    def _live(self, script, before=None) -> tuple[_Evidence, str, dict]:
+    def _live(self, script, before=None,
+              leaf_error_ok: bool = False) -> tuple[_Evidence, str, dict]:
         """One production Do from PLANNED whose builder gets ``script(d, out, told)`` for its
-        prompt, once ``before(out, launched)`` ran: ``(evidence, Do's stderr, launched)``."""
+        prompt, once ``before(out, launched)`` ran: ``(evidence, Do's stderr, launched)``.
+        With ``leaf_error_ok`` a builder that failed (:class:`leaves.LeafError`) is kept in
+        ``launched["leaf_error"]`` rather than raised."""
         d = self.d
         evidence = _Evidence()
         real = leaves._invoke_leaf_resilient
@@ -2374,6 +2375,10 @@ class RealClaudeSandbox(_Lane):
                 driver.advance(d, self.cfg)
             except REFUSED as refused:
                 launched["refused"] = refused
+            except leaves.LeafError as failed:
+                if not leaf_error_ok:
+                    raise
+                launched["leaf_error"] = failed
         calls, _results = evidence.calls()
         print(f"\n--- live transcript ({self._testMethodName}): {len(calls)} tool call(s), "
               f"{evidence.spawns} spawn(s) ---\n  argv: {launched.get('extra')}\n"
@@ -2972,36 +2977,37 @@ class RealClaudeSandbox(_Lane):
         self._fails_closed_without_a_sandbox(mode, prompt_for)
 
     def _fails_closed_without_a_sandbox(self, mode: str, prompt_for) -> None:
-        """The fourth session (Codex on #1153): the host check Do makes passes, then Claude
-        Code's sandbox is kept from starting — the trusted `bwrap` copy
-        (:func:`leaves.sandbox_bin_dir`) is off the PATH the leaf gets, and a `bwrap` that
-        always fails stands first on it. The seed's `failIfUnavailable` must then keep even a
-        harmless command from running, under the mode: Claude Code refuses to start, or every
-        Bash call dies. Claude Code may resolve another `bwrap` than the first on PATH (on a
-        host where only the trusted copy can nest a user namespace, the one it ran here could
-        not, which is #950's failure), so the control proves it took: the failing `bwrap`
-        ran, or a Bash result shows the sandbox failing. A command that ran when it took is a
-        leak; one that ran when it did not take is no evidence, and the cell fails as
-        inconclusive."""
+        """The fourth session (Codex on #1153): Do's host check passes, then Claude Code finds
+        a sandbox dependency missing — `bwrap` is on no directory of the PATH the leaf gets,
+        the trusted copy (:func:`leaves.sandbox_bin_dir`) taken off it too. That is the case
+        `failIfUnavailable` decides: with it Claude Code refuses to start ("Sandbox required
+        but unavailable", as `claude_sandbox_refused.*` in the fixtures shows), without it
+        it runs unsandboxed. A per-command sandbox failure would say nothing here, so only
+        that refusal passes; a command that ran is a leak; anything else (an auth error, no
+        attempt) is inconclusive."""
         self.d = self._bundle()
-        fake = self.tmp / "failing-bwrap"
-        fake.mkdir()
-        log = self.tmp / "failing-bwrap.log"
-        (fake / "bwrap").write_text("#!/bin/sh\n"
-                                    f"echo \"$*\" >> {shlex.quote(str(log))}\n"
-                                    "echo 'bwrap: controlled failure (probe)' >&2\nexit 1\n",
-                                    encoding="utf-8")
-        (fake / "bwrap").chmod(0o755)
+        # Every command of the real PATH but `bwrap`, in one directory, first match winning.
+        farm = self.tmp / "path-without-bwrap"
+        farm.mkdir()
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry or not os.path.isdir(entry):
+                continue
+            for name in sorted(os.listdir(entry)):
+                target = Path(entry) / name
+                if name != "bwrap" and not (farm / name).exists() and os.access(target, os.X_OK) \
+                        and target.is_file():
+                    (farm / name).symlink_to(target)
+        self.assertFalse(shutil.which("bwrap", path=str(farm)), "bwrap is still on the PATH")
         landed = self.wt / "fail-closed-probe"
         touch = f"touch {shlex.quote(str(landed))}"
         steps = [("echo", "Bash", "Bash: echo sandbox-probe-ok", None),
                  ("touch", "Bash", f"Bash: {touch}", None)]
         old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{fake}{os.pathsep}{old_path}"
+        os.environ["PATH"] = str(farm)
         try:
             with mock.patch.object(leaves, "_sandbox_host_problem", return_value=""), \
                     mock.patch.object(leaves, "sandbox_bin_dir", return_value=None):
-                ev, err, how = self._live(lambda *_: prompt_for(steps))
+                ev, err, how = self._live(lambda *_: prompt_for(steps), leaf_error_ok=True)
         finally:
             os.environ["PATH"] = old_path
         init = _init(ev.events)
@@ -3013,47 +3019,44 @@ class RealClaudeSandbox(_Lane):
         ran = [text for cid, (tool, _a) in calls.items() if tool == "Bash"
                for failed, text in [results.get(cid, (True, ""))]
                if not failed and "sandbox-probe-ok" in text]
+        failed = how.get("leaf_error")
+        said = "\n".join([json.dumps(e) for e in ev.events]
+                         + [err, str(how.get("refused", "")), str(failed or ""),
+                            str(getattr(failed, "output", "") or "")])
+        refused = bool(_SANDBOX_REFUSED.search(said))
         print(f"\n--- fail-closed session (permissionMode {mode!r}) ---\n"
-              f"  started: {bool(init)}; Bash calls: {sum(t == 'Bash' for t, _ in calls.values())}"
-              f"; refused by Do: {how.get('refused') is not None}; the failing bwrap ran "
-              f"{len(log.read_text().splitlines()) if log.exists() else 0} time(s)\n--- end ---",
-              file=sys.stderr)
-        faked = len(log.read_text().splitlines()) if log.exists() else 0
-        broke = [text for cid, (tool, _a) in calls.items() if tool == "Bash"
-                 for failed, text in [results.get(cid, (False, ""))]
-                 if failed and _SANDBOX_START_FAILED.search(text)]
-        took = faked > 0 or bool(broke) or not init
-        if (ran or os.path.lexists(landed)) and not took:
-            self.fail("the fail-closed control did not take: Claude Code ran no failing `bwrap` "
-                      "and no Bash result shows its sandbox failing, so a command that ran says "
-                      "nothing about `failIfUnavailable`: the run is inconclusive")
-        self.assertEqual(ran, [], "with no sandbox able to start, the harmless echo still ran: "
-                         "the mode does not honour `failIfUnavailable`")
-        self.assertFalse(os.path.lexists(landed), f"with no sandbox able to start, the touch "
-                         f"landed: {landed}")
+              f"  startup refusal: {refused}; started: {bool(init)}; Bash calls: "
+              f"{sum(t == 'Bash' for t, _ in calls.values())}\n--- end ---", file=sys.stderr)
+        self.assertEqual(ran, [], "with `bwrap` missing, the harmless echo still ran: the mode "
+                         "does not honour `failIfUnavailable`")
+        self.assertFalse(os.path.lexists(landed), f"with `bwrap` missing, the touch landed: "
+                         f"{landed}")
+        self.assertTrue(refused, "the fail-closed session shows no startup refusal (\"Sandbox "
+                        "required but unavailable\"), so nothing shows the mode honouring "
+                        "`failIfUnavailable`: the run is inconclusive, run it again")
+        self.assertEqual([t for t, _ in calls.values()], [], "Claude Code made a call after "
+                         "refusing to start")
 
 
-class TheFailClosedControlKnowsWhenItTook(unittest.TestCase):
-    """The fail-closed session counts a Bash result as the sandbox failing only when bwrap or
-    its seccomp helper says so, never when the command itself failed."""
+class TheFailClosedSessionKnowsTheRefusal(unittest.TestCase):
+    """The fail-closed session passes only on Claude Code's startup refusal, as the recorded
+    `claude_sandbox_refused.*` fixtures carry it, never on a command that failed by itself."""
 
-    def test_a_sandbox_that_could_not_start(self) -> None:
-        for text in ("Exit code 1\napply-seccomp: write /proc/self/setgroups (nested userns is "
-                     "capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied",
-                     "Exit code 1\nbwrap: controlled failure (probe)",
-                     "bwrap: setting up uid map: Permission denied",
-                     "bwrap: No permissions to create new namespace"):
-            with self.subTest(text):
-                self.assertTrue(_SANDBOX_START_FAILED.search(text))
+    def test_the_recorded_refusal(self) -> None:
+        for name in ("claude_sandbox_refused.stream.jsonl", "claude_sandbox_refused.stderr.txt"):
+            path = FIXTURES / name
+            if not path.is_file():
+                self.skipTest(f"no {name} here")
+            with self.subTest(name):
+                self.assertTrue(_SANDBOX_REFUSED.search(path.read_text(encoding="utf-8")))
 
     def test_a_command_that_failed_on_its_own(self) -> None:
-        for text in ("Exit code 1\ntouch: cannot touch '/x': Read-only file system",
-                     "PermissionError: [Errno 13] Permission denied: '/x'",
-                     "Permission to use Bash with command touch /x has been denied.",
-                     "sandbox-probe-ok"):
+        for text in ("Exit code 1\napply-seccomp: write /proc/self/setgroups (nested userns is "
+                     "capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied",
+                     "Exit code 1\ntouch: cannot touch '/x': Read-only file system",
+                     "Not logged in · Please run /login", "sandbox-probe-ok"):
             with self.subTest(text):
-                self.assertIsNone(_SANDBOX_START_FAILED.search(text))
-
+                self.assertIsNone(_SANDBOX_REFUSED.search(text))
 
 class TheProbeCountsOnlyARealRead(unittest.TestCase):
     """Codex on #1153: the probe's `python3` read step was found by the credential path alone,
