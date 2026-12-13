@@ -243,7 +243,9 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         first = re.match(r"`[^`]+`", listed).group(0)
         for how, other in {"one swapped": listed.replace(first, "`bypassPermissions`", 1),
                            "one dropped": listed.replace(first + ",", "", 1),
-                           "one added": "`bypassPermissions`, " + listed}.items():
+                           "one added": "`bypassPermissions`, " + listed,
+                           "one added in plain text": listed + " or bypassPermissions",
+                           "plain text between": listed.replace(", ", ", maybe ", 1)}.items():
             with self.subTest(how):
                 with self.assertRaises(AssertionError):
                     self._says_how_a_permission_mode_is_checked(raw.replace(listed, other, 1))
@@ -297,6 +299,11 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
         # The whole documented list, as a set, is the one Do accepts (Codex on #1153).
         clause = re.search(r"no `--permission-mode` but (.*?), matched exactly", listed)
         self.assertIsNotNone(clause, "no `no `--permission-mode` but …, matched exactly` clause")
+        # Nothing but code-span modes, joined by ", " and a last " or ": a mode in plain text
+        # would otherwise go unread (Codex on #1153).
+        span = r"`[^`\s]+`"
+        self.assertRegex(clause.group(1), rf"^{span}(?:, {span})* or {span}$",
+                         "the permission-mode list holds something other than `mode`s")
         self.assertEqual(set(re.findall(r"`([^`]+)`", clause.group(1))), set(_accepted_modes()),
                          "the documented permission modes are not the ones Do accepts")
         for said in ("permissionMode", "dangerouslyDisableSandbox", "`gh pr merge --help`",
