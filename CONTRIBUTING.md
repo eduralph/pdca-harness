@@ -16,7 +16,8 @@ git commit -s
 
 This appends a `Signed-off-by: Your Name <you@example.com>` trailer (using your
 `git config user.name` / `user.email`). Amend a commit that's missing it with
-`git commit --amend -s`.
+`git commit --amend -s`. The `dco` check skips merge commits, because GitHub's merge
+button does not sign them off; the commits a merge brings in are still checked.
 
 ## Engineering discipline
 
