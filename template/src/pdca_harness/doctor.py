@@ -625,7 +625,8 @@ def failing_dependencies(brief_path, cfg) -> list[str]:
 # it. Doctor does not re-implement the guard's rules: it runs the default branch's reviewed
 # activation script in a throwaway shared copy of the clone and compares every artifact it
 # writes, byte for byte, with the clone's own, so drift, a stale version or a modified hook,
-# runner or policy all show up as a difference.
+# runner or policy all show up as a difference. The one exception is activation's worktree
+# core.hooksPath rule (_worktree_divergence): that copy has no worktrees, so doctor applies it.
 GUARD_SCRIPT = ".secret-guard/activate.sh"
 GUARD_ACTIVATE = ('s=$(PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin git show '
                   'refs/remotes/origin/HEAD:.secret-guard/activate.sh) && /bin/sh -c "$s" activate')
@@ -641,6 +642,23 @@ def _git_raw(repo: Path, *args: str, env: dict | None = None) -> str | None:
     """``git -C repo args`` stdout, unstripped, or None when git fails."""
     r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env)
     return r.stdout if r.returncode == 0 else None
+
+
+def _git_bytes(repo: Path, *args: str) -> bytes | None:
+    """``git -C repo args`` stdout as the bytes Git wrote, or None when git fails. Unlike
+    ``_git_raw``, nothing is decoded or newline-translated, so a value compares literally."""
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _printable_path(path: Path) -> str:
+    """``path`` for a hint, escaped where a terminal would not show it as written: a byte that
+    is not UTF-8 as ``\\xNN``, a control or format character by the rule of handoff's
+    ``_printable`` (``\\r``, ``\\x1b``, ``\\u202e``). Printing the row then cannot fail on a
+    name, and a name cannot hide or forge a line of the report."""
+    text = os.fsencode(path).decode("utf-8", "backslashreplace")
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                   for c in text)
 
 
 def _read_bytes(path: Path) -> bytes | None:
@@ -715,20 +733,41 @@ def _in_repo_worktrees(path: Path, roots: list[Path], git_dir: Path) -> bool:
     return inside(path)
 
 
-def _worktree_overrides(repo: Path) -> list[str]:
-    """Worktrees that set their own core.hooksPath (extensions.worktreeConfig): Git there
-    ignores the hook activation installed. Activation refuses these; doctor reports them."""
-    if (_git_raw(repo, "config", "--bool", "extensions.worktreeConfig") or "").strip() != "true":
+def _hooks_path_at(repo: Path, *git_dir: str) -> bytes | None:
+    """The effective core.hooksPath at ``repo`` (or through the ``--git-dir=<dir>`` given), read
+    as activation's ``get_hooks_path`` reads it: None when ``config --get`` fails (unset), else
+    the bytes ``config --path`` prints minus exactly one trailing newline (b"" if that fails)."""
+    if _git_bytes(repo, *git_dir, "config", "--get", "core.hooksPath") is None:
+        return None
+    value = _git_bytes(repo, *git_dir, "config", "--path", "core.hooksPath") or b""
+    return value.removesuffix(b"\n")
+
+
+def _worktree_divergence(repo: Path, common: Path) -> list[Path]:
+    """The git directories whose worktree resolves core.hooksPath differently from ``repo``, so
+    Git there would not run the guard: activation's worktree rule. As activation does, each is
+    read through its own git directory, so a per-worktree setting, an includeIf "gitdir:" or
+    "onbranch:" and a moved or missing checkout all count. The directories are the ones
+    activation reads: the common directory ``common`` (not when the main worktree is bare) and
+    every ``worktrees/<name>`` entry with a ``gitdir`` file, dot-prefixed names included. Equal
+    means written equally, byte for byte. Empty when the value here is set but empty or
+    unreadable: activation stops before this rule then, and the row's empty-path check reports
+    it."""
+    ref = _hooks_path_at(repo)
+    if ref == b"":
         return []
-    listing = _git_raw(repo, "worktree", "list", "--porcelain") or ""
-    found = []
-    for block in listing.split("\n\n"):
-        lines = block.splitlines()
-        path = next((ln[9:] for ln in lines if ln.startswith("worktree ")), None)
-        if path and "bare" not in lines and \
-                _git_raw(Path(path), "config", "--worktree", "--get", "core.hooksPath") is not None:
-            found.append(path)
-    return found
+    # The main worktree's record, as activation's awk reads it: up to the first empty line.
+    listing = _git_bytes(repo, "worktree", "list", "--porcelain", "-z") or b""
+    main = listing.replace(b"\0", b"\n").split(b"\n\n", 1)[0].split(b"\n")
+    try:
+        entries = sorted((common / "worktrees").iterdir())
+    except OSError:
+        entries = []
+    dirs = [] if b"bare" in main else [common]
+    dirs += [a for a in entries if os.path.isfile(a / "gitdir")]
+    # ref is never b"" here, so this is activation's test: both unset (None), or both set to
+    # the same non-empty value.
+    return [a for a in dirs if _hooks_path_at(repo, f"--git-dir={a}") != ref]
 
 
 def _remote_head_current(repo: Path, rev: str) -> bool | None:
@@ -777,7 +816,7 @@ def _dry_activation(repo: Path, rev: str, script: str) -> tuple[Path, Path] | st
 def secret_guard_status(repo: Path) -> tuple[str, str] | None:
     """``(status, hint)`` for the secret guard in the clone at ``repo``; None when ``repo`` is
     not a git checkout or ships no guard (nothing to activate)."""
-    common = _git_raw(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = _git_bytes(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if common is None:
         return None
     rev = (_git_raw(repo, "rev-parse", "--verify", "--quiet",
@@ -794,13 +833,17 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
             return WARN, ("the remote default branch moved since the last fetch and may ship the "
                           "guard; run there: git fetch origin, then re-run doctor")
         return None
-    d = Path(common.strip())
+    # The git directory exactly as Git printed it, only its newline dropped: trimmed or decoded
+    # as text, a name ending in a space or a CR would be another directory, or none.
+    d = Path(os.fsdecode(common.removesuffix(b"\n")))
     again = f"run there: {GUARD_ACTIVATE}"
-    overrides = _worktree_overrides(repo)
-    if overrides:
-        return WARN, (f"worktrees set their own core.hooksPath ({', '.join(overrides)}), so Git "
-                      "there skips the guard; unset it in each (git -C <worktree> config "
-                      f"--worktree --unset core.hooksPath), then {again}")
+    diverging = _worktree_divergence(repo, d)
+    if diverging:
+        return WARN, ("the worktrees with these git directories resolve core.hooksPath "
+                      f"differently from here ({', '.join(map(_printable_path, diverging))}), "
+                      "so Git there would not run the guard; write core.hooksPath identically in "
+                      "every worktree (same absolute path, no trailing slash difference), or "
+                      f"unset it everywhere, then {again}")
 
     # Where Git looks for the hook, and nothing a branch could replace on the way.
     hooks_set = _git_raw(repo, "config", "--get", "core.hooksPath") is not None

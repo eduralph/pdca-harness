@@ -54,6 +54,8 @@ Instantiates [06 - Quality Cycle Guidelines](06-quality-cycle-guidelines.md) P4.
 - **Override convention** — where reviewer-specific override instructions are recorded when they exist (typically the PR review thread).
 - **Cross-version cherry-pick rules** if the project has them (direction, label, who picks).
 - **The master-vs-maintenance rule** for this project's release model (cite the project's own statement of it).
+- **The release-candidate rule** if the project tests release candidates — where a fix for a candidate goes while the candidate is tested, where everything else goes meanwhile, and how fixes travel between the lines (cite the project's own statement of it).
+- **The live lines** — which of the branches the map names are live now. They change at release steps (a release or candidate branch is created, a release ships, a maintenance branch is retired), so the branch map is updated at each such step, not only once at integration. Per §Maintenance below, that update goes through Act: an act-log entry (A6 append-only) recorded with that release step, never a mid-cycle edit.
 
 ### 3. Reproduction fixtures and runners
 
