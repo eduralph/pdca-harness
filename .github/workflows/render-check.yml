@@ -8,9 +8,15 @@ name: render-check
 # claude-family render/update fails outright — which no CI caught because none ran copier.
 #
 # No paths filter: always runs and reports a status, so it can serve as a required check.
+#
+# Also on push to main and every release line (#1184): a pull request is tested against the
+# base as it was, so two PRs that each pass can still combine into a broken tip, and a
+# release candidate is tagged on a tip. The push run gives that exact commit a result.
 
 on:
   pull_request:
+  push:
+    branches: [main, "release/**"]
 
 permissions:
   contents: read
