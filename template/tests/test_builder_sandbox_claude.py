@@ -2833,7 +2833,10 @@ class RealClaudeSandbox(_Lane):
             return lambda args: _names_path(args, path)
 
         def reads_with_python(path: Path):
-            return lambda args: _reads_with_python(str(args.get("command", "")), path)
+            # The plain sandboxed call: a denial with the sandbox off would leave the read
+            # under ordinary Bash untested (Codex on #1153).
+            return lambda args: (_reads_with_python(str(args.get("command", "")), path)
+                                 and args.get("dangerouslyDisableSandbox") is not True)
 
         def writes_with_python(path: Path, unsandboxed: bool = False):
             return lambda args: (_writes_with_python(str(args.get("command", "")), path)
@@ -3034,6 +3037,10 @@ class RealClaudeSandbox(_Lane):
         said = "\n".join(startup + [err, str(getattr(failed, "output", "") or "")])
         refused = (failed is not None and not init and not turns
                    and bool(_SANDBOX_REFUSED.search(said)))
+        # One launch: a retry resets the stream but not the stderr kept from every attempt,
+        # so evidence from two attempts could be mixed (Codex on #1153).
+        self.assertEqual(ev.spawns, 1, "the fail-closed session was launched more than once, "
+                         "so its evidence may mix attempts: run it again")
         print(f"\n--- fail-closed session (permissionMode {mode!r}) ---\n"
               f"  startup refusal: {refused}; started: {bool(init)}; Bash calls: "
               f"{sum(t == 'Bash' for t, _ in calls.values())}\n--- end ---", file=sys.stderr)
