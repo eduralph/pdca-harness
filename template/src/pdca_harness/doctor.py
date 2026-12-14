@@ -651,11 +651,12 @@ def _git_bytes(repo: Path, *args: str) -> bytes | None:
     return r.stdout if r.returncode == 0 else None
 
 
-def _printable_path(path: Path) -> str:
+def _printable_path(path: Path | str) -> str:
     """``path`` for a hint, escaped where a terminal would not show it as written: a byte that
     is not UTF-8 as ``\\xNN``, a control or format character by the rule of handoff's
     ``_printable`` (``\\r``, ``\\x1b``, ``\\u202e``). Printing the row then cannot fail on a
-    name, and a name cannot hide or forge a line of the report."""
+    name, and a name cannot hide or forge a line of the report. A ``str`` is escaped as written,
+    never re-parsed as a ``Path`` (which would turn ``./hooks/`` into ``hooks``)."""
     text = os.fsencode(path).decode("utf-8", "backslashreplace")
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
                    for c in text)
@@ -855,8 +856,8 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
         hp = Path(hooks_path)
         if not hp.is_absolute() or _crosses_work_tree(hp) or \
                 _crosses_work_tree(hp / "pre-commit"):
-            return WARN, (f"core.hooksPath ({hooks_path}) is relative or passes through a work "
-                          f"tree, where a branch could replace the hook; {again}")
+            return WARN, (f"core.hooksPath ({_printable_path(hooks_path)}) is relative or passes "
+                          f"through a work tree, where a branch could replace the hook; {again}")
         hook_file = hp / "pre-commit"
         hook = (_read_bytes(hook_file) or b"").decode(errors="replace")
         wired = _GUARD_REQ in hook.splitlines()
@@ -867,7 +868,7 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
     watched = (*_GUARD_ARTIFACTS, *(() if hooks_set else ("hooks", "hooks/pre-commit")))
     links = [n for n in watched if (d / n).is_symlink()]
     if links:
-        return WARN, f"{', '.join(links)} in {d} is a symlink; {again}"
+        return WARN, f"{', '.join(links)} in {_printable_path(d)} is a symlink; {again}"
     if not (wired and os.access(hook_file, os.X_OK) and os.access(d / "secret-guard-run", os.X_OK)):
         return WARN, f"not active in this clone; {again}"
 
@@ -880,8 +881,9 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
     recorded = (_read_bytes(d / "secret-guard-pre-commit") or b"").decode(errors="replace").strip()
     for which, exe in (("on PATH", on_path), ("recorded", recorded)):
         if exe and _in_repo_worktrees(Path(exe), roots, git_dir):
-            return WARN, (f"the pre-commit {which} ({exe}) is in a checkout of this repository, "
-                          f"where a branch can replace it; put the pipx one first on PATH, then {again}")
+            return WARN, (f"the pre-commit {which} ({_printable_path(exe)}) is in a checkout of "
+                          "this repository, where a branch can replace it; put the pipx one first "
+                          f"on PATH, then {again}")
     legacy = d / "hooks" / "pre-commit.legacy"
     if not hooks_set and (legacy.exists() or legacy.is_symlink()):
         approved = (_read_bytes(d / "secret-guard-legacy.approved") or b"").decode().strip()

@@ -1404,3 +1404,90 @@ class SecretGuard(unittest.TestCase):
         self.assertEqual(self._status(), (doctor.OK, ""))
         legacy.chmod(0o644)
         self.assertIn("not executable", self._status()[1])
+
+    # Every name a secret-guard hint inserts is escaped by _printable_path's rule, applied to the
+    # value as doctor holds it, so a name cannot garble or forge a line of the report (#1181).
+    # The names are written as escape sequences, so no raw control or bidi character sits in
+    # this file, and each hint is checked printable before it is compared: a failure then
+    # prints the hint escaped, through repr(), not raw into the test log.
+    def _assert_printable(self, hint: str) -> None:
+        self.assertTrue(hint.isprintable(), repr(hint))
+        hint.encode("utf-8")                             # no lone surrogate reaches print()
+
+    def _name_or_skip(self, raw: bytes) -> str:
+        """``raw`` as a path component, or skip when this file system refuses it."""
+        name = os.fsdecode(raw)
+        try:
+            (self.tmp / f"probe-{name}").mkdir(exist_ok=True)
+        except OSError:
+            self.skipTest(f"this file system refuses the name {raw!r}")
+        return name
+
+    def test_a_symlinked_artifact_names_the_git_directory_printably(self) -> None:
+        cases = ((b"bare.git", "bare.git"), (b"bare.git\x1b[2K", "bare.git\\x1b[2K"),
+                 (b"bare.git\r", "bare.git\\r"), (b"bare\xe9.git", "bare\\xe9.git"))
+        for i, (raw, shown) in enumerate(cases):
+            with self.subTest(name=raw):
+                bare = self._bare(self.tmp.resolve() / str(i), self._name_or_skip(raw))
+                self._activate()
+                runner = self.d / "secret-guard-run"
+                moved = self.tmp / f"runner-copy-{i}"
+                runner.rename(moved)
+                runner.symlink_to(moved)
+                status, hint = self._status()
+                self.assertEqual(status, doctor.WARN, repr(hint))
+                self._assert_printable(hint)
+                self.assertEqual(hint, f"secret-guard-run in {bare.parent}/{shown} is a symlink; "
+                                       f"run there: {doctor.GUARD_ACTIVATE}")
+
+    def test_a_relative_hooks_path_is_named_printably_and_as_written(self) -> None:
+        self._activate()
+        # ./hooks/ is printed as written, not normalized to hooks as Path("./hooks/") would be.
+        # \u202e is RIGHT-TO-LEFT OVERRIDE, a format character.
+        for value, shown in (("./hooks/", "./hooks/"), ("rel\x1b[2Khooks", "rel\\x1b[2Khooks"),
+                             ("rel\u202ehooks", "rel\\u202ehooks")):
+            with self.subTest(value=value):
+                _git(self.clone, "config", "core.hooksPath", value)
+                status, hint = self._status()
+                self.assertEqual(status, doctor.WARN, repr(hint))
+                self._assert_printable(hint)
+                self.assertEqual(hint, f"core.hooksPath ({shown}) is relative or passes through a "
+                                       "work tree, where a branch could replace the hook; run "
+                                       f"there: {doctor.GUARD_ACTIVATE}")
+
+    def _pre_commit_hint(self, which: str, shown: str) -> str:
+        return (f"the pre-commit {which} ({shown}) is in a checkout of this repository, where a "
+                "branch can replace it; put the pipx one first on PATH, then run there: "
+                f"{doctor.GUARD_ACTIVATE}")
+
+    def test_a_pre_commit_on_path_in_the_clone_is_named_printably(self) -> None:
+        self._activate()
+        cases = ((b".venv", ".venv"), (b".venv\x1b[2K", ".venv\\x1b[2K"),
+                 (b".venv\xe9", ".venv\\xe9"))
+        for raw, shown in cases:
+            with self.subTest(name=raw):
+                inside = self.clone / self._name_or_skip(raw) / "bin"
+                inside.mkdir(parents=True)
+                (inside / "pre-commit").symlink_to(self.tmp / "bin" / "pre-commit")
+                with mock.patch.dict(os.environ,
+                                     {"PATH": f"{inside}{os.pathsep}{os.environ['PATH']}"}):
+                    status, hint = self._status()
+                self.assertEqual(status, doctor.WARN, repr(hint))
+                self._assert_printable(hint)
+                self.assertEqual(hint, self._pre_commit_hint(
+                    "on PATH", f"{self.clone}/{shown}/bin/pre-commit"))
+
+    def test_a_recorded_pre_commit_in_the_clone_is_named_printably(self) -> None:
+        # Recorded is read with errors="replace": a bad byte is already U+FFFD (written \ufffd
+        # below), which is printable and is kept as it is.
+        self._activate()
+        recorded = self.d / "secret-guard-pre-commit"
+        for raw, shown in ((b"tool", "tool"), (b"tool\x1b[2K", "tool\\x1b[2K"),
+                           (b"tool\xe9", "tool\ufffd")):
+            with self.subTest(name=raw):
+                recorded.write_bytes(os.fsencode(self.clone) + b"/" + raw + b"/pre-commit\n")
+                status, hint = self._status()
+                self.assertEqual(status, doctor.WARN, repr(hint))
+                self._assert_printable(hint)
+                self.assertEqual(hint, self._pre_commit_hint(
+                    "recorded", f"{self.clone}/{shown}/pre-commit"))
