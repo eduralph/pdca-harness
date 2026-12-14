@@ -112,17 +112,19 @@ def advance(d: Path, cfg: Config) -> None:
             # §6 HUMAN item, and the human decides whether to split.
             _size_backstop(d, cfg)
             _say(f"→ {d.name}: Check — advisory reviewer{_headless_note(cfg.reviewer)}…")
-            leaves.run_review(d, cfg)  # leaf 2 — reviewer (advisory)
-            if cfg.advisory_leaves:  # optional extra advisory reviewers (issue #64)
-                _say(f"→ {d.name}: Check — advisory reviewers ({len(cfg.advisory_leaves)})…")
-                leaves.run_advisory_leaves(d, cfg)
+            # Leaf 2 — the reviewer (advisory) — and the optional extra advisory reviewers
+            # (issue #64): one after another, or together under
+            # [driver].check_leaf_concurrency (issue #1043).
+            leaves.run_check_leaves(d, cfg, before_advisory=lambda: _say(
+                f"→ {d.name}: Check — advisory reviewers ({len(cfg.advisory_leaves)})…"))
     elif s == state.CHECKED:
         # Trap-door recovery (#369): `check-gates.json` IS the CHECKED marker
         # (state.state), but the BUILT branch above runs gates → reviewer → advisory
-        # leaves as ONE indivisible step. A death in the window between the gate write
-        # and a model leaf (Ctrl-C, OOM, a killed session) landed the bundle HERE with
-        # that leaf never run — and nothing ever ran it again: assemble filled the
-        # missing-review placeholder and the only escape was hand-deleting
+        # leaves as ONE indivisible step (the leaves one after another, or concurrently
+        # under [driver].check_leaf_concurrency, #1043). A death in the window between
+        # the gate write and a model leaf (Ctrl-C, OOM, a killed session) landed the
+        # bundle HERE with that leaf never run — and nothing ever ran it again: assemble
+        # filled the missing-review placeholder and the only escape was hand-deleting
         # check-gates.json, re-paying the entire gate run. Recover the unfinished leaf
         # (no artifact and no SETTLED error log — `state.leaf_ran_and_failed`, the #138
         # failed-leaf discriminator) before assembly, preserving the paid gate record; a
@@ -163,7 +165,11 @@ def _resume_interrupted_check(d: Path, cfg: Config, close: str) -> None:
 
     Two shapes reach the recovery, not one: the leaf that never started (the window between
     the gate write and the leaf) and the leaf a death interrupted INSIDE its retry loop,
-    whose unfinished record is the only account of the attempts it made.
+    whose unfinished record is the only account of the attempts it made. Under
+    ``[driver].check_leaf_concurrency`` (#1043) a cancelled round leaves the same two: a
+    leaf it never started, and a running leaf it cancelled when a sibling raised (or on
+    Ctrl-C), which unwound unsettled. The recovered leaves run through the same runner as
+    the BUILT beat, at the same width.
     """
     if close:
         if not (d / "check-review.md").exists():
@@ -182,9 +188,7 @@ def _resume_interrupted_check(d: Path, cfg: Config, close: str) -> None:
         _say(f"→ {d.name}: Check — reviewer left no settled account of itself (it never "
              "ran, or a death inside its retry loop left an unfinished attempt record); "
              f"recovering it{_headless_note(cfg.reviewer)}…")
-        leaves.run_review(d, cfg)
-    if cfg.advisory_leaves:
-        leaves.run_advisory_leaves(d, cfg, only_missing=True)
+    leaves.run_check_leaves(d, cfg, resume=True)
 
 
 def run_issue(d: Path, cfg: Config) -> str:
