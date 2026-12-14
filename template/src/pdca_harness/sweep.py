@@ -42,7 +42,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import integrate, leaves, worktree
+from . import hold, integrate, leaves, worktree
 from .config import Config
 
 MODES = ("clean", "remove", "off")
@@ -228,6 +228,27 @@ def _lock_busy(wt: Path) -> bool:
         fh.close()
 
 
+def _held_lane(cfg: Config, wt: Path) -> str:
+    """Why the end-of-run sweep of a ``pdca flow`` run leaves lane ``wt`` as it is, for an
+    explicit ``pdca sweep`` (#1127): its owner stamp (:func:`worktree.owner_of`, beside the
+    lane, outside every bundle) names a bundle that run holds or stopped, or names none it
+    can tell while the run holds any. "" otherwise, and outside a flow run: ``pdca sweep``
+    itself sweeps it."""
+    if not hold.holding():
+        return ""
+    try:
+        owner = worktree.owner_of(wt)
+    except Exception:  # noqa: BLE001 — unreadable: it may be a held bundle's
+        owner = None
+    if not owner or not owner.startswith("issue_") or "/" in owner or os.sep in owner:
+        return ("its owner cannot be told, and this run holds a bundle (#1127): left for "
+                "`pdca sweep`")
+    if hold.held(cfg.bundle_root / owner) is None:
+        return ""
+    return (f"it holds the build of {owner}, which this run holds or stopped (#1127): left "
+            f"for `pdca sweep`, once {owner} is checked by hand")
+
+
 def _remove_tree(primary: Path, wt: Path) -> bool:
     """``git worktree remove`` with the rmtree + prune fallback (the drift.py pattern),
     plus the owner sidecar. Refuses (False) anything not REGISTERED as a worktree of
@@ -346,6 +367,10 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
                 if not _registered_worktree(primary, lane_wt):
                     lines.append(f"sweep: left {lane_wt.name} (not a worktree "
                                  f"registered to {primary.name} — not ours to touch)")
+                    continue
+                # A lane a held bundle's build is in stays as the run found it (#1127).
+                if held := _held_lane(cfg, lane_wt):
+                    lines.append(f"sweep: left {lane_wt.name} ({held})")
                     continue
                 # Dry-run probes contention without opening the sidecar for write
                 # (#297 review round 9) — see the integ loop above.

@@ -15,7 +15,7 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
-from . import brief, signoff
+from . import brief, hold, signoff
 
 # The ordered states a bundle moves through. The terminal/halted states
 # (UNPLANNED, AWAITING_SIGNOFF, COMPLETE) are where the driver stops and a human
@@ -30,9 +30,12 @@ ITERATE_PLAN = "ITERATE_PLAN"  # sign-off chose iterate-to-Plan
 COMPLETE = "COMPLETE"  # sign-off accepted — bundle frozen
 DISCONTINUED = "DISCONTINUED"  # sign-off chose discontinue — deliberately abandoned, no transition
 RESOLVED = "RESOLVED"  # briefless tracker bundle; notes.json records a terminal tracker resolution
+# Never read off files: what a `pdca flow` run reads for a bundle it holds because a Do of
+# that run named it, or the bundle root, as changed (#1127, `hold`). Nothing of it is opened.
+HELD = "HELD"
 
 # States where the driver does nothing (human work, or done).
-HALTED = {UNPLANNED, AWAITING_SIGNOFF, COMPLETE, DISCONTINUED, RESOLVED}
+HALTED = {UNPLANNED, AWAITING_SIGNOFF, COMPLETE, DISCONTINUED, RESOLVED, HELD}
 
 # Terminal-FINISHED states (issue #317): the cycle is over and the bundle's files are
 # final — accepted (COMPLETE), deliberately abandoned (DISCONTINUED), or settled in the
@@ -501,7 +504,17 @@ def replan_archives(d: Path) -> list[tuple[int, Path]]:
 
 
 def state(d: Path) -> str:
-    """Return the bundle's state from the files present (docs 03 §state)."""
+    """Return the bundle's state from the files present (docs 03 §state) — or
+    :data:`HELD`, opening nothing, for a bundle the calling ``pdca flow`` run holds
+    (#1127): every decision that run takes reads a bundle's state here first."""
+    if hold.held(d) is not None:
+        return HELD
+    s = _state(d)
+    hold.read(d, s)
+    return s
+
+
+def _state(d: Path) -> str:
     bp = d / "brief.md"
     # Do is done when there's a patch — OR, on the close-disposition fast path, the
     # close marker that stands in for it (a close bundle never builds a patch.diff).

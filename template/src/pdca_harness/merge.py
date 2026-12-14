@@ -756,9 +756,10 @@ def _target_base(cfg: Config, d: Path, pr_url: str) -> tuple[str, str]:
     or no usable ``Repo + branch target`` in it, there is no target and the PR is refused. A
     target that is a branch another bundle of this batch published (#411 route 2,
     ``publish._batch_branch_producer``) is refused before this asks the host anything,
-    whatever base the PR is on. Otherwise the PR's base is read (``_pr_head``); a PR on
-    another base is retargeted (``gh pr edit --base``) and its base read again, and only a
-    read that reports ``target`` lets the merge go on. ``_merge_one`` calls this before the
+    whatever base the PR is on; so is every target while a ``pdca flow`` run holds a bundle
+    (#1127), whose record it does not read. Otherwise the PR's base is read (``_pr_head``); a
+    PR on another base is retargeted (``gh pr edit --base``) and its base read again, and only
+    a read that reports ``target`` lets the merge go on. ``_merge_one`` calls this before the
     ready-mark, so a refusal leaves the PR draft or ready, as it found it: nothing to undo."""
     if not (d / "brief.md").is_file():
         return "", ("it has no brief.md, so there is no target base to check its PR's base "
@@ -768,6 +769,8 @@ def _target_base(cfg: Config, d: Path, pr_url: str) -> tuple[str, str]:
         return "", (f"its brief has no usable `Repo + branch target` (repo {repo_spec!r}, base "
                     f"{target!r}), so there is no target base to check its PR's base against")
     producer = publish._batch_branch_producer(cfg, d, repo_spec, target)
+    if isinstance(producer, publish.HeldProducer):   # a held bundle may be it (#1127)
+        return "", str(producer)
     if producer:
         return "", (f"its target base `{target}` is the branch {producer} produced in this "
                     f"batch, not a shared base. {publish.MERGE_BASE_FIX}")

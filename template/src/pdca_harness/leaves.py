@@ -63,6 +63,7 @@ from . import families
 from . import gates
 from . import guard
 from . import handoff
+from . import hold
 from . import progress
 from . import sources
 from . import state
@@ -1664,8 +1665,8 @@ def _known_targets(cfg: Config) -> list[Path]:
             continue
         if p.is_dir() and p not in out:
             out.append(p)
-    for b in sorted(cfg.bundle_root.glob("issue_*")) + \
-            sorted(cfg.bundle_root.glob("completed/issue_*")):
+    for b in hold.unheld(sorted(cfg.bundle_root.glob("issue_*"))   # not a held one, #1127
+                         + sorted(cfg.bundle_root.glob("completed/issue_*"))):
         p = _primary_checkout(b, cfg)
         if p is not None and p not in out:
             out.append(p)
@@ -4409,7 +4410,11 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
         held = state.later_beat_evidence(d)
     except OSError:
         held = []
-    if now == state.BUILT:
+    if now == state.HELD:   # read off no file: the `pdca flow` run driving it stopped it
+        advice = ("the `pdca flow` run driving it reads it no further (#1127); its `flow:` "
+                  "line says why, and what to check by hand before a plain re-run (`pdca "
+                  f"run {issue}`).")
+    elif now == state.BUILT:
         advice = (f"the bundle now reads {now}, so a plain re-run (`pdca run {issue}`) runs "
                   "CHECK on that unfinished patch.diff, not Do. To rebuild instead, move "
                   "patch.diff out of the bundle first.")
@@ -7112,8 +7117,10 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     record of the bundle root (:func:`_sibling_record`): the bundles outside this Do's that
     changed meanwhile (:func:`_siblings_changed`, #1038), returned third and on their own,
     never among the git paths. Each is named on its own line there, so a builder that failed
-    or raised, whose caller reads none of what this returns, still has them named. Never
-    raises."""
+    or raised, whose caller reads none of what this returns, still has them named — and each
+    is handed, here, to the ``pdca flow`` run driving this Do, if one is (:func:`hold.named`,
+    #1127): every way the Do ends passes through this, before the beat that ran it returns.
+    Never raises."""
     if unconfined:
         with contextlib.suppress(Exception):
             print(f"leaves: {d.name} — the Do builder ran unconfined ({unconfined}): no "
@@ -7123,7 +7130,9 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     if lane is not None:
         changed = list(dict.fromkeys(
             [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]))
-    return changed, linked, (_siblings_changed(d, watch) if watch is not None else [])
+    strayed = _siblings_changed(d, watch) if watch is not None else []
+    hold.named(d, strayed)
+    return changed, linked, strayed
 
 
 def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *,
@@ -10497,8 +10506,9 @@ def _brief_snapshot(cfg: Config) -> dict[str, str]:
     `do_plan_batch` so a single-bundle session's PLAN reach is snapshotted the same
     way a batch session's is, #480). An unfilled template copy is NOT briefed (round
     2 — the same placeholder semantics as `state.state()`, #113): the session
-    replaces it with a real brief that must get its plan review."""
-    return {d.name: _brief_sha(d) for d in cfg.bundle_root.glob("issue_*")
+    replaces it with a real brief that must get its plan review. A bundle a running
+    flow holds (#1127) is in neither this nor `_fresh_plan_briefs`: never read or reviewed."""
+    return {d.name: _brief_sha(d) for d in hold.unheld(cfg.bundle_root.glob("issue_*"))
             if (d / "brief.md").exists() and not brief.is_placeholder(d / "brief.md")}
 
 
@@ -10516,7 +10526,7 @@ def _fresh_plan_briefs(cfg: Config, briefed_before: dict[str, str]) -> list[Path
     itself — the one choke point both Plan paths funnel through — so a bundle
     marked terminal by a split accepted mid-session is filtered there whether it
     reached this list or not."""
-    return sorted(d for d in cfg.bundle_root.glob("issue_*")
+    return sorted(d for d in hold.unheld(cfg.bundle_root.glob("issue_*"))
                   if (d / "brief.md").exists()
                   and (d.name not in briefed_before
                        or _brief_sha(d) != briefed_before[d.name]))

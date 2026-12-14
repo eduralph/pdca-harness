@@ -19,9 +19,9 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from . import (act, brief, cleanup, doctor, drift, drive_claim, driver, flow, gates, leaves,
-               manual_test, merged, publish, queue, record, registry, revalidate, revert,
-               signoff, sizing, split, state, sweep, triage, waves, worktree)
+from . import (act, brief, cleanup, doctor, drift, drive_claim, driver, flow, gates, hold,
+               leaves, manual_test, merged, publish, queue, record, registry, revalidate,
+               revert, signoff, sizing, split, state, sweep, triage, waves, worktree)
 from .config import Config
 
 
@@ -805,17 +805,22 @@ def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
     return _RC_HELD if holds else 0
 
 
-def _report_entry(cfg: Config, iid: str, st: str) -> None:
+def _report_entry(cfg: Config, iid: str, st: str, why: str | None = None) -> None:
     """One bundle's stdout report in the single-id shape: the documented ``state<TAB>path``
     machine contract, plus the §6 listing when it stopped for the human.
 
     One shape for every bundle the run answers for, named or adopted (#473) — so a caller
     parsing stdout reads the same two fields for each, and the run cannot describe a child
     it drove in a format it never described the named id in.
+
+    ``why`` is the bundle's ``holds`` value. A bundle the run held because a Do of it named
+    the bundle, or the root, as changed, or because it was scheduled on or beside such a one
+    (#1127, :func:`hold.is_cause`), gets no §6 listing: its files are no evidence for this
+    run, which reports the state it read before the hold, so none of them is read here.
     """
     d = cfg.bundle(iid)
     print(f"{st}\t{d}")
-    if st == state.AWAITING_SIGNOFF:
+    if st == state.AWAITING_SIGNOFF and not hold.is_cause(why):
         for it in signoff.open_needs_human(d / "SUMMARY.md"):
             print(f"    {it}")
 
@@ -850,10 +855,10 @@ def _report_single(cfg: Config, iid: str, results: dict[str, str],
     only come from an adoption (pinned by
     ``test_a_single_id_run_that_adopts_nothing_still_prints_exactly_one_line``).
     """
-    _report_entry(cfg, iid, results[iid])
+    _report_entry(cfg, iid, results[iid], (holds or {}).get(iid))
     for other in sorted(results):
         if other != iid:
-            _report_entry(cfg, other, results[other])
+            _report_entry(cfg, other, results[other], (holds or {}).get(other))
     return _results_rc(results, ok=(*_FLOW_OK, state.AWAITING_SIGNOFF), holds=holds)
 
 
