@@ -625,8 +625,10 @@ def failing_dependencies(brief_path, cfg) -> list[str]:
 # it. Doctor does not re-implement the guard's rules: it runs the default branch's reviewed
 # activation script in a throwaway shared copy of the clone and compares every artifact it
 # writes, byte for byte, with the clone's own, so drift, a stale version or a modified hook,
-# runner or policy all show up as a difference. The one exception is activation's worktree
-# core.hooksPath rule (_worktree_divergence): that copy has no worktrees, so doctor applies it.
+# runner or policy all show up as a difference. There are two exceptions, both rules on the
+# clone's own core.hooksPath that the copy cannot see, so doctor applies them: activation's
+# newline rule (checked first, as activation does) and its worktree rule (_worktree_divergence),
+# since that copy has no worktrees.
 GUARD_SCRIPT = ".secret-guard/activate.sh"
 GUARD_ACTIVATE = ('s=$(PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin git show '
                   'refs/remotes/origin/HEAD:.secret-guard/activate.sh) && /bin/sh -c "$s" activate')
@@ -838,6 +840,11 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
     # as text, a name ending in a space or a CR would be another directory, or none.
     d = Path(os.fsdecode(common.removesuffix(b"\n")))
     again = f"run there: {GUARD_ACTIVATE}"
+    # Activation's newline rule comes before its other core.hooksPath rules. The value is read
+    # as activation reads it (bytes, one trailing newline dropped), so a CR is not a newline.
+    if b"\n" in (_hooks_path_at(repo) or b""):
+        return WARN, ("core.hooksPath contains a newline, which the guard cannot compare "
+                      f"reliably; set a plain absolute path, then {again}")
     diverging = _worktree_divergence(repo, d)
     if diverging:
         return WARN, ("the worktrees with these git directories resolve core.hooksPath "
