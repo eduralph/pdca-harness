@@ -31,7 +31,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import brief, gates, leaves, merged, progress, state, waves, worktree
+from . import brief, gates, hold, leaves, merged, progress, state, waves, worktree
 # Aliased: `publish()` builds a local `record = {...}` (its publish.json payload,
 # below) that would shadow the module name at the #317 call-in.
 from . import record as record_mod
@@ -768,7 +768,11 @@ def _checkout_path(cfg: Config, repo_spec: str) -> Path:
 
 
 def _publish_record(d: Path) -> dict | None:
-    """The bundle's ``publish.json`` (the recorded PR/branch), or None if absent/unreadable."""
+    """The bundle's ``publish.json`` (the recorded PR/branch), or None if absent/unreadable —
+    or if a running ``pdca flow`` holds the bundle (#1127): that run reads no record of it,
+    so a held ``Stacks on`` parent's branch, or a held prerequisite's PR, is unknown to it."""
+    if hold.held(d) is not None:
+        return None
     pj = d / "publish.json"
     if not pj.exists():
         return None
@@ -1129,6 +1133,8 @@ def _merge_base_refusal(cfg: Config, d: Path, repo_spec: str, pr_base: str, base
                 f"base `{base}` — that branch is one this run produced (a `Stacks on:` "
                 f"prereq's fix branch / a recorded integration branch). {fix}")
     producer = _batch_branch_producer(cfg, d, repo_spec, pr_base)
+    if isinstance(producer, HeldProducer):
+        return f"publish: {producer}"
     if producer:
         return (f"publish: {d.name} would open its PR against `{pr_base}` — its own target "
                 f"base `{base}`, but that base is the branch {producer} produced in this "
@@ -1159,9 +1165,37 @@ def merge_base_refusal(cfg: Config, d: Path) -> str:
         _pr_base(cfg, base, wave_base=wave_base, stack_branch=stack_branch), base)
 
 
+class HeldProducer(str):
+    """What a base guard's scan of the publish records answers while the calling ``pdca
+    flow`` run holds a bundle (#1127): not the name of a bundle that produced the branch, but
+    the guard's refusal, worded (:func:`held_base_refusal`). It is not empty, so a caller that
+    only asks whether some bundle produced the branch refuses on it too."""
+
+
+def held_base_refusal(d: Path, branch: str) -> str:
+    """Why a base guard (#411 merge mode, #927 none mode) refuses ``branch`` as ``d``'s base
+    while the calling ``pdca flow`` run holds a bundle (#1127), or "": it holds none, or this
+    is no flow run. Each guard reads the other bundles' publish records to tell whether
+    ``branch`` is one a bundle produced, and a held bundle's record is no evidence: whether it
+    produced ``branch`` is unknown. So the guard refuses, fail closed, naming the hold, and
+    reads no record at all (:func:`_batch_branch_producer`, :func:`_branch_producer`)."""
+    held = hold.holding()
+    if not held:
+        return ""
+    return (f"{d.name}'s base `{branch}` may be a branch that a bundle this run holds "
+            f"produced: this run holds {', '.join(held)} (each hold line says why), and it "
+            f"reads no publish record of a held bundle (#1127), so the base guard refuses. "
+            f"Once each is checked by hand, `pdca publish {d.name.removeprefix('issue_')}` "
+            f"checks the base again.")
+
+
 def _batch_branch_producer(cfg: Config, d: Path, repo_spec: str, branch: str) -> str:
     """The name of another bundle in this batch whose published branch is ``branch``
-    (in the same repo), or "". Reads the siblings' ``publish.json`` records — no network."""
+    (in the same repo), or "". Reads the siblings' ``publish.json`` records — no network.
+    While a running flow holds a bundle (#1127) it reads none: its answer is the refusal, a
+    :class:`HeldProducer`."""
+    if refusal := held_base_refusal(d, branch):
+        return HeldProducer(refusal)
     for sub in sorted(cfg.bundle_root.glob("issue_*")):
         if sub.resolve() == d.resolve():
             continue
@@ -1182,6 +1216,8 @@ def _none_base_refusal(cfg: Config, d: Path, base: str) -> str:
     ``Depends on`` and stack mode, not merge mode's text. Only the brief's own base is
     judged: no ``Stacks on`` parent's branch is one there (:func:`_stack_parents`)."""
     producer = _branch_producer(cfg, d, base)
+    if isinstance(producer, HeldProducer):
+        return f"publish: {producer}"
     if not producer:
         return ""
     return (f"publish: {d.name} targets `{base}`, the branch {producer} published, not a "
@@ -1286,7 +1322,10 @@ def _branch_producer(cfg: Config, d: Path, branch: str) -> str:
     and what it lets through is a draft PR on the wrong base, which nothing readies or
     merges. Likewise a record that reads but is no JSON object (a list, a string, a number),
     skipped, never raised on; and an object whose ``branch`` is missing or not a string names
-    no branch."""
+    no branch. While a running flow holds a bundle (#1127) no record is read: a held one's
+    branch is unknown, and the answer is the refusal, a :class:`HeldProducer`."""
+    if refusal := held_base_refusal(d, branch):
+        return HeldProducer(refusal)
     for sub in sorted(cfg.bundle_root.glob("issue_*")):
         if sub.resolve() == d.resolve():
             continue
@@ -1304,15 +1343,16 @@ def _others_build_on(cfg: Config, d: Path) -> bool:
     names ``d`` as a prerequisite, in ``Depends on``, ``Depends on (merged)`` or ``Stacks on``
     (:func:`waves.declared_deps`, #626). Merge mode picks its own merge method, so never there.
     Reads the briefs, no network; one that cannot be read names nothing, as this only decides
-    whether to warn."""
+    whether to warn. A bundle a running flow holds (#1127) names what the run scheduled it
+    with (:func:`waves.declared_deps`): its brief is not read."""
     if cfg.wave_mode != "stack":
         return False
     iid = d.name.removeprefix("issue_")
-    for bp in sorted(cfg.bundle_root.glob("issue_*/brief.md")):
-        if bp.parent.name == d.name:
+    for sub in sorted(cfg.bundle_root.glob("issue_*")):
+        if sub.name == d.name:
             continue
         try:
-            if iid in waves.declared_deps(bp):
+            if iid in waves.declared_deps(sub / "brief.md"):
                 return True
         except (OSError, ValueError):
             continue

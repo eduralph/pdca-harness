@@ -20,6 +20,7 @@ rebuilds; ``iterate-plan`` re-opens Plan) and bounded so a cycle can't spin fore
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import datetime
 import json
@@ -29,9 +30,9 @@ import threading
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
-from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, integrate, lane,
-               leaves, merge, merged, preflight, publish, queue, signoff, size_signal, sources,
-               split, state, sweep, waves)
+from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, hold, integrate,
+               lane, leaves, merge, merged, preflight, publish, queue, signoff, size_signal,
+               sources, split, state, sweep, waves)
 from .config import Config
 
 
@@ -60,7 +61,12 @@ def _isolate(d: Path, what: str, fn):
     and let the others proceed — never lose a batch's progress to one bad bundle
     (testbed issue #3). KeyboardInterrupt / SystemExit propagate (only ``Exception``
     is contained), so a human ^C still stops the run.
+
+    The one way the run takes a step on one bundle, so the one place that step is not taken
+    on a bundle the run holds (#1127, :mod:`hold`): None, with nothing run or read.
     """
+    if hold.held(d) is not None:
+        return None
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001 — deliberately broad: isolate the bundle
@@ -835,6 +841,14 @@ def _maybe_run_act(cfg: Config, today: str, *, any_complete: bool) -> None:
     """
     if not any_complete:
         return
+    held = hold.holding()
+    if held:
+        # Act, and the cadence check before it, read every frozen bundle as it stands
+        # (``act.frozen_bundles``): a held one too (#1127).
+        print(f"flow: Act not run — this run holds {', '.join(held)} (each hold line says "
+              f"why), and Act and its cadence check would read it as it stands. Once each is "
+              f"checked by hand, run `pdca act`.", file=sys.stderr)
+        return
     if act.act_due(cfg):
         leaves.run_act(cfg, today)
     else:
@@ -947,9 +961,14 @@ def _advance_one(cfg: Config, d: Path) -> bool:
     """Advance bundle ``d`` by ONE beat (``driver.advance``), isolated; return whether its
     file-state changed = it progressed. A raising leaf is contained → state unchanged →
     ``False``, so the bundle drops out of the sweep (a later ``_drive_and_act`` pass
-    re-drives it) and no round can spin forever. Progress is the termination condition."""
+    re-drives it) and no round can spin forever. Progress is the termination condition.
+
+    Its return is the naming moment (#1127): a Do this beat ran that named other bundles, or
+    the bundle root, as changed handed the names to the run before it ended, however it
+    ended (``leaves._after_builder``), so each hold begins here (:func:`hold.begin`)."""
     before = state.state(d)
     _isolate(d, "build/check", lambda: driver.advance(d, cfg))
+    hold.begin()
     return state.state(d) != before
 
 
@@ -1039,7 +1058,9 @@ def _run_beat_round_pooled(
                 inflight.add(d.name)
             changed = False  # if _advance_one raises, the finally must not UnboundLocalError
             try:
-                changed = _advance_one(cfg, d)
+                # Still running, asked as the serial sweep asks it: one beat of a bundle
+                # queued behind another on this slot may have ended its run (#1127).
+                changed = _running(d) and _advance_one(cfg, d)
             finally:
                 with cond:
                     if changed:
@@ -1047,7 +1068,10 @@ def _run_beat_round_pooled(
                     inflight.discard(d.name)
                     cond.notify_all()
 
-    threads = [threading.Thread(target=run_slot, args=(s, ds), name=f"pdca-lane{s}")
+    # Each lane runs in a copy of the run's context, so what the run keeps there (its hold,
+    # #1127) is the lane's too: a thread otherwise starts with an empty one.
+    threads = [threading.Thread(target=contextvars.copy_context().run, args=(run_slot, s, ds),
+                                name=f"pdca-lane{s}")
                for s, ds in by_slot.items()]
     for t in threads:
         t.start()
@@ -1127,6 +1151,7 @@ def _record_mtime(d: Path) -> int | None:
 # Shared multi-bundle driver: compute waves → per wave (drive → cheap-first sign-off →
 # publish → fold onto the integration branch the next wave builds on) → Act once (docs 09).
 # ----------------------------------------------------------------------------
+@hold.drives
 def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
               held: set[str] | frozenset[str] = frozenset(),
               requested: Collection[str] | None = None,
@@ -3546,6 +3571,15 @@ def _real(p: Path) -> Path | None:
         return None
 
 
+def _child(cfg: Config, cid: str) -> Path | None:
+    """The bundle a split's lineage names as its child ``cid`` (``cfg.bundle``), or None
+    when this run holds that bundle (#1127, :mod:`hold`): the one way a lineage walk reaches
+    a child, so no walk adopts, walks through, reads or names a held one. Its own hold line
+    already says what it is."""
+    d = cfg.bundle(cid)
+    return None if hold.held(d) is not None else d
+
+
 def _inside_bundle_root(cfg: Config, d: Path) -> bool:
     """True iff ``d`` is REALLY a direct child of the bundle root — symlinks resolved.
 
@@ -3781,7 +3815,9 @@ def _adoptable(cfg: Config, parent: Path, *, known: set[str],
     seen: set[str] = set()
     seen_real: set[Path] = set()
     for cid in ids:
-        d = cfg.bundle(cid)
+        d = _child(cfg, cid)
+        if d is None:
+            continue
         if d.name in seen:
             # One bundle, one adoption. A hand-edited record listing a child twice (or twice
             # in two spellings that resolve to one bundle) would otherwise be adopted twice:
@@ -4134,6 +4170,7 @@ def _pass_pool(allowance: int, wave_list: list[list[Path]]) -> int:
     return allowance * len(wave_list)
 
 
+@hold.drives
 def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 max_passes: int | None = None, same_wave: _SameWave | None = None) -> int:
     """Drive ONE wave's bundles to all-terminal (COMPLETE / DISCONTINUED) with iteration,
@@ -4181,7 +4218,9 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     settle_failed: set[str] = set()
     for _ in range(max_passes):
         used += 1
-        before = [state.state(d) for d in wave]
+        # By name: a bundle may leave `wave` during the pass (#1127, a hold), and a shorter
+        # list is no progress of the bundles still on it.
+        before = {d.name: state.state(d) for d in wave}
         # A bundle whose iterate-plan is parked to the next run is not planned, so not
         # built, in this one (#782): it would be rebuilt beside the bundles it was refused for.
         # While this wave auto-iterates, the Check it drives records `rounds = "settled"` gate
@@ -4241,7 +4280,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
             # `max_auto_iters` (clamped below `max_passes`) bounds how many passes this can
             # consume, after which `_maybe_auto_iterate` declines, the bundle stays
             # AWAITING_SIGNOFF, and it reaches the human through `pending`.
-            if not auto_iterated and [state.state(d) for d in wave] == before:
+            if not auto_iterated and all(state.state(d) == before.get(d.name) for d in wave):
                 # Genuinely stuck (all terminal / planner declined an UNPLANNED) — but an
                 # ITERATE_* bundle here is progress the driver can no longer make. One the
                 # same-wave check settled is named with its own step instead (#782).
@@ -4379,8 +4418,8 @@ def _warn_stranded_split_children(cfg: Config, bundles: list[Path],
             for cid in _lineage_children(record):
                 if not _PLAIN_ID.fullmatch(cid):
                     continue
-                cd = cfg.bundle(cid)
-                if cd.name in examined:
+                cd = _child(cfg, cid)
+                if cd is None or cd.name in examined:
                     continue
                 real = _real(cd)
                 if real is None or not _inside_bundle_root(cfg, cd) or not cd.exists():
@@ -4448,8 +4487,8 @@ def _offered_by_seeds(cfg: Config, seeds: list[Path]) -> frozenset[str]:
             for cid in _lineage_children(split.read_lineage(parent) or {}):
                 if not _PLAIN_ID.fullmatch(cid):
                     continue
-                d = cfg.bundle(cid)
-                if not _inside_bundle_root(cfg, d):
+                d = _child(cfg, cid)
+                if d is None or not _inside_bundle_root(cfg, d):
                     continue
                 s = state.state(d)
                 if s in _TERMINAL:
@@ -4464,6 +4503,7 @@ def _offered_by_seeds(cfg: Config, seeds: list[Path]) -> frozenset[str]:
     return frozenset(offered)
 
 
+@hold.scoped
 def _drive_and_act(
     cfg: Config,
     bundles: list[Path],
@@ -4687,6 +4727,11 @@ def _drive_and_act(
     # every target.
     rerun = integrate.Rerun(run_batch)
     finished = _finished_named(cfg, batch, batch_names)
+    # The run's schedule, as its hold takes a bundle off it (#1127, :mod:`hold`): once a Do
+    # of the run names a bundle, it leaves every one of these lists, and so does each bundle
+    # scheduled to build on or beside it. Nothing below asks the hold about a bundle.
+    hold.schedule(drive=bundles, waves=wave_list, lists=(accepted, finished, adopt_seeds),
+                  pushed=pushed)
     if do_publish and cfg.wave_mode == "stack":
         _carry_finished(cfg, bundles, finished,
                         batch=run_batch, integ=integ, folded_tips=folded_tips,
@@ -5131,6 +5176,7 @@ def _report_late_rewrites(cfg: Config, accepted: list[Path], carried: Mapping[st
 # ----------------------------------------------------------------------------
 # Batch flow — one Plan session briefs several issues; build all, then sign off.
 # ----------------------------------------------------------------------------
+@hold.scoped
 def flow_batch(
     cfg: Config,
     *,
@@ -5265,6 +5311,7 @@ def _claim_swept(claims: drive_claim.Run, bundles: list[Path]) -> list[Path]:
 # ----------------------------------------------------------------------------
 # Id-seeded flow — drive specific already-briefed bundles, no Plan beat.
 # ----------------------------------------------------------------------------
+@hold.scoped
 def flow_ids(
     cfg: Config,
     ids: list[str],

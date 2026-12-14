@@ -45,7 +45,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import state
+from . import hold, state
 from .config import Config
 
 # The record's key beside ``merge_eligible`` (#839): :func:`patch_hash` of the patch that
@@ -303,7 +303,11 @@ def _is_this_patch(d: Path, digest: object) -> bool:
 
 
 def _publish_record(d: Path) -> dict | None:
-    """The bundle's ``publish.json`` (the recorded PR), or ``None`` if absent/unreadable."""
+    """The bundle's ``publish.json`` (the recorded PR), or ``None`` if absent/unreadable — or
+    if a running ``pdca flow`` holds the bundle (#1127): that run reads no record of it, so a
+    held prerequisite reads as not merged."""
+    if hold.held(d) is not None:
+        return None
     pj = d / "publish.json"
     if not pj.exists():
         return None

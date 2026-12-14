@@ -3084,10 +3084,10 @@ def _prerequisites(cfg: Config, d: Path) -> set[str]:
     """The bundles that bundle ``d``'s brief says it builds on (#747), by name: each one
     its ``Depends on``, ``Depends on (merged)`` or ``Stacks on`` names
     (:func:`waves.declared_deps`), found as the flow finds a prerequisite, an archived one
-    too (``find_bundle``). None for a bundle with no brief."""
-    bp = d / "brief.md"
-    return ({cfg.find_bundle(i).name for i in waves.declared_deps(bp)} if bp.exists()
-            else set())
+    too (``find_bundle``). None for a bundle with no brief. For a bundle a ``pdca flow`` run
+    holds (#1127), the ones that run scheduled it with, whatever is left of its brief."""
+    return {cfg.find_bundle(i).name
+            for i in waves.declared_deps(d / "brief.md", missing=[])}
 
 
 def _clash(wt: Path, branch: str, head: str, base_ref: str, paths: Sequence[str],

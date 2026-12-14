@@ -56,7 +56,8 @@ opens a **draft** PR. Act runs when its cadence is due, over frozen bundles.
    `patch.diff`, the test and `build-notes.md` into that directory.
 5. Once it stops, however it stopped, the driver compares the bundle with its listing. An
    input that changed or went is put back (#920); a planted Check or sign-off file holds
-   every later Do; an unconfined build that changed another bundle is refused (#1038).
+   every later Do; an unconfined build that changed another bundle is refused (#1038), and
+   a `pdca flow` run holds that bundle, with what it scheduled on it, to its end (#1127).
 6. Only then are Do's files copied in, `patch.diff` last, and the bundle reads `BUILT`.
 
 **One publish.** The publisher leaf works on a copy of the target that has no remote, with

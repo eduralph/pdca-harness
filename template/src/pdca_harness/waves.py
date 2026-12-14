@@ -47,11 +47,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import brief, merged, state
+from . import brief, hold, merged, state
 from .config import Config
 
 
-def declared_deps(bp: Path) -> list[str]:
+def declared_deps(bp: Path, *, missing: list[str] | None = None) -> list[str]:
     """Every declared prerequisite id of a brief — the union of ``Depends on``,
     ``Depends on (merged)`` (#107) and ``Stacks on`` (#123).
 
@@ -59,7 +59,18 @@ def declared_deps(bp: Path) -> list[str]:
     after that one" — because the integration branch carries the prerequisite's accepted
     diff into the dependent's base regardless of which field named it. The merged/stacks
     variants are kept for back-compat parsing and fold in here.
+
+    The one place a prerequisite edge is read, as :func:`conflict_map` is for ``Conflicts
+    with``. For a bundle the calling ``pdca flow`` run holds (#1127, :mod:`hold`), its brief
+    is not read again, nor asked whether it is there: its prerequisites are the ones the run
+    scheduled with (:func:`hold.scheduled_deps`). For any other bundle, ``missing`` (when
+    given) is the answer for a brief that does not exist.
     """
+    scheduled = hold.scheduled_deps(bp)
+    if scheduled is not None:
+        return scheduled
+    if missing is not None and not bp.exists():
+        return list(missing)
     return brief.depends_on(bp) + brief.depends_on_merged(bp) + brief.stacks_on(bp)
 
 
@@ -321,14 +332,24 @@ def conflict_map(cfg: Config, bundles: list[Path]) -> dict[str, set[str]]:
 
     A declared conflict naming a bundle outside the batch is moot (it cannot be
     co-scheduled with something that is not running) and is dropped.
+
+    The one place a ``Conflicts with`` edge is read. For a bundle the calling ``pdca flow``
+    run holds (#1127, :mod:`hold`), its brief is not read again: its edges are the ones the
+    run scheduled it with (:func:`hold.scheduled_conflicts`) — none for one it never
+    scheduled, and every bundle of the batch for one whose brief did not read then.
     """
     names = {b.name for b in bundles}
     conflicts: dict[str, set[str]] = {b.name: set() for b in bundles}
     for b in bundles:
-        bp = b / "brief.md"
-        if not bp.exists():
-            continue
-        for cid in brief.conflicts_with(bp):
+        declared = hold.scheduled_conflicts(b)
+        if declared is hold.ANY:
+            declared = [n.removeprefix("issue_") for n in names]
+        elif declared is None:
+            bp = b / "brief.md"
+            if not bp.exists():
+                continue
+            declared = brief.conflicts_with(bp)
+        for cid in declared:
             other = cfg.bundle(cid).name
             if other in names and other != b.name:
                 conflicts[b.name].add(other)
@@ -364,7 +385,11 @@ def compute_waves(cfg: Config, bundles: list[Path], *,
     straight to :func:`check_dep_graph`; in none mode only an edge inside the batch counts) —
     and, in merge mode, on a ``Merges with`` group (#412), and in none mode on an edge that
     can never land on its base (#844). No fields declared ⇒ one wave, sort-by-name.
+
+    The edges each bundle is levelled by are the ones a calling ``pdca flow`` run answers
+    every later question about it from (#1127, :func:`hold.capture`).
     """
+    hold.capture(bundles)
     # cycle / unresolved dep → ValueError, before any work
     check_dep_graph(cfg, bundles, offered=offered)
     by_name = {b.name: b for b in bundles}
@@ -478,7 +503,9 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
     the propagation to in-batch dependents are as in every mode.
     The schedulable remainder is a valid DAG that :func:`compute_waves` levels without
     raising. ``held`` maps each held bundle name to a one-line reason for the caller to
-    report."""
+    report. As in :func:`compute_waves`, a calling ``pdca flow`` run keeps the edges read
+    here (#1127, :func:`hold.capture`), of a bundle held here too."""
+    hold.capture(bundles)
     names = {b.name for b in bundles}
     by_name = {b.name: b for b in bundles}
     edges: dict[str, list[str]] = {}
