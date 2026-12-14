@@ -482,6 +482,125 @@ def _command_leaves(cfg: Config) -> dict[str, LeafConfig]:
     return out
 
 
+#: systemd's byte suffixes (base 1024), as ``config.memory_max_value`` accepts them.
+_BYTE_SUFFIX = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50,
+                "E": 1 << 60}
+
+
+#: Where :func:`_host_ram` reads the host's RAM (Linux).
+_MEMINFO = Path("/proc/meminfo")
+
+
+def _host_ram() -> int | None:
+    """Physical RAM in bytes (``/proc/meminfo`` ``MemTotal``), or None where it cannot be read."""
+    try:
+        for line in _MEMINFO.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _cap_bytes(bound: str, ram: int) -> int:
+    """A validated leaf memory bound (``"16G"``, ``"512M"``, ``"1000T"``, ``"50%"`` of
+    ``ram``) in bytes. ``bound`` is non-empty and passed ``config.memory_max_value``."""
+    if bound.endswith("%"):
+        return int(ram * float(bound[:-1]) / 100)
+    unit = _BYTE_SUFFIX.get(bound[-1].upper(), 1)
+    return int(float(bound[:-1] if unit > 1 else bound) * unit)
+
+
+def _check_leaf_budget(cfg: Config, ram: int | None) -> tuple[str, str] | None:
+    """``(status, detail)`` for the concurrent Check leaves' memory budget (#1043), or None
+    — no row — when no round fans out, so an instance that never opted in reads (and
+    ``--strict``s) exactly as before.
+
+    It has no bundle, so it cannot apply ``when``, and it cannot know which leaves a resumed
+    round (#369) still has to run. So it counts an upper bound instead: the widest set of
+    leaves that some round can run side by side. That is the command-mode reviewer, and
+    every command-mode advisory leaf that can run beside another leaf, once per id. Under
+    ``[leaves.advisory_selection] mode = "vendor-complement"`` (one advisory per round) it
+    is the largest-bounded advisory leaf.
+
+    Under the default selection, leaves that share an id never run together: they share one
+    artifact and error log, so a round that selects two of them runs one leaf at a time,
+    and a resumed round is due all of them or none. A leaf that no round can select without
+    another leaf of its id (``leaves._selected_with``: that one has no ``when``, or looks in
+    the same field for part of what this one looks for) therefore never runs beside another
+    leaf, and neither it nor its bound is counted: two leaves with one id and no ``when``,
+    or a conditional ``memory_max = "off"`` leaf beside an unconditional one of its id. Any
+    other leaf runs beside the rest in a round that selects it alone of its id, so the
+    largest bound among those stands for the id. The other ids can also run together in a
+    resumed round that finds a shared id done. With ``dup``, ``dup``, ``x``, ``y``, a
+    resume after the reviewer and ``dup`` ran runs ``x`` and ``y`` together.
+
+    How many of those run at once is the runner's own rule (``leaves._check_width``): an
+    interactive reviewer keeps every round to one leaf at a time, so it gets no row, and so
+    does a set of one. Per lane the ``width`` largest bounds can run at once; times
+    ``lanes``, that must fit in RAM. A leaf counts as bounded only if the host can enforce
+    its bound (``leaves._memory_cap_prefix``, the probe the spawn itself uses): without a
+    ``systemd-run --user --scope`` it runs unbounded, and then nothing bounds the total."""
+    from . import leaves  # lazy: doctor stays import-light
+    if leaves._configured_width(cfg) == 1:
+        return None  # before any leaf is read: not opted in, nothing printed, not even a note
+    complement = cfg.advisory_selection.get("mode") == "vendor-complement"
+    specs = cfg.advisory_leaves
+    ids = [spec.get("id") or "advisory" for spec in specs]
+    advisory: dict[str, list[LeafConfig]] = {}  # the command-mode leaves counted, by id
+    for n, (spec, leaf_id) in enumerate(zip(specs, ids)):
+        leaf = leaves._advisory_leaf(spec, "advisory", leaf_id)
+        if leaf.mode != "command":
+            continue  # a stub spawns nothing
+        if not complement and any(m != n and ids[m] == leaf_id
+                                  and leaves._selected_with(spec, specs[m])
+                                  for m in range(len(specs))):
+            continue  # never selected without another leaf of its id: never beside one
+        advisory.setdefault(leaf_id, []).append(leaf)
+    reviewer = cfg.reviewer.mode == "command"
+    # One id per leaf counted, so no duplicate id is left for the rule to collapse on.
+    width, _why = leaves._check_width(
+        cfg, int(reviewer) + (min(1, len(advisory)) if complement else len(advisory)), [])
+    if width <= 1:
+        return None
+    knob = f"[driver].check_leaf_concurrency = {getattr(cfg, 'check_leaf_concurrency', 1)!r}"
+    if ram is None:
+        return WARN, (f"{knob}, but host RAM is unknown (no /proc/meminfo) — cannot check "
+                      "the concurrent leaves' memory bounds against it")
+
+    def bound_of(leaf_id: str, leaf: LeafConfig) -> tuple[str, int | None, str]:
+        """(leaf, its bound in bytes — or None, and why it has none it can enforce)"""
+        bound = leaves._leaf_memory_bound(leaf, cfg)
+        if not bound or bound.lower() == "infinity":
+            return leaf_id, None, "no memory_max"
+        if not leaves._memory_cap_prefix(leaf, cfg):
+            return leaf_id, None, (f"memory_max {bound!r} unenforceable here (no usable "
+                                   "`systemd-run --user --scope`)")
+        return leaf_id, _cap_bytes(bound, ram), ""
+
+    def largest(cap: tuple[str, int | None, str]) -> float:  # unbounded is the largest
+        return float("inf") if cap[1] is None else cap[1]
+
+    caps = [bound_of("reviewer", cfg.reviewer)] if reviewer else []
+    pool = [max((bound_of(leaf_id, leaf) for leaf in group), key=largest)
+            for leaf_id, group in advisory.items()]
+    caps += [max(pool, key=largest)] if complement and pool else pool
+    unbounded = [f"{name} ({why})" for name, b, why in caps if b is None]
+    if unbounded:
+        return WARN, (f"{knob} runs {width} Check leaves at once, but "
+                      f"{'; '.join(unbounded)} — nothing bounds the concurrent total. Set "
+                      "[driver].leaf_memory_max or each leaf's memory_max")
+    gib = 1 << 30
+    per_lane = sum(sorted((b for _, b, _ in caps if b is not None), reverse=True)[:width])
+    total = per_lane * max(1, cfg.lanes)
+    detail = (f"{knob}: {width} at once, {per_lane / gib:.1f} GiB per lane × "
+              f"{cfg.lanes} lane(s) = {total / gib:.1f} GiB of {ram / gib:.1f} GiB RAM")
+    if total > ram:
+        return WARN, (f"{detail} — lower check_leaf_concurrency, [driver].lanes or a "
+                      "leaf's memory_max, or systemd-oomd may kill the run")
+    return OK, detail
+
+
 def _expand_checks(specs: list[dict], lanes: int) -> list[dict]:
     """Materialize the [[doctor.checks]] rows to run, in declared order.
 
@@ -1085,6 +1204,11 @@ def run(cfg: Config, *, strict: bool = False) -> int:
                       else f"{eff:.1f} GiB {what}{caveat}")
             except OSError as exc:
                 r.row(WARN, label, f"could not stat {where}: {exc}")
+    # Concurrent Check leaves' memory bounds add up (#1043): say so before a run, not as an
+    # oomd kill mid-Check. No row at all while they run one at a time.
+    budget = _check_leaf_budget(cfg, _host_ram())
+    if budget is not None:
+        r.row(budget[0], "Check leaf memory budget", budget[1])
     lanes_n, integs, ovfs = _footprint_counts(cfg)
     if ovfs:
         r.row(WARN, "harness worktree footprint",

@@ -61,6 +61,26 @@ def memory_max_value(raw, where: str) -> str:
     return val
 
 
+def check_leaf_concurrency_value(raw, *, note: bool = True) -> int:
+    """``[driver].check_leaf_concurrency`` as a width (issue #1043): ``0`` = every selected
+    Check leaf at once, ``1`` = one after another (today's order), ``k`` = at most ``k``.
+
+    Accepted are exactly a TOML integer ``>= 0`` that is not a boolean, and the string
+    ``"all"`` (``0``). Anything else — a negative, a float, ``"2"``, ``true``/``false`` —
+    is refused with one stderr note (``note``) and read as ``1``: a typo must never fan out
+    leaves whose memory bounds the operator did not budget for. ``bool`` is checked first
+    because Python's ``bool`` is an ``int``, so ``false`` would otherwise read as ``0``,
+    the widest setting there is."""
+    if isinstance(raw, str) and raw == "all":
+        return 0
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    if note:
+        print(f"config: [driver].check_leaf_concurrency must be an integer >= 0 or \"all\" "
+              f"— got {raw!r}; running the Check leaves one at a time", file=sys.stderr)
+    return 1
+
+
 # ----------------------------------------------------------------------------
 #
 # LeafConfig
@@ -448,6 +468,13 @@ class Config:
     # the same no-op (leaves.py's probe), never to a hard failure. Per-leaf override:
     # ``[leaves.*].memory_max``. ``[driver].leaf_memory_max``.
     leaf_memory_max: str = ""
+    # Check-leaf concurrency (issue #1043): how many of the Check beat's model leaves — the
+    # reviewer plus every selected ``[[leaves.advisory]]`` leaf — run at once. ``1`` (the
+    # default) is today's order, one after another, reviewer first; ``0`` (``"all"`` in
+    # pdca.toml) starts every selected leaf together. Concurrent leaves' memory bounds add
+    # up, which ``pdca doctor`` budgets against host RAM. No environment override.
+    # ``[driver].check_leaf_concurrency``; parsed by :func:`check_leaf_concurrency_value`.
+    check_leaf_concurrency: int = 1
     # Free-space preflight threshold in GiB for `pdca doctor`'s workspace row (issue
     # #297): WARN when the filesystem under the project root has less free space, so
     # quota exhaustion is a preflight warning instead of a mid-gate `os error 122`.
@@ -757,6 +784,11 @@ class Config:
         if os.environ.get("PDCA_LANES"):
             lanes = int(os.environ["PDCA_LANES"])
         lanes = max(1, lanes)
+        # Check-leaf concurrency (issue #1043). Unlike `lanes`: no bare `int(...)` (a
+        # refused value reads as 1, sequential, never as a crash or a wider fan-out) and no
+        # environment override.
+        check_leaf_concurrency = check_leaf_concurrency_value(
+            driver_cfg.get("check_leaf_concurrency", 1))
         # Sign-off pass budget. PDCA_MAX_PASSES overrides [driver].max_passes for one run.
         # Floor of 1 = a single build-all + sign-off pass (issue #260).
         max_passes = int(driver_cfg.get("max_passes", 20))
@@ -932,6 +964,7 @@ class Config:
             act_cadence=act_cadence,
             sweep_worktrees=sweep_worktrees,
             leaf_memory_max=leaf_memory_max,
+            check_leaf_concurrency=check_leaf_concurrency,
             doctor_min_free_gb=doctor_min_free_gb,
             close_dispositions=close_dispositions,
             sizing=sizing,

@@ -36,7 +36,9 @@ from __future__ import annotations
 
 import collections.abc
 import contextlib
+import contextvars
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -48,6 +50,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -64,11 +67,12 @@ from . import gates
 from . import guard
 from . import handoff
 from . import hold
+from . import lane
 from . import progress
 from . import sources
 from . import state
 from . import worktree
-from .config import Config, LeafConfig, memory_max_value
+from .config import Config, LeafConfig, check_leaf_concurrency_value, memory_max_value
 
 # build-notes.md is DELIBERATELY ABSENT from this list (independence contract).
 # File names only — the round's `gate-logs/` directory is seeded alongside these by
@@ -1128,6 +1132,10 @@ def _invoke_leaf_resilient(
     # attempt's stream alone, never a dead predecessor's.
     reset = getattr(kw.get("on_event"), "reset", None)
     for attempt in range(1, attempts + 1):
+        # A pooled Check leaf whose round was cancelled (#1043) spawns nothing more: it
+        # unwinds as an interruption, its record (none yet, or the UNSETTLED one flushed
+        # below) left for #369 to re-run it. A no-op outside the concurrent Check pool.
+        progress.raise_if_cancelled(str(kw.get("label") or workdir.name))
         if callable(reset):
             reset()
         try:
@@ -1166,11 +1174,20 @@ def _invoke_leaf_resilient(
             # attempt 2 found nothing about attempt 1.
             _flush_attempt_records(error_log, records)
             delay = backoff * (2 ** (attempt - 1))
-            print(f"leaves: {workdir.name} — leaf exited {getattr(exc, 'returncode', '?')} "
-                  "on transient infra (before emitting any work, or on its own report of a "
-                  f"transient API error); retry {attempt}/{attempts - 1} in {delay:.0f}s",
-                  file=sys.stderr)
-            time.sleep(delay)
+            # `line_prefix`: in the concurrent Check pool (#1043) the leaf's `[<id>] `, the
+            # only name the line has there (`workdir` is a temp dir); "" anywhere else.
+            print(f"{progress.line_prefix()}leaves: {workdir.name} — leaf exited "
+                  f"{getattr(exc, 'returncode', '?')} on transient infra (before emitting "
+                  "any work, or on its own report of a transient API error); retry "
+                  f"{attempt}/{attempts - 1} in {delay:.0f}s", file=sys.stderr)
+            # In the concurrent Check pool (#1043) the backoff waits on the round's cancel
+            # event, so a cancelled leaf unwinds now, not after the delay; the next
+            # attempt's check above raises. Outside it, the same `time.sleep` as before.
+            cancel = progress.current_cancel()
+            if cancel is None:
+                time.sleep(delay)
+            else:
+                cancel.wait(delay)
     # The attempts are spent: the same records, now SETTLED — which is what makes the log
     # read as "the leaf ran and FAILED" (state.leaf_ran_and_failed). Raises exactly as the
     # single write it replaces did: a bundle that cannot hold its own error log is not a
@@ -2224,10 +2241,16 @@ def _when_matches(when: dict | None, d: Path, *, default: bool) -> bool:
     (``default=False``). Shared by :func:`_advisory_applies` (#64) and :func:`_variant_applies`
     (#134), so the field/substring matching lives in exactly one place."""
     when = when or {}
-    needle = (when.get("substring") or "").lower()
+    needle = _when_needle(when)
     if not needle:
         return default
     return needle in brief.field(d / "brief.md", when.get("field", "")).lower()
+
+
+def _when_needle(when: dict | None) -> str:
+    """The substring a ``when = {field, substring}`` condition looks for, case-folded; ``""``
+    for an empty or absent one, which :func:`_when_matches` answers with its ``default``."""
+    return ((when or {}).get("substring") or "").lower()
 
 
 def _variant_applies(spec: dict, d: Path) -> bool:
@@ -9728,6 +9751,22 @@ def _advisory_applies(spec: dict, d: Path) -> bool:
     return _when_matches(spec.get("when"), d, default=True)
 
 
+def _selected_with(spec: dict, other: dict) -> bool:
+    """True iff every bundle that selects advisory leaf ``spec`` (:func:`_advisory_applies`)
+    selects ``other`` too, as far as the two ``when`` conditions show without a bundle, which
+    ``pdca doctor``'s Check-leaf memory budget does not have (#1043): ``other`` has no
+    condition, or looks in the same brief field (in any case, as :func:`brief.field` reads
+    it) for a substring of what ``spec`` looks for. ``False`` wherever the two conditions
+    alone do not settle it."""
+    want = _when_needle(other.get("when"))
+    if not want:
+        return True
+    have = _when_needle(spec.get("when"))
+    return bool(have) and want in have and (
+        str((spec.get("when") or {}).get("field", "")).lower()
+        == str((other.get("when") or {}).get("field", "")).lower())
+
+
 def _advisory_prompt(spec: dict, leaf_id: str, rubric: str = "") -> str:
     role = spec.get("role") or "review the patch for correctness bugs and reuse / " \
         "simplification / efficiency cleanups"
@@ -9786,12 +9825,34 @@ def _select_advisory(specs: list[dict], d: Path, cfg: Config) -> list[dict]:
     leaf whose ``family`` differs from the builder that ran, so a Codex-built bundle gets a
     Claude advisory and vice-versa, automatically. If no different-vendor leaf exists (or the
     builder family is unknown) fall back to the first applicable leaf rather than skip review
-    — a same-vendor review still beats none — and record the lapse in §6."""
+    — a same-vendor review still beats none — and record the lapse in §6.
+
+    Two steps, the choice (:func:`_advisory_choice`) and its record
+    (:func:`_file_selection`), so the concurrent Check pool (#1043) can choose before any
+    leaf starts and file the record only once the chosen leaf has run
+    (:func:`_run_picked_advisory`)."""
+    chosen, lapse = _advisory_choice(specs, d, cfg)
+    _file_selection(d, cfg, lapse)
+    return chosen
+
+
+def _file_selection(d: Path, cfg: Config, lapse: str) -> None:
+    """The record a vendor-complement selection (#200) leaves in the bundle: a prior
+    attempt's decorrelation note removed, and this one's written when the selection had to
+    fall back (``lapse``, :func:`_advisory_choice`). Nothing under the default selection."""
     if cfg.advisory_selection.get("mode") != "vendor-complement":
-        return specs
+        return
     advisory_artifact(d, "decorrelation").unlink(missing_ok=True)  # a prior attempt's note
-    if not specs:
-        return specs
+    if lapse:
+        _decorrelation_note(d, lapse)
+
+
+def _advisory_choice(specs: list[dict], d: Path, cfg: Config) -> tuple[list[dict], str]:
+    """:func:`_select_advisory`'s choice, writing nothing: the specs that run, and the lapse
+    the decorrelation note records when vendor-complement fell back to a same-vendor leaf
+    (``""`` when it did not, and always under the default selection)."""
+    if cfg.advisory_selection.get("mode") != "vendor-complement" or not specs:
+        return specs, ""
     builder_family = _resolved_builder_family(d)
     if builder_family:
         # A complement must declare a KNOWN family that differs — a leaf with a blank/absent
@@ -9806,17 +9867,16 @@ def _select_advisory(specs: list[dict], d: Path, cfg: Config) -> list[dict]:
              and fam != builder_family.lower()),
             None)
         if complement is not None:
-            return [complement]
+            return [complement], ""
         reason = (f"the builder ran family '{builder_family}' and no configured advisory "
                   "declares a different (non-empty) family")
     else:
         reason = "the builder family that ran is unknown (no loop-telemetry.json)"
     chosen = specs[0]
-    _decorrelation_note(
-        d, f"advisory reviewer '{chosen.get('id') or 'advisory'}' could not be decorrelated "
-           f"from the builder — {reason}; it ran same-vendor. Confirm the review's "
-           "independence by hand, or add a different-`family` [[leaves.advisory]] entry.")
-    return [chosen]
+    return [chosen], (
+        f"advisory reviewer '{chosen.get('id') or 'advisory'}' could not be decorrelated "
+        f"from the builder — {reason}; it ran same-vendor. Confirm the review's "
+        "independence by hand, or add a different-`family` [[leaves.advisory]] entry.")
 
 
 def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) -> None:
@@ -9837,14 +9897,262 @@ def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) -> 
     applicable = [spec for spec in cfg.advisory_leaves if _advisory_applies(spec, d)]
     for spec in _select_advisory(applicable, d, cfg):
         leaf_id = spec.get("id") or "advisory"
-        if only_missing and (advisory_artifact(d, leaf_id).exists()
-                             or state.leaf_ran_and_failed(advisory_error_log(d, leaf_id))):
+        if only_missing and _advisory_done(d, leaf_id):
             continue
+        _run_advisory(d, cfg, spec, leaf_id, _advisory_leaf(spec, "advisory", leaf_id))
+
+
+def _advisory_done(d: Path, leaf_id: str) -> bool:
+    """The CHECKED-resume skip (#369): the leaf filed its artifact, or ran and SPENT its
+    attempts (a SETTLED error log, #138/#540)."""
+    return (advisory_artifact(d, leaf_id).exists()
+            or state.leaf_ran_and_failed(advisory_error_log(d, leaf_id)))
+
+
+def _run_advisory(d: Path, cfg: Config, spec: dict, leaf_id: str, leaf: LeafConfig) -> None:
+    """One selected advisory leaf, run to its artifact or §6 placeholder."""
+    if leaf.mode == "command":
+        _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
+    else:
+        _stub_advisory(d, spec, leaf_id)
+
+
+class _CheckJob(NamedTuple):
+    """One Check leaf as the concurrent pool runs it (#1043): its id (the artifact's, and the
+    ``[<id>] `` its terminal lines start with), the leaf it spawns, and the call that runs it
+    to its artifact or §6 placeholder."""
+    leaf_id: str
+    leaf: LeafConfig
+    run: Callable[[], None]
+
+
+def _configured_width(cfg: Config) -> int:
+    """``[driver].check_leaf_concurrency`` as a width (#1043): ``0`` every Check leaf at once,
+    ``1`` one after another (the default), ``k`` at most ``k`` — read through the rule
+    ``Config.load`` applies, so a value set on a constructed Config is held to it too."""
+    return check_leaf_concurrency_value(getattr(cfg, "check_leaf_concurrency", 1), note=False)
+
+
+def _check_width(cfg: Config, n: int, advisory_ids: list[str]) -> tuple[int, str]:
+    """How many of a round's ``n`` Check leaves may run at once (#1043) and, when
+    ``[driver].check_leaf_concurrency`` asks for more than one but the round must run one at
+    a time anyway, why (``""`` otherwise).
+
+    The knob's width (``0`` = all ``n``), never more than ``n``, and 1 — today's order —
+    whenever concurrency cannot keep each leaf's account its own:
+
+    * an INTERACTIVE reviewer (``[leaves.reviewer] interactive = true``) inherits the
+      terminal and never reaches :func:`progress.run_with_heartbeat`, so neither the cancel
+      path nor the line prefix can reach it. Config alone decides this, so it holds for every
+      round, a resumed one that does not run the reviewer included;
+    * two advisory leaves with one id (``advisory_ids``) share one artifact, error log and
+      memory log (:func:`advisory_artifact`), and each run starts by unlinking that log — run
+      one after another, the last one's account wins, as it always has.
+
+    One rule for both of its readers. The runner (:func:`run_check_leaves`) asks it of a
+    round's selected leaves. ``pdca doctor``'s memory budget asks it of the leaves that
+    pdca.toml lets some round run side by side, one per id, with a leaf that never runs
+    beside another leaf already left out (``doctor._check_leaf_budget``). So the doctor
+    budgets the widest round the runner can run, a resumed one included, and prints no row
+    for a setup whose every round runs one leaf at a time."""
+    asked = _configured_width(cfg)
+    width = n if asked == 0 else min(asked, n)
+    if width <= 1:
+        return width, ""
+    if cfg.reviewer.interactive:
+        return 1, "the reviewer runs interactively ([leaves.reviewer] interactive = true)"
+    if dupes := sorted({i for i in advisory_ids if advisory_ids.count(i) > 1}):
+        return 1, (f"more than one advisory leaf has the id "
+                   f"{', '.join(repr(i) for i in dupes)} (one artifact and error log between "
+                   "them)")
+    return width, ""
+
+
+def _advisory_picks(d: Path, cfg: Config, *,
+                    only_missing: bool) -> tuple[list[tuple[str, dict]], str]:
+    """The advisory leaves a round runs, as ``(id, spec)`` in configured order, and the lapse
+    its selection records (:func:`_advisory_choice`): the ``when`` filter and the selection
+    policy applied as :func:`run_advisory_leaves` applies them, but writing nothing, so a
+    round counted here and then run one at a time, or never started, has filed no record
+    ahead of its leaves. ``only_missing`` is the CHECKED-resume skip (:func:`_advisory_done`),
+    applied after the selection, as there."""
+    applicable = [spec for spec in cfg.advisory_leaves if _advisory_applies(spec, d)]
+    chosen, lapse = _advisory_choice(applicable, d, cfg)
+    picks = [(spec.get("id") or "advisory", spec) for spec in chosen]
+    if only_missing:
+        picks = [(leaf_id, spec) for leaf_id, spec in picks if not _advisory_done(d, leaf_id)]
+    return picks, lapse
+
+
+def run_check_leaves(d: Path, cfg: Config, *, resume: bool = False,
+                     before_advisory: Callable[[], None] | None = None) -> None:
+    """Check's model leaves for a normal bundle (#1043): the reviewer (:func:`run_review`),
+    then every selected advisory leaf (:func:`run_advisory_leaves`) — one after another, or
+    on a bounded pool of threads when ``[driver].check_leaf_concurrency`` allows.
+
+    ``resume`` is the CHECKED recovery (#369): the reviewer only if :func:`review_never_ran`,
+    the advisory leaves ``only_missing``. ``before_advisory`` is called once, before the
+    advisory leaves start, iff any are configured — the driver's progress line.
+
+    One after another — width 1, the default, or a round :func:`_check_width` keeps at 1 —
+    is today's path itself: the same two calls, in the same order, so its order, output,
+    spawn rules and selection record are unchanged byte for byte, and a caller or test that
+    stands in for either call still does. Counting a round's leaves reads its selection
+    without filing it (:func:`_advisory_picks`), so a round that then runs one at a time
+    files it where it always has: after the reviewer, as its advisory leaves start.
+
+    At a width above 1 the leaves run in :func:`_run_pooled`. Each reads the same frozen
+    inputs into its own sandbox and writes only its own artifact and logs, so concurrency
+    changes timing, never outcomes."""
+    review_due = not resume or review_never_ran(d)
+    if _configured_width(cfg) != 1:
+        picks, lapse = (_advisory_picks(d, cfg, only_missing=resume)
+                        if cfg.advisory_leaves else ([], ""))
+        width, why = _check_width(cfg, int(review_due) + len(picks),
+                                  [leaf_id for leaf_id, _spec in picks])
+        if width > 1:
+            if cfg.advisory_leaves and before_advisory is not None:
+                before_advisory()
+            _run_pooled(d, cfg, _check_jobs(d, cfg, review_due, picks, lapse), width)
+            return
+        if why:
+            print(f"leaves: {d.name} — {why}, so this round's Check leaves run one at a "
+                  "time", file=sys.stderr)
+    if review_due:
+        run_review(d, cfg)
+    if cfg.advisory_leaves:
+        if before_advisory is not None:
+            before_advisory()
+        run_advisory_leaves(d, cfg, only_missing=resume)
+
+
+def _check_jobs(d: Path, cfg: Config, review_due: bool, picks: list[tuple[str, dict]],
+                lapse: str) -> list[_CheckJob]:
+    """A concurrent round's leaves as jobs, in today's order: the reviewer when it is due,
+    then each picked advisory leaf (:func:`_run_picked_advisory`)."""
+    jobs = ([_CheckJob("reviewer", cfg.reviewer, functools.partial(run_review, d, cfg))]
+            if review_due else [])
+    for leaf_id, spec in picks:
         leaf = _advisory_leaf(spec, "advisory", leaf_id)
-        if leaf.mode == "command":
-            _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
-        else:
-            _stub_advisory(d, spec, leaf_id)
+        jobs.append(_CheckJob(leaf_id, leaf, functools.partial(
+            _run_picked_advisory, d, cfg, spec, leaf_id, leaf, lapse)))
+    return jobs
+
+
+def _run_picked_advisory(d: Path, cfg: Config, spec: dict, leaf_id: str, leaf: LeafConfig,
+                         lapse: str) -> None:
+    """One advisory leaf of a concurrent round (#1043). Under vendor-complement the round
+    selected this leaf alone, and the selection's record (:func:`_file_selection`) says the
+    review ran same-vendor when it had to fall back. So that record is filed once the review
+    has run, to its artifact or §6 placeholder: a round cancelled before then — a sibling
+    raised while this leaf was still resolving its target, say — claims no review it did not
+    run, as a sequential round whose reviewer raised claims none. A prior attempt's record
+    goes as the leaf starts, where the sequential path drops it, so none outlives this one."""
+    _file_selection(d, cfg, "")
+    _run_advisory(d, cfg, spec, leaf_id, leaf)
+    _file_selection(d, cfg, lapse)
+
+
+#: How long the thread waiting on the Check pool blocks in one wait before it looks again
+#: (#1043): a bounded wait, which Ctrl-C on that thread can always interrupt.
+_POOL_POLL = 0.5
+
+
+def _run_pooled(d: Path, cfg: Config, jobs: list[_CheckJob], width: int) -> None:
+    """Run ``jobs`` at most ``width`` at a time (#1043), each to its artifact or §6
+    placeholder: ``width`` worker threads, each taking the next job from one queue.
+
+    Everything the leaves share is settled first, on the calling thread: the rubric snapshot
+    every reviewer prompt reads (``rubric.load`` writes it on first use) and the run's
+    memory-bound decision (``_MEMORY_CAP_DECISION``: the run is bounded or not, once). Each
+    leaf then runs in a copy of the caller's ``contextvars`` context (as ``flow`` runs a
+    lane), on the caller's lane slot (``lane.current()``, by which ``worktree.path`` resolves
+    the tree a leaf grounds on), inside a :func:`progress.cancel_scope`.
+
+    One lock guards the queue, the count of leaves taken and not yet unwound (``running``)
+    and the exceptions raised. A worker takes a job, and counts it, only while the round's
+    cancel event is clear. A leaf that raises records its exception, sets the event and is
+    uncounted, all in one hold of that lock. So no leaf starts once a sibling has raised,
+    however late this thread notices, and the round is never seen as over before the
+    exception is recorded. Ctrl-C on this thread (the driver's own when ``lanes = 1``) sets
+    the same event. A leaf still running then kills its process group and unwinds
+    unsettled, a leaf that finished keeps its artifact, and a job never taken never
+    starts, so the next ``advance`` re-runs exactly the leaves that did not finish (#369).
+    The first exception propagates once every leaf taken has unwound.
+
+    What this thread waits for is ``running`` reaching 0, never a worker it started. So
+    Ctrl-C can land anywhere, while a worker starts too, and the wait still covers every
+    leaf a worker took: a worker counts its leaf itself, as it takes it, under the lock
+    the count is read under. Nor is it a ``Thread.join``: on Python 3.12 a Ctrl-C that
+    interrupts a join marks the thread it was waiting on as stopped while that thread
+    still runs (``threading``'s bpo-45274 handler), so a later join returns at once. A
+    worker with no leaf left ends at its next look at the queue."""
+    rubric_mod.load(d, cfg)
+    for job in jobs:
+        if job.leaf.mode == "command":
+            _memory_cap_prefix(job.leaf, cfg)
+    print(f"leaves: {d.name} — running {len(jobs)} Check leaves, {width} at a time: "
+          + ", ".join(j.leaf_id for j in jobs), file=sys.stderr, flush=True)
+    cancel = threading.Event()
+    slot = lane.current()
+    lock = threading.Lock()
+    changed = threading.Condition(lock)  # notified as each leaf taken has unwound
+    # One context copy per job, taken here on the caller's thread: a context is entered by
+    # one thread at a time.
+    queue = deque((job, contextvars.copy_context()) for job in jobs)
+    running = 0
+    raised: list[BaseException] = []
+
+    def worker() -> None:
+        nonlocal running
+        lane.set_current(slot)  # as `flow.run_slot` pins its worker, before anything runs
+        while True:
+            with lock:
+                if cancel.is_set() or not queue:
+                    return
+                job, ctx = queue.popleft()
+                running += 1
+            failure: BaseException | None = None
+            try:
+                ctx.run(_run_check_job, job, cancel)
+            except progress.Cancelled:
+                pass  # the round was cancelled under it: it unwound unsettled
+            except BaseException as exc:  # re-raised on the calling thread, below
+                failure = exc
+            with changed:
+                if failure is not None:
+                    raised.append(failure)
+                    cancel.set()
+                running -= 1
+                changed.notify_all()
+
+    workers = [threading.Thread(target=worker, name=f"pdca-check-{d.name}-{n}")
+               for n in range(width)]
+    try:
+        for t in workers:
+            t.start()
+        with changed:
+            while running or (queue and not cancel.is_set()):
+                changed.wait(_POOL_POLL)
+    except BaseException:
+        # Ctrl-C here, or a worker that would not start: stop the round, then wait for every
+        # leaf a worker took. A worker counts its leaf as it takes it, under the lock the
+        # count is read under here, so a leaf taken just before the event was set is waited
+        # for, and none is taken after.
+        cancel.set()
+        with changed:
+            while running:
+                changed.wait(_POOL_POLL)
+        raise
+    if raised:
+        raise raised[0]
+
+
+def _run_check_job(job: _CheckJob, cancel: threading.Event) -> None:
+    """One pooled Check leaf: its terminal lines start with ``[<id>] ``, and its spawns
+    answer ``cancel`` (:func:`progress.cancel_scope`)."""
+    with progress.cancel_scope(cancel, prefix=f"[{job.leaf_id}] "):
+        job.run()
 
 
 def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:

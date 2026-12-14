@@ -323,6 +323,30 @@ size_guard = "off"
 # `*.error.log`. So an OOM kill names WHAT filled the scope — e.g. `1187× python3 -m
 # unittest …` — not just that it died.
 # leaf_memory_max = "8G"
+# Check-leaf concurrency (#1043) — opt-in, 1 by default. How many of the Check beat's model
+# leaves — the reviewer plus every selected [[leaves.advisory]] leaf — run at once. They are
+# independent (each reads the same frozen inputs into its own sandbox and writes only its
+# own artifact), so a round costs its slowest leaf instead of the sum of them all.
+#   * 1 (the default) ⇒ one after another, reviewer first: today's order and output;
+#   * k ⇒ at most k at once; 0 or "all" ⇒ every selected leaf at once. Anything else (a
+#     negative, `true`, "2") is refused with a note and runs them one at a time;
+#   * an interactive reviewer keeps every round to one leaf at a time, and two selected
+#     advisory leaves with the same `id` keep theirs so;
+#   * at width > 1 a leaf's tee'd stderr lines and heartbeat lines start with `[<id>] `; the
+#     stdout of a stream-less family (generic, gemini) reaches the terminal as it is;
+#   * a leaf that raises cancels the rest, and the next run re-runs only the leaves that did
+#     not finish. Ctrl-C does the same where the round runs on the driver's own thread:
+#     `{{ cli_name }} run`, lanes = 1, or a flow wave of one bundle. In a wave of several
+#     bundles on several lanes it reaches the main thread, not the lane running the round,
+#     so that round's leaves run to their own end.
+# The memory bounds ADD UP: each concurrent leaf may use its whole leaf_memory_max (or its
+# own memory_max). E.g. a reviewer and two advisory leaves at 16G, all at once, on 2 lanes:
+# 3 × 16G × 2 = 96G, which must fit the host's RAM. `{{ cli_name }} doctor` prints that sum
+# for the widest round the setup can run, a resumed one included (the "Check leaf memory
+# budget" row), and warns when it exceeds RAM or a concurrent leaf has no bound it can
+# enforce; it prints no row when every round runs one leaf at a time. No environment
+# override.
+# check_leaf_concurrency = 1
 
 
 # A-priori size-estimate weights + cutoffs (issues #320/#359). [driver.sizing] tunes the

@@ -31,6 +31,82 @@ from pathlib import Path
 # pass/fail verdict the child itself could have expressed.
 TIMEOUT_RC = -1001
 
+
+class Cancelled(BaseException):
+    """A pooled Check leaf abandoned because its :func:`cancel_scope` event was set (#1043).
+
+    Raised in a worker thread of the concurrent Check beat once a sibling raised or the run
+    was interrupted: Ctrl-C reaches only the driver, while each pooled child runs in its own
+    session and would otherwise keep working. A ``BaseException``, as ``KeyboardInterrupt``
+    is, deliberately: every leaf runner catches ``Exception`` only, so this unwinds as an
+    interruption — no retry, no SETTLED error log — and the CHECKED recovery (#369) re-runs
+    the leaf on the next ``advance``."""
+
+
+#: The calling thread's pooled-leaf scope (:func:`cancel_scope`): its cancel ``event`` and
+#: the ``prefix`` its terminal lines carry. Unset — every thread outside the Check pool,
+#: the sequential path included — means no cancel point and no prefix: today's behaviour.
+_scope = threading.local()
+
+#: The longest a wait inside a cancel scope blocks before it looks at the event again — the
+#: bound on how late a cancelled leaf notices (#1043: at most 2 s). The heartbeat keeps its
+#: own ``interval``.
+_CANCEL_POLL = 1.0
+
+#: How long a cancelled leaf waits, all told, for the threads on its child's pipes (the
+#: stdout/stderr readers, the prompt writer) once the child's group is dead (#1043). They
+#: end at once then; one that does not is held by a process outside the group, and the
+#: leaf unwinds without it rather than wait on a pipe nothing will close.
+_RELEASE_WAIT = 2.0
+
+
+@contextlib.contextmanager
+def cancel_scope(event: threading.Event, *, prefix: str = ""):
+    """Run the calling thread's leaf as one of a concurrent pool (#1043).
+
+    While the scope is open, every :func:`run_with_heartbeat` in this thread starts its
+    child in its own session (so Ctrl-C reaches the driver alone, and the cancel path can
+    kill the whole group) and writes its prompt from a thread of its own (so a child that
+    never reads stdin cannot hold the wait). Within :data:`_CANCEL_POLL` of ``event`` being
+    set it kills that group — every member, a descendant that ignores SIGTERM included —
+    and raises :class:`Cancelled` once its pipe threads are done, or after
+    :data:`_RELEASE_WAIT` at most. A child that already exited, with a process outside its
+    group still holding one of its pipes, is cancelled the same way (:func:`_await_pipes`).
+    The lines the harness writes for the leaf — its tee'd stderr, its heartbeat, and the
+    notes on its retries and swept processes — start with ``prefix`` (e.g.
+    ``"[reviewer] "``), so concurrent leaves' output stays attributable
+    (:func:`line_prefix`). A stream-less family's stdout is not among them: the child writes
+    it to the terminal itself, as it is. Leaving the scope restores whatever was in force
+    before."""
+    prev = getattr(_scope, "state", None)
+    _scope.state = (event, prefix)
+    try:
+        yield
+    finally:
+        _scope.state = prev
+
+
+def current_cancel() -> threading.Event | None:
+    """The calling thread's cancel event, or ``None`` outside a :func:`cancel_scope`."""
+    state = getattr(_scope, "state", None)
+    return state[0] if state else None
+
+
+def line_prefix() -> str:
+    """What the calling thread's terminal lines start with: its :func:`cancel_scope`'s
+    ``prefix``, or ``""`` outside one — so a sequential run's lines stay byte-identical."""
+    state = getattr(_scope, "state", None)
+    return state[1] if state else ""
+
+
+def raise_if_cancelled(what: str = "") -> None:
+    """Raise :class:`Cancelled` if the calling thread's cancel event is set — the check a
+    leaf makes before it spawns anything (#1043). A no-op outside a scope."""
+    event = current_cancel()
+    if event is not None and event.is_set():
+        raise Cancelled(what)
+
+
 #: The highest signal number a POSIX host delivers (``SIGRTMAX``: 64 on Linux, lower on
 #: the BSDs — the wider bound is the safe one, since a hit only ever buys "not transient").
 _MAX_SIGNUM = 64
@@ -220,9 +296,30 @@ def run_with_heartbeat(
     tells "the child ran" from "no child ever existed" (issue #1052: Do puts a lane back
     only for a builder that never started). What it raises (a caller's word that the
     command the child was to run could not be executed) goes on once the child has been
-    stopped and waited for, and its pipes closed. ``pass_fds`` is handed to the spawn as
+    stopped and waited for, and its pipes closed. So does any other failure after the spawn
+    and before the wait begins — a pipe thread that cannot start, a prompt write that fails
+    other than on a broken pipe (#1043) — once the child, its whole group when it has one,
+    has been stopped and waited for. ``pass_fds`` is handed to the spawn as
     ``subprocess.Popen`` takes it: what the child keeps open (the pipe such a caller reads).
+
+    Inside a :func:`cancel_scope` (a pooled Check leaf, #1043) four things change, and
+    outside one none does: the child is sessionized whatever its stdio (a stream-less
+    family's too); ``input_text`` is written from a thread of its own, so a child that
+    leaves its stdin unread cannot keep the wait from starting (a write that fails other
+    than on the child going away still fails the attempt, as the inline write's failure
+    does: :func:`_feed_stdin`); the wait looks at the scope's event at least every
+    :data:`_CANCEL_POLL` seconds (the heartbeat keeps its own ``interval``) and on a set
+    event kills the whole group — leader, then any member that outlived it
+    (:func:`_sweep_stragglers`) — releases the pipe threads within :data:`_RELEASE_WAIT`
+    and raises :class:`Cancelled`, and once the child has exited it waits for its pipe
+    threads the same way (:func:`_await_pipes`); and the tee'd stderr lines and heartbeat
+    lines start with the scope's ``prefix``. The scope is read once, here on the calling
+    thread: the stderr reader runs on a thread of its own, which has no scope.
     """
+    scope = getattr(_scope, "state", None)
+    cancel, prefix = scope if scope else (None, "")
+    if cancel is not None and cancel.is_set():
+        raise Cancelled(label or str(cmd)[:80])  # before the spawn: nothing to kill
     tee_err = (stream_json or tee_stderr) and not capture
     capture_out = capture or stream_json
     stdin = subprocess.PIPE if input_text is not None else None
@@ -241,7 +338,11 @@ def run_with_heartbeat(
     # child spawned after the shell itself exits. The interactive leaves (no
     # capture, no stream, no bound) are NOT sessionized, so they keep the
     # terminal's foreground process group exactly as today.
-    sessionize = os.name == "posix" and (capture or stream_json or timeout is not None)
+    # A pooled Check leaf (#1043) is sessionized too, stream-less or not: SIGINT must reach
+    # only the driver, whose runner cancels it, or a `generic` child dies of the terminal's
+    # Ctrl-C with rc != 0 and is settled "ran and FAILED", so #369 never re-runs it.
+    sessionize = os.name == "posix" and (capture or stream_json or timeout is not None
+                                         or cancel is not None)
     proc = subprocess.Popen(
         cmd, cwd=cwd, shell=shell, env=env, text=True,
         stdin=stdin, stdout=stdout, stderr=stderr,
@@ -280,7 +381,12 @@ def run_with_heartbeat(
     # so it outranks any verdict above (:func:`_usage_limit_refusal`).
     usage_limit = {"refused": False}
     latest_tool = {"label": ""}  # most recent tool-use, updated by the drain thread
-    readers: list[threading.Thread] = []
+    # Each thread on one of the child's pipes, with that pipe (#1043): the readers, and a
+    # pooled leaf's prompt writer. They are started inside the handler below that stops the
+    # child, so a thread that cannot start is a failure after the spawn like any other, and
+    # leaves no child running. A cancelled leaf releases them (:func:`_release`), closing a
+    # pipe only once its own thread is done.
+    pipes: list[tuple[threading.Thread, object]] = []
     if capture_out:
         def _drain() -> None:
             assert proc.stdout is not None
@@ -316,43 +422,57 @@ def run_with_heartbeat(
                             on_event(ev)
                         except Exception:  # an observer must never break the run
                             pass
-        t = threading.Thread(target=_drain, daemon=True)
-        t.start()
-        readers.append(t)
+        pipes.append((threading.Thread(target=_drain, daemon=True), proc.stdout))
     if tee_err:
         def _drain_err() -> None:
             assert proc.stderr is not None
             for line in proc.stderr:  # echo live (errors still show) AND keep the tail
-                sys.stderr.write(line)
+                sys.stderr.write(prefix + line)  # `prefix`: the caller's scope (#1043)
                 sys.stderr.flush()
                 err_tail.append(line)
-        t = threading.Thread(target=_drain_err, daemon=True)
-        t.start()
-        readers.append(t)
+        pipes.append((threading.Thread(target=_drain_err, daemon=True), proc.stderr))
+    # What stopped a pooled leaf's prompt writer short of the whole prompt, other than the
+    # child going away (#1043): raised, as the inline write's own failure is raised, by the
+    # wait below while the child still waits for the rest, or after it once the child exited.
+    unfed: list[BaseException] = []
+    if input_text is not None and cancel is not None:
+        # A pooled leaf (#1043) hands its prompt to a thread: a child that leaves stdin
+        # unread while the pipe is full would block this write, and the cancel waiting
+        # below it, until the child chose to exit. Killing the group ends the write.
+        pipes.append((threading.Thread(target=_feed_stdin, args=(proc.stdin, input_text, unfed),
+                                       daemon=True), proc.stdin))
 
-    if input_text is not None:
-        try:
-            assert proc.stdin is not None
-            proc.stdin.write(input_text)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-
-    if telemetry is not None:
-        # Baseline sample at t≈0. The observer's cgroup discovery is racy this early
-        # (systemd-run may not have entered its scope yet) and skips itself when it is;
-        # the point is that a leaf which dies before the first tick still had one chance
-        # to be observed.
-        try:
-            telemetry(proc.pid)
-        except Exception:
-            pass
     suffix = f" — {label}" if label else ""
-    start = time.monotonic()
-    deadline = None if timeout is None else start + timeout
     timed_out = False
+    waiting = False  # past the setup below, in the wait on the child
     try:
+        for thread, _pipe in pipes:
+            thread.start()
+        if input_text is not None and cancel is None:
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(input_text)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        if telemetry is not None:
+            # Baseline sample at t≈0. The observer's cgroup discovery is racy this early
+            # (systemd-run may not have entered its scope yet) and skips itself when it is;
+            # the point is that a leaf which dies before the first tick still had one chance
+            # to be observed.
+            try:
+                telemetry(proc.pid)
+            except Exception:
+                pass
+        start = time.monotonic()
+        deadline = None if timeout is None else start + timeout
+        last_beat = start
+        waiting = True
         while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled(label or str(cmd)[:80])  # the handler below kills the group
+            if unfed:  # the child is still waiting on the rest of its prompt: stop it
+                raise unfed[0]
             wait_for = interval
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -365,10 +485,16 @@ def run_with_heartbeat(
                     _terminate_group(proc)
                     break
                 wait_for = min(interval, remaining)
+            if cancel is not None:
+                # Wake often enough to notice a cancel; the heartbeat keeps its own pace.
+                wait_for = min(wait_for, _CANCEL_POLL)
             try:
                 proc.wait(timeout=wait_for)
                 break
             except subprocess.TimeoutExpired:
+                if cancel is not None and time.monotonic() - last_beat < interval:
+                    continue
+                last_beat = time.monotonic()
                 mins, secs = divmod(int(time.monotonic() - start), 60)
                 bits: list[str] = []
                 if stream_json and latest_tool["label"]:
@@ -388,15 +514,36 @@ def run_with_heartbeat(
                     except Exception:  # an observer must never break the run
                         pass
                 extra = (" · " + " · ".join(bits)) if bits else ""
-                print(f"   … still working ({mins}m{secs:02d}s elapsed){suffix}{extra}",
+                print(f"{prefix}   … still working ({mins}m{secs:02d}s elapsed){suffix}{extra}",
                       file=sys.stderr, flush=True)
     except BaseException:
         # Ctrl-C / abort mid-wait: the same no-survivors contract as expiry. The
         # sweep condition is "sessionized", not "bounded" (#372 widens #368's
         # timeout-only kill): any group this invocation owns must not outlive
-        # it, however the wait ends.
+        # it, however the wait ends — or however the setup before it fails, once the child
+        # is spawned: a pipe thread that would not start, the prompt write (#1043).
         if sessionize:
             _terminate_group(proc)
+        elif not waiting:
+            # A child with no session of its own is stopped too when the setup fails, as an
+            # `on_spawn` failure stops it (#1043): left running, it would wait for a prompt
+            # that never comes. Ctrl-C in the wait itself reaches it from the terminal.
+            with contextlib.suppress(OSError):
+                proc.kill()
+            proc.wait()
+        if cancel is not None:
+            # A pooled leaf (#1043) unwinds here routinely, not on a rare Ctrl-C, and its
+            # round waits for it. `_terminate_group` waits on the leader alone, so a member
+            # that ignored the SIGTERM its leader died of would keep the pipes open — the
+            # readers blocked, the round with them: sweep the group too. Then release the
+            # pipe threads, bounded, closing a pipe only once its thread is done.
+            if sessionize:
+                _sweep_stragglers(proc.pid, cmd)
+            else:  # no group to kill (not POSIX): the child itself
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                proc.wait()
+            _release(pipes)
         raise
     if sessionize and not timed_out:
         # Normal exit — the overwhelmingly common path — sweeps too (#372), and it
@@ -407,11 +554,27 @@ def run_with_heartbeat(
         # Killed first, the last writer dies, the drain sees EOF, and neither the
         # join nor the close can block.
         _sweep_stragglers(proc.pid, cmd)
-    for reader in readers:
-        reader.join(timeout=5)
+    if cancel is not None:
+        # A pooled leaf (#1043) whose child exited: its group is swept, but a process that
+        # left the group can still hold one of its pipes, and the joins below would wait on
+        # it as long as that process lives. So it waits for its pipe threads as the loop
+        # above waits for the child, looking at the event, and a cancel here unwinds it.
+        _await_pipes(pipes, cancel, label or str(cmd)[:80])
+    for thread, _pipe in pipes:
+        # The child and its group are gone: each reader is at EOF, and a pooled leaf's prompt
+        # was written, or its write ended on the broken pipe (the writer closes stdin itself).
+        thread.join(timeout=5)
     for stream in (proc.stdout, proc.stderr):
         if stream is not None:
             stream.close()
+    if unfed:
+        # A pooled leaf's prompt write failed, and the child exited before the wait above saw
+        # it (#1043): its writer is done now, so the failure is final. The child never got its
+        # prompt, whatever its exit, so the attempt fails as the inline write's failure fails
+        # it. The writer left stdin open for a child still waiting; this one is gone.
+        with contextlib.suppress(OSError, ValueError):
+            proc.stdin.close()
+        raise unfed[0]
     output = "".join(chunks) if capture else ("".join(err_tail) if tee_err else "")
     if terminal["text"] and not capture:
         # The diagnostic the incident had to be dug out of ~/.claude/projects/ rides
@@ -434,6 +597,73 @@ def run_with_heartbeat(
     refused_by_usage_limit = died and usage_limit["refused"]
     return (rc, output,
             (produced["session"] and not ended_on_reported_infra) or refused_by_usage_limit)
+
+
+def _feed_stdin(stdin, text: str, failed: list[BaseException]) -> None:
+    """Write a pooled leaf's prompt and close its stdin, off the waiting thread (#1043). A
+    child that exits, or is killed, without reading it all ends the write with a broken pipe,
+    which is no failure of the run, as for the inline write. Anything else that stops the
+    write (a prompt the pipe's encoding cannot carry, say) goes into ``failed`` for the
+    waiting thread to raise, as the inline write raises it — in its wait, or after it when
+    the child exited first — and stdin is left open, so the child never reads part of a
+    prompt, or none, as the whole of it."""
+    try:
+        stdin.write(text)
+        stdin.close()
+    except BrokenPipeError:
+        with contextlib.suppress(OSError, ValueError):
+            stdin.close()
+    except BaseException as exc:  # noqa: BLE001 — raised on the waiting thread instead
+        failed.append(exc)
+
+
+def _await_pipes(pipes: list[tuple[threading.Thread, object]], cancel: threading.Event,
+                 what: str) -> None:
+    """Wait for a pooled leaf's pipe threads once its child has exited (#1043), looking at
+    ``cancel`` every :data:`_CANCEL_POLL` seconds. They end at once when the child's group
+    took its pipes with it, or as soon as they have read what it left in them, which a
+    cancel does not cut short. One still alive after a poll is held by a process outside
+    the group, and then a set event releases them (:func:`_release`) and raises
+    :class:`Cancelled`: the leaf's output is not all in, so its outcome is not yet its own,
+    and it unwinds unsettled for #369 to re-run it."""
+    for thread, _stream in pipes:
+        while True:
+            thread.join(timeout=_CANCEL_POLL)
+            if not thread.is_alive():
+                break
+            if cancel.is_set():
+                _release(pipes)
+                raise Cancelled(what)
+
+
+def _release(pipes: list[tuple[threading.Thread, object]],
+             wait: float = _RELEASE_WAIT) -> None:
+    """Join a cancelled leaf's pipe threads, ``wait`` seconds in all, and close each pipe
+    whose thread is done (#1043). Its group is dead by now, so they end at once. One that
+    does not is blocked on a pipe a process outside the group still holds: closing a pipe a
+    thread is blocked on waits for the thread, so the leaf unwinds without it, and the pipe
+    is closed once that process lets the thread go (:func:`_close_after`). A thread whose
+    start failed (the leaf is unwinding from that) holds nothing: its pipe is closed now."""
+    deadline = time.monotonic() + wait
+    for thread, stream in pipes:
+        if thread.ident is not None:  # started
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            # If no thread can be spared to close it later, the pipe stays open: the leaf's
+            # unwind must not fail on that.
+            with contextlib.suppress(RuntimeError):
+                threading.Thread(target=_close_after, args=(thread, stream),
+                                 daemon=True).start()
+        else:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+
+
+def _close_after(thread: threading.Thread, stream) -> None:
+    """Close ``stream`` once ``thread``, the pipe thread blocked on it, has ended (#1043)."""
+    thread.join()
+    with contextlib.suppress(OSError, ValueError):
+        stream.close()
 
 
 def _terminate_group(proc: subprocess.Popen, grace: float = 2.0) -> None:
@@ -481,7 +711,7 @@ def _sweep_stragglers(pgid: int, cmd, grace: float = 2.0) -> None:
     if not _group_alive(pgid):
         return
     shown = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
-    print(f"   ⚠ swept surviving processes of: {shown[:200]}",
+    print(f"{line_prefix()}   ⚠ swept surviving processes of: {shown[:200]}",
           file=sys.stderr, flush=True)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGTERM)
