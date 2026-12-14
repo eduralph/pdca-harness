@@ -1491,3 +1491,62 @@ class SecretGuard(unittest.TestCase):
                 self._assert_printable(hint)
                 self.assertEqual(hint, self._pre_commit_hint(
                     "recorded", f"{self.clone}/{shown}/pre-commit"))
+
+    # Activation's newline rule (#1182): it reads core.hooksPath as `config --path` bytes minus
+    # one trailing newline and refuses any newline left, before its other core.hooksPath rules.
+    def _set_hooks_path_raw(self, written: bytes) -> None:
+        """Write core.hooksPath into the clone's config as ``"<written>"``, byte for byte, so a
+        quoted escape such as ``\\n`` reaches Git as written."""
+        _git(self.clone, "config", "--unset-all", "core.hooksPath")
+        with (self.d / "config").open("ab") as f:
+            f.write(b'[core]\n\thooksPath = "' + written + b'"\n')
+
+    def _assert_newline(self, ext: Path) -> None:
+        """Doctor warns with the guard's newline reason, on one line and naming no value, and
+        activation refuses the same state for that reason."""
+        status, hint = self._status()
+        self.assertEqual(status, doctor.WARN, repr(hint))
+        self.assertIn("core.hooksPath contains a newline", hint)
+        self.assertIn("set a plain absolute path", hint)
+        self.assertTrue(hint.endswith(doctor.GUARD_ACTIVATE), hint)
+        self.assertNotIn("\n", hint)
+        self.assertNotIn(str(ext), hint)
+        self.assertIn("contains a newline", self._activate(refused=True))
+
+    def test_a_trailing_newline_in_hooks_path_warns(self) -> None:
+        self._activate()
+        ext = self._ext_hooks()
+        self.assertEqual(self._status(), (doctor.OK, ""))
+        self._set_hooks_path_raw(os.fsencode(ext) + b"\\n")
+        self._assert_newline(ext)
+
+    def test_a_newline_inside_hooks_path_warns(self) -> None:
+        self._activate()
+        ext = self._ext_hooks()
+        self._set_hooks_path_raw(os.fsencode(ext) + b"\\nx")
+        self._assert_newline(ext)
+
+    def test_a_hooks_path_of_only_a_newline_warns_as_a_newline(self) -> None:
+        self._activate()
+        ext = self._ext_hooks()
+        self._set_hooks_path_raw(b"\\n")
+        self._assert_newline(ext)
+
+    def test_a_newline_in_hooks_path_comes_before_a_diverging_worktree(self) -> None:
+        self._activate()
+        ext = self._ext_hooks()
+        self._linked()
+        self._set_hooks_path_raw(os.fsencode(ext) + b"\\n")
+        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", self.tmp / "elsewhere")
+        self.assertEqual(doctor._worktree_divergence(self.clone, self.d.resolve()),
+                         [self.d.resolve() / "worktrees" / "linked"])
+        self._assert_newline(ext)
+
+    def test_a_carriage_return_in_hooks_path_is_not_a_newline(self) -> None:
+        # Git prints such a value as ...\r\n; a text-mode read turns that into ...\n.
+        self._activate()
+        ext = self._ext_hooks()
+        for written in (os.fsencode(ext) + b"\r", os.fsencode(ext) + b"\rx"):
+            with self.subTest(written=written):
+                self._set_hooks_path_raw(written)
+                self.assertNotIn("contains a newline", self._status()[1])
