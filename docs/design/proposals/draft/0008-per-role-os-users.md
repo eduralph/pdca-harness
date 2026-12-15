@@ -68,7 +68,7 @@ Per loop, four users. The names are suffixes of the loop name, which `setup-loop
 |---|---|---|---|---|---|
 | `<loop>-driver` | `pdca` driver, publish, records | bundles, results, every role's output dir | bundle state, results, its own repository, the job sockets | the only UID the minter serves for this loop | GitHub |
 | `<loop>-build` | the Do leaf | its brief, its own clone | its own clone, its output dir | the model key | model API |
-| `<loop>-review` | reviewer, Check and advisory leaves | a pinned snapshot, the bundle | its output dir | the model key | model API |
+| `<loop>-review` | reviewer, Check and advisory leaves | the staged reviewer inputs only | a disposable per-job clone, its output dir | the model key | model API |
 | `<loop>-gate` | every gate row and every git hook | a per-job clone | that clone, its output dir | nothing | none, unless the job's class allows it |
 
 **The minter serves the driver's UID only.** 0006's minter checks the caller's UID with
@@ -96,9 +96,13 @@ instance of a root-owned template unit, `pdca-<role>@.service`, which sets:
 
 - `User=<loop>-<role>`, `NoNewPrivileges=yes`, `KillMode=control-group`;
 - `RuntimeMaxSec=` as the hard ceiling for that role's class;
-- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, and `ReadWritePaths=` limited
-  to that job's own directory. A concurrent job of the same role does not see it, and nothing
-  from an earlier job survives: stopping the unit kills its whole cgroup;
+- **isolation from other jobs of the same role**, which share its UID, so file modes cannot
+  separate them: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
+  `TemporaryFileSystem=/var/lib/pdca` with `BindPaths=` of that job's own directory only (a
+  sibling job's directory does not exist in the namespace, so it can be neither read nor
+  written), and `PrivatePIDs=yes` (systemd 257 or later), so the job cannot see, signal or
+  ptrace a sibling's processes. A unit that cannot set up these namespaces does not start.
+  Nothing from an earlier job survives: stopping the unit kills its whole cgroup;
 - the network policy of the class (section 5).
 
 The driver writes a job file (role, bundle, step, inputs, a fresh nonce) into the role's spool,
@@ -112,9 +116,20 @@ failed, retires the nonce and ignores any output that arrives later. A per-row t
 shorter than the class ceiling is enforced by the runner and is therefore best effort against
 a hostile job. The ceiling and the driver's deadline are what hold.
 
-**Exit status, observed outside the role.** systemd records each instance's main-process exit
-status. The driver reads it with `systemctl show -p ExecMainStatus,Result` (readable without
-privilege), not from anything the role wrote (section 4).
+**Exit status, observed outside the role.** An `Accept=yes` instance can be unloaded as soon
+as it ends, before the driver asks systemd about it. So the unit records its own result. Two
+fixed, root-owned helpers run with full privileges (the `+` prefix):
+
+- `ExecStartPre=+` reads one line from the connection: the nonce, which must match a strict
+  pattern and name an existing job file in the spool. The helper binds it to this invocation
+  by writing `$INVOCATION_ID` to `/run/pdca/<loop>/status/<nonce>.start`.
+- `ExecStopPost=+` writes `$SERVICE_RESULT`, `$EXIT_CODE` and `$EXIT_STATUS`, which systemd
+  passes to it, to `/run/pdca/<loop>/status/<nonce>.result`.
+
+The status directory belongs to root, and the driver can read it but no role can. The driver
+reads the result from there, never from anything the role wrote (section 4). These two
+helpers are the only privileged code that sees input from the loop, and that input is one
+line, checked against a pattern.
 
 ### 3. Git across users
 
@@ -127,24 +142,39 @@ Git is where the roles meet, and where code crosses UIDs unless it is designed o
 - **No user opens another user's repository.** Commits cross users only as **git bundle
   files**. The driver makes a bundle of the base (and the pinned refs) for the builder, which
   clones its own repository from it. When Do ends, the builder writes a bundle of its result
-  to its output dir. The driver runs `git bundle verify` and fetches from that file. Reading
-  a bundle file opens no foreign repository, so neither side needs a `safe.directory`
-  exception, and git's ownership check never fires.
+  to its output dir. The driver opens that file as in section 4 and copies the size-bounded
+  bytes into a driver-owned staging directory. `git bundle verify` and `git fetch` both run
+  against that copy, so the commit the driver records comes from the bytes it checked, even
+  if the builder's file changes afterwards. Reading a bundle file opens no foreign
+  repository, so neither side needs a `safe.directory` exception, and git's ownership check
+  never fires.
 - **Hooks run as the gate user.** A hook the instance relies on (a pre-commit formatter, for
   example) becomes a gate row run as `<loop>-gate`, never as a side effect of `git commit`.
 - **One pinned commit for everyone.** After the fetch, the driver pins the candidate commit
   ID. Gates, the reviewer, Check and publish all receive that commit, and the bundle records
   it. The builder's clone can keep changing afterwards without effect: nothing reads it again.
+- **The driver derives the patch.** `patch.diff`, which the per-fix verifier and the reviewer
+  apply, is written by the driver as the diff from the pinned base to the pinned candidate,
+  in its own repository. A patch the builder wrote is ignored. So the tree C4 proves
+  red→green on is the tree that review and publish use.
 - **Each gate job gets its own clone.** For every gate job the driver makes a bundle holding
-  the candidate commit and the base refs the row needs (`PDCA_BASE`, `PDCA_VERIFY_BASE` or
-  `PDCA_BRIEF_BASE`, resolved as today in `gates._run_one`). The job clones from it into its
-  private job directory. A per-fix verifier following `engine/scripts/run-verify.sh` can
+  the candidate commit and the base the row needs. The base is the **commit recorded for the
+  bundle** (ADR-0023, pinned base per bundle), never the named ref resolved again at dispatch.
+  The variable `gates._run_one` exports today (`PDCA_BASE`, `PDCA_VERIFY_BASE` or
+  `PDCA_BRIEF_BASE`) names that commit. The job clones from the bundle into its private job
+  directory. A per-fix verifier following `engine/scripts/run-verify.sh` can
   reset to its base and prove red→green in a real repository. `export-ignore` paths are
   present, unlike in a `git archive`, and no row can change what a later row verifies.
-- **The reviewer reads a snapshot.** The reviewer and Check get a checkout of the pinned
-  commit, made by the driver into a driver-owned directory that the review user can only read
-  (or a review-owned clone from a driver-made bundle). The contract `leaves._reviewer_target`
-  holds today (the reviewer sees the tree that is gated and published) carries over unchanged.
+- **The reviewer gets a disposable, writable clone.** Per review job, the driver makes a
+  bundle of the pinned base, and the job clones it into its private job directory and applies
+  the driver-derived `patch.diff` uncommitted. That is the state the reviewer's own red→green
+  rerun expects today (`git stash`, run, `git stash pop`; ADR-0005), and the job can change it
+  freely without reaching the driver's repository. The contract `leaves._reviewer_target`
+  holds today (the reviewer sees the tree that is gated and published) carries over.
+- **The reviewer sees only its allowlisted inputs.** The driver stages the files the reviewer
+  sandbox is seeded with today into the job directory. The review user has no read access to
+  the bundle itself, so the builder's `build-notes.md` and anything else ADR-0005 keeps from
+  the reviewer stays out of reach, even under a backend with no sandbox of its own.
 
 ### 4. What the driver trusts from a role
 
@@ -159,11 +189,14 @@ themselves:
   FIFO, a device or an oversized file fails the step. This is all stdlib (ADR-0008).
 - **Parsing.** Structured outputs (gate rows, verdicts) go through the existing deterministic
   parsers and are rejected when they do not parse. Nothing is `eval`'d or imported.
-- **A result file is not proof that a step ran.** A gate row counts as `pass` only when
-  systemd's recorded exit status for its job (section 2) is success **and** the row file
-  parses as a pass. A non-zero status, a timeout, a missing or unreadable file, or a
-  disagreement between status and file fails the row closed (AGENTS.md: a gate fails
-  closed). The gate UID controls the file, and it can still forge a pass of code it was asked
+- **A result file is not proof that a step ran.** The driver first checks the recorded
+  service result (section 2). If the job did not complete (a timeout, a signal, a core dump,
+  a failed start or a missing result record), the row fails. If it did complete, its exit
+  status is classified by today's rules: 0 is a pass candidate, 77 from a per-fix verifier is
+  UNVERIFIABLE and becomes `NEEDS-HUMAN` (ADR-0006), and any other status fails. A row counts
+  as `pass` only when the status is 0 **and** the row file parses as a pass. UNVERIFIABLE is
+  never a pass. A missing or unreadable file, or a file that disagrees with the status, fails
+  the row closed (AGENTS.md: a gate fails closed). The gate UID controls the file, and it can still forge a pass of code it was asked
   to run: a hostile target can always make its own tests pass. That is the red→green
   evidence's job (ADR-0006), not this design's. What this design rules out is a pass recorded
   for a job that never ran, crashed, or was killed.
@@ -176,12 +209,18 @@ themselves:
   provider's API only. nftables matches their UID (`meta skuid`), the same mechanism #965
   uses to block SSH to GitHub.
 - **The driver** reaches GitHub's API and git endpoints, and the minter socket locally.
-- **Gates** are matched by **job unit, not by UID**, because the gate UID runs both kinds of
-  job. The default gate socket's units carry `IPAddressDeny=any`. A check row that sets
-  `network = "registry"` is sent to a separate socket, `gate-registry.sock`, whose units run
-  in their own slice. An nftables rule matched on that slice's cgroup (`socket cgroupv2`)
-  allows only the declared package registry. Opening the registry for one job never opens it
-  for another, and `doctor` lists every row that opts in.
+- **Gates** are isolated by **job unit, not by UID**, because the gate UID runs both kinds of
+  job. Every boundary here makes the unit fail to start when it cannot be applied, rather than
+  start without it. The default gate socket's units set `PrivateNetwork=yes`, a namespace
+  with loopback only. A check row that sets `network = "registry"` is sent to a separate
+  socket, `gate-registry.sock`, whose units join a prepared network namespace
+  (`NetworkNamespacePath=`) whose only route leads through nftables rules allowing the
+  declared package registry. If that namespace is missing, the unit does not start. Opening
+  the registry for one job never opens it for another, and `doctor` lists every row that opts
+  in.
+- **Leaves fail closed too.** The leaf units' `ExecStartPre=+` helper checks that the loop's
+  nftables table is loaded, and refuses to start the job when it is not. A host where the
+  firewall was flushed after `doctor` last ran does not run leaves without it.
 
 Leaf backends that also need a loopback port (#973) get it inside their bubblewrap namespace,
 not through the host firewall.
@@ -193,7 +232,7 @@ not through the host firewall.
 - **Attended runs are unchanged.** The maintainer running `pdca flow` from their own account
   uses one process and one UID, as today, and `doctor` keeps warning about it (0006 §5).
 - **The stub slice and the offline suite are unchanged.** The split is opt-in through
-  `[loop] roles = "split"` in `pdca.toml`, Linux with systemd only, and only for loops set up
+  `[loop] roles = "split"` in `pdca.toml`, Linux with systemd 257 or later only, and only for loops set up
   with `setup-loop-user.sh --roles`.
 
 ### 7. Seams in the code
@@ -218,14 +257,21 @@ Run as each role through its own job socket, like the probe leaf in 0006 §6:
   home;
 - no role can write the driver's repository, another role's spool, or the driver's Python
   environment;
-- two concurrent gate jobs cannot see each other's job directory, and no process of a job
+- two concurrent jobs of the same role can neither read nor write each other's job
+  directory, nor see, signal or ptrace each other's processes, and no process of a job
   survives its unit;
+- a job's result is still readable after its unit has been unloaded, and a fast job that
+  exits 0 is recorded as completed;
+- a gate job does not start when its network namespace is missing, and a leaf job does not
+  start when the loop's nftables table is not loaded;
 - a default gate job cannot connect anywhere, a registry-class job reaches only the
   registry, and each leaf reaches only the model API, judged by attempting the connection;
 - a probe hook and a probe `core.fsmonitor` in the builder's clone do not run when the driver
   fetches the builder's bundle;
 - a probe gate that writes a `pass` row and exits non-zero is recorded as a failure, as is a
-  probe that replaces its output with a symlink or a FIFO.
+  probe that replaces its output with a symlink or a FIFO, and a probe verifier that exits 77
+  is recorded as `NEEDS-HUMAN`;
+- a probe review job cannot read the bundle's `build-notes.md`.
 
 ## Alternatives considered
 
@@ -263,8 +309,8 @@ Run as each role through its own job socket, like the probe leaf in 0006 §6:
   inputs. This narrows 0006's assumption that the whole loop user is compromised to "one
   role is".
 - **Added:** the driver as a parser of four roles' outputs (section 4), the job sockets,
-  spool and output directories as a new interface, root-owned unit files and a runner that
-  setup installs, and per-role and per-slice firewall rules that `doctor` must keep checking.
+  spool and output directories as a new interface, root-owned unit files, a runner and the two
+  privileged status helpers (section 2) that setup installs, and per-role and per-slice firewall rules that `doctor` must keep checking.
 - **Unchanged:** what a token can do on GitHub (0006 §§3–4) and the host baseline (#965).
 
 The template ships no `.oss-scanner/threat_model.md`. The threat model this changes is
@@ -285,7 +331,7 @@ format are unchanged, except for the added provenance field (section 4).
 2. **Reviewer and Check as one user or two.** They are both read-only, but Check signs off
    on evidence the reviewer may have produced. Is one `<loop>-review` user enough?
 3. **`DynamicUser=` for gate jobs.** systemd can give each gate job a fresh, ephemeral UID,
-   which would make cross-job isolation independent of mount namespaces. Does handing output
-   back to the driver stay simple enough to be worth it?
+   which would add a UID boundary between jobs on top of the namespaces section 2 requires.
+   Does handing output back to the driver stay simple enough to be worth it?
 4. **Placement.** Keep this as its own proposal, or fold it into the loop-host baseline (#965)
    when that becomes a proposal?
