@@ -66,41 +66,55 @@ Per loop, four users. The names are suffixes of the loop name, which `setup-loop
 
 | User | Runs | Reads | Writes | Holds | Network |
 |---|---|---|---|---|---|
-| `<loop>-driver` | `pdca` driver, publish, records | bundles, results, every role's output dir | bundle state, results, git refs, spool dirs | the minter socket (only member of the loop's minter group) | GitHub |
-| `<loop>-build` | the Do leaf | its brief, its Do worktree | its Do worktree | the model key | model API |
-| `<loop>-review` | reviewer, Check and advisory leaves | the worktree (read-only), the bundle | its own output dir | the model key | model API |
-| `<loop>-gate` | every gate row and every git hook | a private copy of the tree | its gate-log dir, its copy | nothing | none, unless a check opts in |
+| `<loop>-driver` | `pdca` driver, publish, records | bundles, results, every role's output dir | bundle state, results, its own repository, the job sockets | the only UID the minter serves for this loop | GitHub |
+| `<loop>-build` | the Do leaf | its brief, its own clone | its own clone, its output dir | the model key | model API |
+| `<loop>-review` | reviewer, Check and advisory leaves | a pinned snapshot, the bundle | its output dir | the model key | model API |
+| `<loop>-gate` | every gate row and every git hook | a per-job clone | that clone, its output dir | nothing | none, unless the job's class allows it |
 
-All four share one group, `<loop>`, for the spool and output directories. Only
-`<loop>-driver` is in the minter's per-loop group (0006 §5), so the minter's `SO_PEERCRED`
-check already refuses the other three without any change to the minter.
+**The minter serves the driver's UID only.** 0006's minter checks the caller's UID with
+`SO_PEERCRED` against the UID registered for the loop's socket, not against a group. So
+`setup-loop-user.sh --roles` re-registers the loop in the minter's allowlist (a file the key
+user owns, written by the root-run setup step) with `<loop>-driver`'s UID, and removes the
+former loop user's UID in the same step. The socket's directory group then holds
+`<loop>-driver` alone. `doctor` checks both sides: the driver obtains a token, and each
+other role is refused (section 8).
 
 Builder and reviewer are separate users on purpose. ADR-0005 (decorrelated reviewer) asks for
 a reviewer that the builder cannot influence except through the artifact under review. With a
 shared UID, a builder could write the reviewer's settings or memory files. With separate users,
 it cannot.
 
-### 2. Handoff: spool directories, no privilege transition
+### 2. Handoff: one systemd unit per job
 
-The driver never switches users. Each role user runs one long-lived systemd service
-(`pdca-role@<loop>-<role>.service`) that watches its spool directory. To run a step, the
-driver:
+The driver never switches users, and it holds no `sudo` rule, setuid helper or polkit rule
+(the loop-host baseline, #965, forbids all three). The user switch is done by systemd, from
+unit files that root installs at setup and the loop cannot change.
 
-1. writes a job file (role, bundle, step, inputs as paths, a nonce) into
-   `/var/lib/pdca/<loop>/spool/<role>/`, which the driver can write and the role can read;
-2. waits for `/var/lib/pdca/<loop>/out/<role>/<nonce>/done`, in a directory the role can
-   write and the driver can read;
-3. validates and ingests the output (section 4).
+Each role has one or more **job sockets** (`/run/pdca/<loop>/<role>[-<class>].sock`, owned by
+root, group `<loop>-driver`, mode `0660`) with `Accept=yes`. Every connection starts a fresh
+instance of a root-owned template unit, `pdca-<role>@.service`, which sets:
 
-The worker forks a fresh process per job, with a clean environment built from the job file
-and nothing inherited from a previous job. Timeouts and cancellation go through the job file
-(the driver writes `cancel`). The worker enforces them, and systemd's `RuntimeMaxSec` is the
-backstop.
+- `User=<loop>-<role>`, `NoNewPrivileges=yes`, `KillMode=control-group`;
+- `RuntimeMaxSec=` as the hard ceiling for that role's class;
+- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, and `ReadWritePaths=` limited
+  to that job's own directory. A concurrent job of the same role does not see it, and nothing
+  from an earlier job survives: stopping the unit kills its whole cgroup;
+- the network policy of the class (section 5).
 
-This handoff needs no `sudo` rule, no setuid launcher and no polkit rule for the driver.
-The loop-host baseline (#965) forbids all three for the loop user, so the split costs nothing
-against it. It also fits ADR-0003 (file-derived bundle state): a job and its result are files
-that can be inspected afterwards.
+The driver writes a job file (role, bundle, step, inputs, a fresh nonce) into the role's spool,
+connects to the socket and sends the nonce. The unit runs a fixed, root-owned runner, which
+reads the job file, prepares the job directory and executes the step. Output goes to
+`/var/lib/pdca/<loop>/out/<role>/<nonce>/`.
+
+**Timeouts.** `RuntimeMaxSec` bounds every job, whatever the job does to its own runner. The
+driver also keeps its own deadline per step. When that deadline passes it records the step as
+failed, retires the nonce and ignores any output that arrives later. A per-row timeout
+shorter than the class ceiling is enforced by the runner and is therefore best effort against
+a hostile job. The ceiling and the driver's deadline are what hold.
+
+**Exit status, observed outside the role.** systemd records each instance's main-process exit
+status. The driver reads it with `systemctl show -p ExecMainStatus,Result` (readable without
+privilege), not from anything the role wrote (section 4).
 
 ### 3. Git across users
 
@@ -108,39 +122,66 @@ Git is where the roles meet, and where code crosses UIDs unless it is designed o
 
 - **The driver runs no repository-controlled code.** Every driver git call passes
   `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`, an explicit `GIT_CONFIG_GLOBAL`
-  and `GIT_CONFIG_NOSYSTEM=1`. It reads no worktree-local config that another role can write.
-  `doctor` checks this with a probe hook and a probe `core.fsmonitor` that must not fire.
+  and `GIT_CONFIG_NOSYSTEM=1`. `doctor` checks this with a probe hook and a probe
+  `core.fsmonitor`, neither of which may fire.
+- **No user opens another user's repository.** Commits cross users only as **git bundle
+  files**. The driver makes a bundle of the base (and the pinned refs) for the builder, which
+  clones its own repository from it. When Do ends, the builder writes a bundle of its result
+  to its output dir. The driver runs `git bundle verify` and fetches from that file. Reading
+  a bundle file opens no foreign repository, so neither side needs a `safe.directory`
+  exception, and git's ownership check never fires.
 - **Hooks run as the gate user.** A hook the instance relies on (a pre-commit formatter, for
   example) becomes a gate row run as `<loop>-gate`, never as a side effect of `git commit`.
-- **Repository ownership.** The main repository and its `.git` belong to `<loop>-driver`.
-  The Do worktree is a separate clone that `<loop>-build` owns, not a `git worktree` sharing
-  the driver's `.git`. The driver fetches from that clone into its own repository and never
-  checks out the builder's refs in place. `safe.directory` is then never needed across users.
-- **Gates verify a copy.** Before a gate round, the driver exports the tree to verify
-  (`git archive` of the fetched commit) into the gate user's work directory. A gate cannot
-  change the tree that a later gate, the reviewer or publish sees.
+- **One pinned commit for everyone.** After the fetch, the driver pins the candidate commit
+  ID. Gates, the reviewer, Check and publish all receive that commit, and the bundle records
+  it. The builder's clone can keep changing afterwards without effect: nothing reads it again.
+- **Each gate job gets its own clone.** For every gate job the driver makes a bundle holding
+  the candidate commit and the base refs the row needs (`PDCA_BASE`, `PDCA_VERIFY_BASE` or
+  `PDCA_BRIEF_BASE`, resolved as today in `gates._run_one`). The job clones from it into its
+  private job directory. A per-fix verifier following `engine/scripts/run-verify.sh` can
+  reset to its base and prove red→green in a real repository. `export-ignore` paths are
+  present, unlike in a `git archive`, and no row can change what a later row verifies.
+- **The reviewer reads a snapshot.** The reviewer and Check get a checkout of the pinned
+  commit, made by the driver into a driver-owned directory that the review user can only read
+  (or a review-owned clone from a driver-made bundle). The contract `leaves._reviewer_target`
+  holds today (the reviewer sees the tree that is gated and published) carries over unchanged.
 
 ### 4. What the driver trusts from a role
 
 Every role output is hostile input to the driver. The rules that already hold for leaf
-artifacts (ADR-0004: no model writes the decision) extend to gates:
+artifacts (ADR-0004: no model writes the decision) extend to gates, and to the files
+themselves:
 
-- outputs are read by path from the role's own output directory, with no symlink followed
-  (`O_NOFOLLOW`, checked owner) and a size cap;
-- structured outputs (gate rows, verdicts) are parsed by the existing deterministic parsers
-  and rejected when they do not parse; nothing is `eval`'d or imported;
-- the driver records which role produced each file, so §6 evidence carries provenance
-  (milestone 0.61, #854).
+- **Reading an output.** The driver walks the path from its own fixed root, one component at
+  a time with `dir_fd`. Every directory is opened `O_NOFOLLOW | O_DIRECTORY`, and the file
+  `O_NOFOLLOW | O_NONBLOCK`. It then `fstat`s the open file and requires a regular file owned
+  by the expected role user, and reads at most a fixed size. A symlink anywhere in the path, a
+  FIFO, a device or an oversized file fails the step. This is all stdlib (ADR-0008).
+- **Parsing.** Structured outputs (gate rows, verdicts) go through the existing deterministic
+  parsers and are rejected when they do not parse. Nothing is `eval`'d or imported.
+- **A result file is not proof that a step ran.** A gate row counts as `pass` only when
+  systemd's recorded exit status for its job (section 2) is success **and** the row file
+  parses as a pass. A non-zero status, a timeout, a missing or unreadable file, or a
+  disagreement between status and file fails the row closed (AGENTS.md: a gate fails
+  closed). The gate UID controls the file, and it can still forge a pass of code it was asked
+  to run: a hostile target can always make its own tests pass. That is the red→green
+  evidence's job (ADR-0006), not this design's. What this design rules out is a pass recorded
+  for a job that never ran, crashed, or was killed.
+- **Provenance.** The driver records which role, job unit and commit produced each file, so
+  §6 evidence carries provenance (milestone 0.61, #854).
 
-### 5. Network per user
+### 5. Network per role and per job
 
-nftables matches on `meta skuid`. The same mechanism appears in #965 for blocking SSH to
-GitHub:
-
-- `<loop>-driver`: GitHub's API and git endpoints, the minter socket (local);
-- `<loop>-build`, `<loop>-review`: the model provider's API only;
-- `<loop>-gate`: nothing. A check row can set `network = "registry"` to reach a declared
-  package registry, and `doctor` lists every row that does.
+- **Leaves** (`<loop>-build`, `<loop>-review`) have one fixed policy each: the model
+  provider's API only. nftables matches their UID (`meta skuid`), the same mechanism #965
+  uses to block SSH to GitHub.
+- **The driver** reaches GitHub's API and git endpoints, and the minter socket locally.
+- **Gates** are matched by **job unit, not by UID**, because the gate UID runs both kinds of
+  job. The default gate socket's units carry `IPAddressDeny=any`. A check row that sets
+  `network = "registry"` is sent to a separate socket, `gate-registry.sock`, whose units run
+  in their own slice. An nftables rule matched on that slice's cgroup (`socket cgroupv2`)
+  allows only the declared package registry. Opening the registry for one job never opens it
+  for another, and `doctor` lists every row that opts in.
 
 Leaf backends that also need a loopback port (#973) get it inside their bubblewrap namespace,
 not through the host firewall.
@@ -152,42 +193,52 @@ not through the host firewall.
 - **Attended runs are unchanged.** The maintainer running `pdca flow` from their own account
   uses one process and one UID, as today, and `doctor` keeps warning about it (0006 §5).
 - **The stub slice and the offline suite are unchanged.** The split is opt-in through
-  `[loop] roles = "split"` in `pdca.toml`, Linux only, and only for loops set up with
-  `setup-loop-user.sh`.
+  `[loop] roles = "split"` in `pdca.toml`, Linux with systemd only, and only for loops set up
+  with `setup-loop-user.sh --roles`.
 
 ### 7. Seams in the code
 
-The split needs one indirection per launch site, "run this step as role R", with an
-in-process implementation for attended runs and a spool implementation for split loops:
+The split needs one indirection per launch site, "run this step as role R and return its
+recorded status and output paths". There is an in-process implementation for attended runs
+and a job-socket implementation for split loops:
 
 - gate execution: `gates._run_one` and `gates._run_checks` (`template/src/pdca_harness/gates.py`);
-- leaf launch: the builder launch block and `_sandbox_argv` in `leaves.py`, and the
-  `leaf_confine` module after #1196;
-- worktree creation: `template/src/pdca_harness/worktree.py`, which moves from `git worktree`
-  to a builder-owned clone (section 3) in split mode.
+- leaf launch: the builder launch block and `_sandbox_argv` in `leaves.py`, the `leaf_confine`
+  module after #1196, and `_reviewer_target` for the pinned snapshot;
+- worktree creation: `template/src/pdca_harness/worktree.py`, which in split mode moves from
+  `git worktree` to bundle-seeded clones (section 3).
 
 ### 8. Proof in `doctor`
 
-Run as each role through its own worker, like the probe leaf in 0006 §6:
+Run as each role through its own job socket, like the probe leaf in 0006 §6:
 
-- the minter socket cannot be opened from `<loop>-build`, `<loop>-review` or `<loop>-gate`;
+- the driver obtains a token from the minter, and `<loop>-build`, `<loop>-review` and
+  `<loop>-gate` are refused, as is the former loop user's UID;
 - no role can read another role's output directory, the driver's state, or the maintainer's
   home;
-- no role can write the driver's repository, the spool of another role, or the driver's
-  Python environment;
-- each role's network reach matches section 5, judged by attempting the connection;
-- a probe hook and a probe `core.fsmonitor` placed in the builder's clone do not run when the
-  driver fetches from it.
+- no role can write the driver's repository, another role's spool, or the driver's Python
+  environment;
+- two concurrent gate jobs cannot see each other's job directory, and no process of a job
+  survives its unit;
+- a default gate job cannot connect anywhere, a registry-class job reaches only the
+  registry, and each leaf reaches only the model API, judged by attempting the connection;
+- a probe hook and a probe `core.fsmonitor` in the builder's clone do not run when the driver
+  fetches the builder's bundle;
+- a probe gate that writes a `pass` row and exits non-zero is recorded as a failure, as is a
+  probe that replaces its output with a symlink or a FIFO.
 
 ## Alternatives considered
 
 - **Bubblewrap only** (status quo, plus #1000). It needs no new users, but it covers leaves
   and not gates or hooks, and it depends on each backend's sandbox being available and
   correct (#973, #1003, #1097).
-- **A root-owned launcher** that runs an argv as a role user on request (a socket service,
-  like the minter). It is more flexible than spool workers, but it adds a privileged
-  component that parses requests from the driver. The spool design keeps every privileged
-  component out of the loop.
+- **Long-lived worker services**, one per role user, polling a spool. They are simpler, but
+  every job of a role shares one process tree and one network policy. Timeouts, cleanup and
+  exit status are then enforced by the role itself, which the threat model assumes may be
+  compromised. Per-job units move all three to systemd.
+- **A custom root-owned launcher** that runs an argv as a role user on request. It adds a
+  privileged component that parses requests from the driver. Socket activation gets the same
+  user switch from root-owned unit files, with no privileged parser.
 - **One disposable VM per job** (proposal 0005, #969). It is the strongest boundary and the
   right one for bug-track jobs, but too heavy for every gate round and leaf call of a local
   loop. The two compose: within a job VM, the same split can still apply.
@@ -211,9 +262,9 @@ Run as each role through its own worker, like the probe leaf in 0006 §6:
 - **Removed:** a gate, hook or leaf reaching the minter, the driver's state or another role's
   inputs. This narrows 0006's assumption that the whole loop user is compromised to "one
   role is".
-- **Added:** the driver as a parser of four roles' outputs (section 4), the spool and output
-  directories as a new interface, and per-role firewall rules that `doctor` must keep
-  checking.
+- **Added:** the driver as a parser of four roles' outputs (section 4), the job sockets,
+  spool and output directories as a new interface, root-owned unit files and a runner that
+  setup installs, and per-role and per-slice firewall rules that `doctor` must keep checking.
 - **Unchanged:** what a token can do on GitHub (0006 §§3–4) and the host baseline (#965).
 
 The template ships no `.oss-scanner/threat_model.md`. The threat model this changes is
@@ -233,5 +284,8 @@ format are unchanged, except for the added provenance field (section 4).
    fetches decide what gates run. Which one, or per toolchain?
 2. **Reviewer and Check as one user or two.** They are both read-only, but Check signs off
    on evidence the reviewer may have produced. Is one `<loop>-review` user enough?
-3. **Placement.** Keep this as its own proposal, or fold it into the loop-host baseline (#965)
+3. **`DynamicUser=` for gate jobs.** systemd can give each gate job a fresh, ephemeral UID,
+   which would make cross-job isolation independent of mount namespaces. Does handing output
+   back to the driver stay simple enough to be worth it?
+4. **Placement.** Keep this as its own proposal, or fold it into the loop-host baseline (#965)
    when that becomes a proposal?
