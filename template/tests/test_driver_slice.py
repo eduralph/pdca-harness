@@ -1838,9 +1838,9 @@ class AdvisoryReviewResilience(unittest.TestCase):
         # which caught only OSError, so the error ended the Check.
         self._fake_host()
         self._exempt("cargo xtask fdb-conformance")
-        # `create=True`: the red leg runs this against code with no deny builder at all.
-        deep = mock.patch.object(leaves, "_entries", create=True,
-                                 side_effect=RecursionError("maximum recursion depth exceeded"))
+        # Patched where its callers live (leaf_confine, #1196); no `create=True`: a typo raises.
+        deep = mock.patch("pdca_harness.leaf_confine._entries",
+                          side_effect=RecursionError("maximum recursion depth exceeded"))
         with deep, redirect_stderr(io.StringIO()):
             try:
                 seen = self._capture_sandbox_settings()
@@ -2139,11 +2139,11 @@ class AdvisoryReviewResilience(unittest.TestCase):
             return 0, "", True
 
         faults = {
-            # `create=True` throughout: the red leg runs against code that has neither.
-            "deny": mock.patch.object(leaves, "_entries", create=True, side_effect=RecursionError(
+            # Where their callers live (leaf_confine, #1196); no `create=True`, so a typo raises.
+            "deny": mock.patch("pdca_harness.leaf_confine._entries", side_effect=RecursionError(
                 "maximum recursion depth exceeded")),
-            "carry": mock.patch.object(leaves, "_operator_denies", create=True,
-                                       side_effect=RuntimeError("the walk of your settings broke")),
+            "carry": mock.patch("pdca_harness.leaf_confine._operator_denies",
+                                side_effect=RuntimeError("the walk of your settings broke")),
         }
         self.cfg.families = dict(families or {})
         self.cfg.reviewer = leaf

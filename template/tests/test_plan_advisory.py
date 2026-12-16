@@ -424,7 +424,7 @@ class PlanAdvisory(unittest.TestCase):
                 mock.patch.object(leaves, "_invoke_leaf_resilient", side_effect=fake), \
                 (mock.patch.object(Path, "write_text", enospc) if fail_write
                  else contextlib.nullcontext()), \
-                (mock.patch.object(leaves, "_entries", create=True, side_effect=RecursionError(
+                (mock.patch("pdca_harness.leaf_confine._entries", side_effect=RecursionError(
                     "maximum recursion depth exceeded")) if fail_build
                  else contextlib.nullcontext()), \
                 contextlib.redirect_stderr(err):
