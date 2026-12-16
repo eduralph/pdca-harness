@@ -90,6 +90,11 @@ from pathlib import Path
 
 from . import brief, merged, publish, waves
 from .config import Config
+# The integration tree's infix and lock are a module of their own (#1076), so the footprint
+# sweep and the doctor take them without loading this module and its `publish`. Both are
+# bound here too: `fold` and the re-gate look `integ_lock` up in this module, so a patch of
+# `integrate.integ_lock` still reaches them.
+from .integ_tree import INTEG_INFIX, integ_lock
 
 
 class IntegrationError(RuntimeError):
@@ -321,54 +326,12 @@ def foreign_commit(repo: Path, tip: str, base_ref: str, heads: Iterable[str]) ->
     return next(iter(os.fsdecode(r.stdout).split()), None)
 
 
-# The harness-owned sibling-dir infix for integration worktrees; single-sourced so the
-# footprint sweeper (issue #297) globs exactly what this module creates.
-INTEG_INFIX = ".pdca-integ-"
-
-
 def _integ_worktree(primary: Path, base: str) -> Path:
     """The dedicated worktree a target's integration branch is assembled in — a sibling of
     the primary checkout, keyed by ``base`` (injective, like the branch) so two bases on the
     same repo don't share one worktree (#187), reused (reset) across folds, never the Do/Check
     lane worktrees."""
     return primary.parent / (primary.name + INTEG_INFIX + _flatten_base(base))
-
-
-@contextlib.contextmanager
-def integ_lock(wt: Path, *, wait: bool = True):
-    """Advisory exclusive lock on an integration worktree's LIFECYCLE (#297 review
-    round 6); yields whether it was acquired. :func:`fold`'s build (prepare →
-    apply/commit → push) and the between-waves re-gate hold it for their whole
-    critical section, and the footprint sweeper tries it non-blocking — without it, a
-    flow finishing on one base could force-remove the worktree where ANOTHER process
-    is mid-fold or mid-re-gate, failing that run or invalidating its re-gate result
-    (`_sweep_quietly` only joins its own lane threads). The ``.lock`` sidecar lives
-    NEXT TO the worktree (same convention as the lane lock), so it survives worktree
-    removal and two processes racing over a recreated tree still serialize. Blocking
-    for users (concurrent folds of the same target serialize instead of clobbering
-    each other's ``checkout -B``); never raises itself — an unopenable/untakeable
-    lock yields False and the CALLER decides (#297 review round 7): fold and the
-    re-gate fail CLOSED with :class:`IntegrationError`, the sweeper leaves the tree
-    alone."""
-    from . import worktree  # lazy: keep integrate importable without the lock helpers
-    try:
-        fh = wt.with_name(wt.name + ".lock").open("w")
-    except OSError:
-        yield False
-        return
-    try:
-        try:
-            worktree._lock_file(fh, wait=wait)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            with contextlib.suppress(OSError):
-                worktree._unlock_file(fh)
-    finally:
-        fh.close()
 
 
 def _targeted(patched: list[Path]) -> list[tuple[Path, str, str, str]]:
