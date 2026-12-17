@@ -506,9 +506,9 @@ branch and opens the draft PR itself:
   `GL_TOKEN`, `CI_JOB_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and
   `ACTIONS_RUNTIME_TOKEN`; and an inherited `PDCA_TARGET` or `PDCA_WORKTREE`. That is
   the whole list (`_PUBLISHER_DROP_PREFIXES` and `_PUBLISHER_DROP_NAMES` in
-  `src/pdca_harness/leaves.py`). Every other variable reaches the leaf exactly as you
-  have it, including the model CLI's own login (`ANTHROPIC_*`, `CLAUDE_*`, `OPENAI_*`,
-  …), a cloud's keys (`AWS_*`, `GOOGLE_*`, `AZURE_*`) and `HOME`;
+  `src/pdca_harness/publisher_confine.py`). Every other variable reaches the leaf exactly
+  as you have it, including the model CLI's own login (`ANTHROPIC_*`, `CLAUDE_*`,
+  `OPENAI_*`, …), a cloud's keys (`AWS_*`, `GOOGLE_*`, `AZURE_*`) and `HOME`;
 - `GH_CONFIG_DIR` and `GLAB_CONFIG_DIR` name empty directories; `GIT_CONFIG_GLOBAL` and
   `GIT_CONFIG_SYSTEM` name an empty file and `GIT_CONFIG_COUNT` is `0`;
   `GIT_SSH_COMMAND` and `GIT_ASKPASS` are `false`, a command that fails; and
