@@ -477,7 +477,7 @@ class CopyInBringsOnlyDoOwnedNames(_Case):
             return done
 
         try:
-            with mock.patch.object(leaves, "_copy_in", copy_in_then_lock, create=True):
+            with mock.patch("pdca_harness.do_safety._copy_in", copy_in_then_lock):
                 err = self._run(_Fake(self.d), raises=REFUSED)
         finally:
             self.d.chmod(0o755)
