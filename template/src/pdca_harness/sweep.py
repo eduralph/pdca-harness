@@ -42,7 +42,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import hold, integrate, leaves, worktree
+# Only the light layer (#1076): neither `leaves` nor `publish` loads with this module or
+# with `target_checkouts`, so the doctor can count the footprint without them.
+from . import hold, integ_tree, publisher_confine, targets, worktree
 from .config import Config
 
 MODES = ("clean", "remove", "off")
@@ -64,7 +66,6 @@ def target_checkouts(cfg: Config, bundles: list[Path] | None = None) -> list[Pat
     (#297 review). ``bundles=None`` ⇒ every persisted ``issue_*`` bundle, so the manual
     ``pdca sweep`` and the doctor discover targets without an active flow. Only real
     git checkouts qualify."""
-    from . import publish  # lazy: publish imports leaves→worktree; avoid an import cycle
     if bundles is None:
         # Archived completed/ bundles (#171) count too (#297 review round 2): an
         # installation that archived everything still has the worktrees on disk, and
@@ -74,14 +75,14 @@ def target_checkouts(cfg: Config, bundles: list[Path] | None = None) -> list[Pat
                          for d in root.glob("issue_*") if d.is_dir())
     candidates: dict[Path, None] = {}
     for spec in cfg.repo_checkouts:
-        candidates.setdefault(publish._checkout_path(cfg, spec), None)
+        candidates.setdefault(targets._checkout_path(cfg, spec), None)
     for d in bundles:
         try:
-            repo_spec, _base, _slug = publish._resolve_target(d)
+            repo_spec, _base, _slug = targets._resolve_target(d)
         except Exception:  # noqa: BLE001 — resolution is best-effort here
             continue
         if repo_spec:
-            candidates.setdefault(publish._checkout_path(cfg, repo_spec), None)
+            candidates.setdefault(targets._checkout_path(cfg, repo_spec), None)
     return [p for p in candidates if (p / ".git").exists()]
 
 
@@ -97,19 +98,20 @@ def _lane_dirs(primary: Path) -> list[Path]:
 
 def _integ_dirs(primary: Path) -> list[Path]:
     """The integration worktrees for ``primary`` (``<name>.pdca-integ-<base>``)."""
-    return sorted(p for p in primary.parent.glob(primary.name + integrate.INTEG_INFIX + "*")
+    return sorted(p for p in primary.parent.glob(primary.name + integ_tree.INTEG_INFIX + "*")
                   if p.is_dir())
 
 
 def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
-    """The publisher leaf's copies of ``primary`` (``leaves._publisher_copy``), as
-    (proven orphans, how many a live process still holds, those not provably ours).
+    """The publisher leaf's copies of ``primary``
+    (``publisher_confine._publisher_copy``), as (proven orphans, how many a live process
+    still holds, those not provably ours).
 
     A copy is a standalone clone, not a worktree, so registration cannot vouch for it.
     The marker file the harness writes into the copy's directory BEFORE it clones, and
-    removes after everything else (``leaves._remove_publisher_copy``), does: a driver
-    killed halfway through the clone, or a removal that stopped partway, leaves a marked
-    directory. An orphan needs that marker AND a creator pid
+    removes after everything else (``publisher_confine._remove_publisher_copy``), does:
+    a driver killed halfway through the clone, or a removal that stopped partway, leaves
+    a marked directory. An orphan needs that marker AND a creator pid
     (``<name>.pdca-publish-<pid>-*``) that positively no longer exists: a live pid may be
     another process's publisher session, still citing from it. An EMPTY directory with
     such a pid counts as marked: the driver died between creating it and writing the
@@ -117,7 +119,7 @@ def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
     an empty directory loses nothing. A symlink, a name with no pid (or a number no pid
     can be), or a non-empty directory with no marker proves nothing, so it is never
     removed. Files are not trees and are skipped."""
-    prefix = primary.name + leaves.PUBLISH_COPY_INFIX
+    prefix = primary.name + publisher_confine.PUBLISH_COPY_INFIX
     named = re.compile(re.escape(prefix) + r"([1-9][0-9]{0,9})-.+")
     orphans: list[Path] = []
     unowned: list[Path] = []
@@ -130,7 +132,7 @@ def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
         if m is None or p.is_symlink() or int(m.group(1)) > 0x7FFFFFFF:
             unowned.append(p)
             continue
-        marker = p / leaves.PUBLISH_COPY_MARKER
+        marker = p / publisher_confine.PUBLISH_COPY_MARKER
         try:
             ours = ((marker.is_file() and not marker.is_symlink())
                     or not any(p.iterdir()))
@@ -331,7 +333,7 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
                 for copy in copies:
                     # The marker goes last, so whatever a removal that stops partway
                     # leaves, the next sweep can still prove ours.
-                    left = leaves._remove_publisher_copy(copy)
+                    left = publisher_confine._remove_publisher_copy(copy)
                     if left:
                         lines.append(f"sweep: could not remove all of {copy.name} "
                                      f"({left}); the next sweep tries again")
@@ -352,7 +354,7 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
                                  "holds its integration lock)" if _lock_busy(integ)
                                  else f"sweep: would remove integration tree {integ.name}")
                     continue
-                with integrate.integ_lock(integ, wait=False) as held:
+                with integ_tree.integ_lock(integ, wait=False) as held:
                     if not held:
                         lines.append(f"sweep: left {integ.name} (busy — another flow "
                                      "holds its integration lock)")
