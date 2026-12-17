@@ -932,6 +932,10 @@ key sits with a minter running under its own identity, and the driver receives o
 tokens from it. Attended runs from
 the maintainer's account stay allowed and `doctor` keeps warning about them.
 
+Proposal 0008 ([draft](0008-per-role-os-users.md), #1198) narrows the single loop user
+further: the driver, the gates and the leaves run as separate OS users, and only the
+driver's user can reach the minter's socket.
+
 ### 6. Proof in `doctor`, not trust
 
 Each row reads what GitHub actually grants and fails when the answer is missing or
@@ -1341,3 +1345,6 @@ check is never left depending on an environment.
 None of design; question 4 was settled on 14.11.2026 (below, under decisions). One
 placement is left to the pilot and must be recorded before acceptance (graduation step 4):
 where ADR-0017's issue triage runs.
+
+The assumption that the whole loop user is compromised (section 5) is revisited by
+proposal 0008 (#1198), which splits it into one OS user per role.
