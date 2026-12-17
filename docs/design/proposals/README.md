@@ -27,6 +27,7 @@ is filed here as a proposal; its acceptance produces an ADR.
 | [0007](accepted/0007-moving-main-base-policy.md) | Base policy for a moving `main`: pin per bundle, catch up at publish and fold | accepted 2026-12-05 | [#1049](https://github.com/eduralph/pdca-harness/issues/1049); ADR-0023; steps [#946](https://github.com/eduralph/pdca-harness/issues/946), [#947](https://github.com/eduralph/pdca-harness/issues/947), [#948](https://github.com/eduralph/pdca-harness/issues/948), [#949](https://github.com/eduralph/pdca-harness/issues/949), [#765](https://github.com/eduralph/pdca-harness/issues/765), [#1048](https://github.com/eduralph/pdca-harness/issues/1048) |
 | [0008](draft/0008-per-role-os-users.md) | Per-role OS users for the loop (driver / gate / leaf split) | draft | [#1198](https://github.com/eduralph/pdca-harness/issues/1198) |
 | [0009](draft/0009-installable-package.md) | Ship pdca-harness as a PyPI package by default, with Copier rendering as an explicit eject | draft | [#1118](https://github.com/eduralph/pdca-harness/issues/1118) |
+| [0010](draft/0010-installable-package-instance.md) | The instance surface of a packaged pdca-harness | draft | [#1118](https://github.com/eduralph/pdca-harness/issues/1118) |
 
 ## Decisions taken at acceptance
 
