@@ -351,8 +351,14 @@ class SplitHintLiveRun(unittest.TestCase):
         accept on it is not refused as "already marked" (`split.py:314-320`) — this test's
         release path (`flow.py:1904-1910`) needs a terminal, non-split bundle a fresh
         proposal can still target."""
+        import pdca_harness.driver as driver
         import pdca_harness.leaves as leaves
         d = _briefed(self.cfg, iid)
+        # The decision is written where sign-off writes it, once the bundle awaits it: a
+        # gate run refuses a bundle that holds one before its Check (issue #909).
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            driver.run_issue(d, self.cfg)
+        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
         (d / leaves.SIGNOFF_DECISION).write_text("discontinue\nnot needed\n",
                                                  encoding="utf-8")
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):

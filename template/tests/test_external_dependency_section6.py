@@ -52,9 +52,11 @@ class ExternalDependencySection6(unittest.TestCase):
         (d / "brief.md").write_text("- **Slug:** ext\n", encoding="utf-8")
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
         (d / "build-notes.md").write_text(build_notes, encoding="utf-8")
-        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         self.cfg.gates_checks = [_PASS_GATE]
         gates.run_gates(d, self.cfg)
+        # The reviewer runs after the gates, as in the Check beat (driver.py:108-119): a
+        # gate run refuses a bundle that already holds its review (issue #909).
+        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         return d
 
     def test_marker_routes_to_section6_and_c6_blocks_accept(self) -> None:
@@ -128,9 +130,10 @@ class UnregisteredDependencyForcingFunction(unittest.TestCase):
         (d / "brief.md").write_text(
             f"- **Slug:** ext\n- **External dependencies:** {deps_field}\n", encoding="utf-8")
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
-        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         self.cfg.gates_checks = [_PASS_GATE]
         gates.run_gates(d, self.cfg)
+        # The reviewer runs after the gates, as in the Check beat (#909).
+        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         assemble.assemble_summary(d, self.cfg)
         return d
 
