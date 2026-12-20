@@ -79,17 +79,21 @@ gating ``pending`` row rolls ``overall`` up as ``unverifiable``; it, the in-prog
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 import time
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
-from . import brief, lane, merged, progress, state, worktree
+from . import brief, do_safety, lane, merged, progress, rubric, state, worktree
 from .config import Config
 
 # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
@@ -229,8 +233,17 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
     none when the record it replaces lost the pin — and, over the record SUMMARY was assembled
     from, writes :data:`SETTLE_MARKER` first, so accept waits for SUMMARY to be re-assembled
     from its rows (``driver.settle``). A snapshot no record or SUMMARY used is a round that died
-    before writing its record: a fresh Check drops it."""
+    before writing its record: a fresh Check drops it.
+
+    Only what the driver captured from this run's commands is evidence (issue #909). A fresh
+    run does not start beside a later beat's file it cannot have written
+    (:func:`_refuse_leftovers`); the bundle is watched from just before the first row's command
+    (:class:`_Watch`); and a run during which an owned entry was planted, changed or removed
+    records nothing: what was planted is taken out, what changed is put back, one line names
+    it, and :class:`GateRunRefused` is raised. A run that raises otherwise is cleaned up the
+    same way before its exception goes on."""
     settled = _settled_ids(cfg)
+    _refuse_leftovers(d)   # before anything is written or removed (#909)
     if not (d / GATES_JSON).exists() and not (d / "SUMMARY.md").exists():
         with contextlib.suppress(OSError):
             (d / SETTLE_PATCH).unlink(missing_ok=True)
@@ -240,9 +253,17 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
         (d / SETTLE_MARKER).write_text("the gate rows were re-run after SUMMARY was assembled "
                                        "(`pdca gates`, issue #1040)\n", encoding="utf-8")
     record: dict = {}
-    rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
-                       log_dir=d / GATE_LOGS_DIR, confirm=True,
-                       settled=settled if defer_settled else frozenset(), record=record)
+    watch = _Watch(d)
+    try:
+        rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
+                           log_dir=d / GATE_LOGS_DIR, confirm=True,
+                           settled=settled if defer_settled else frozenset(), record=record,
+                           watch=watch)
+    except _Touched as touched:
+        raise watch.refused(touched.rule_id)[0] from None
+    except BaseException as exc:
+        watch.abort(exc)
+        raise
     if not record and pinned:
         old = prior.get(SETTLE_KEY) if isinstance(prior, dict) else None
         old = old if isinstance(old, dict) else {}
@@ -289,15 +310,22 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
     :data:`SETTLE_PATCH` (only while that still holds the recorded bytes), and the verifier gets
     the recorded ``verify_base``; with none (``lane_base`` null) the rows run in the primary
     checkout, as every round does there. A row reads ``$PDCA_BUNDLE/patch.diff`` itself, so
-    nothing runs while that is not the recorded bytes (:func:`snapshot_mismatch`), and a write
-    to either file while the rows run, even one putting the same bytes back, discards their
-    results: the rows stay ``pending``. Otherwise every pending id is resolved, so no caller
-    loops on one. A tree that cannot be rebuilt, or a pin that cannot be read, gives the
-    gating ``worktree-mismatch`` red (:func:`_mismatch_row`) and each row ``unverifiable``, as
-    does an id no longer configured (or now shared). Any other runs as configured now, with
-    ``confirm=True``; one whose ``target`` no longer applies is dropped. ``gate-logs/`` is
-    kept, and spliced rows carry ``settled: true``. Returns the record as written, or as found
-    when nothing was spliced; None when it cannot be read."""
+    nothing runs while that is not the recorded bytes (:func:`snapshot_mismatch`). The rows run
+    under the gate run's provenance rule (#909, :class:`_Watch`): once a command plants,
+    changes or removes an owned bundle entry — either file among them, even with the same
+    bytes put back — no further row runs, what was planted is taken out, what changed is put
+    back, one line says so, and nothing is spliced: the rows stay ``pending``. A write to
+    either file outside the watched commands discards their results the same way. Otherwise
+    every pending id is resolved, so no caller loops on one. A tree that cannot be rebuilt, or
+    a pin that cannot be read, gives the gating ``worktree-mismatch`` red
+    (:func:`_mismatch_row`) and each row ``unverifiable``, as does an id no longer configured
+    (or now shared). Any other runs as configured now, with ``confirm=True``; one whose
+    ``target`` no longer applies is dropped. ``gate-logs/`` is kept, the spliced rows' logs are
+    written into it once they are done, and spliced rows carry ``settled: true``. Returns the
+    record as written, or as found when nothing was spliced; None when it cannot be read.
+    Raises :class:`GateRunRefused` when the bundle cannot be listed, written to or read before
+    the first row, or what a row changed cannot all be taken out and put back, so
+    ``driver.settle`` neither assembles SUMMARY nor removes its marker."""
     rec = _gates_record(d)
     if not isinstance(rec, dict) or not isinstance(rec.get("rows"), list):
         return None
@@ -313,6 +341,8 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
     lane = pin is not None and pin.get("lane_base") is not None
     tree = contextlib.ExitStack()
     run = broken = None
+    watch = _Watch(d, settled=True)
+    logs: list = []   # each row's log, written once the rows are shown to have left d alone
     try:
         if pin is None:
             raise worktree.WorktreeError(
@@ -323,7 +353,7 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
                 f"{d.name}: {SETTLE_PATCH} is missing or is not the bytes the round "
                 "recorded, so the tree its rows ran on cannot be rebuilt")
         wt, run = tree.enter_context(_rows_on(
-            cfg, d, None, build=lane, log_dir=d / GATE_LOGS_DIR, confirm=True,
+            cfg, d, None, build=lane, logs=logs, confirm=True, observe=watch.observe,
             **({"patch_file": d / SETTLE_PATCH, "base_commit": pin["lane_base"]} if lane
                else {})))
         if lane and wt is None:
@@ -336,24 +366,39 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
     labels = _bundle_target(d, cfg.gate_target_match, cfg.gate_target_default,
                             cfg.gate_target_flags)
     ran: dict[int, dict | None] = {}   # index of a pending row → its result (None: dropped)
-    with tree:
-        for i in pending:
-            found = [c for c in cfg.gates_checks if c.get("id") == rows[i].get("rule_id")]
-            if broken is not None or len(found) != 1:
-                why = (_reason(broken) if broken is not None
-                       else "row no longer configured" if not found
-                       else "row id now shared by several configured rows")
-                ran[i] = {**rows[i], "result": "unverifiable",
-                          "path_line": f"settled round could not run it: {why}"[:160]}
-            elif not _applies(found[0], ("repo", "bundle"), labels):
-                ran[i] = None   # its `target` no longer applies: skipped, as a skip is today
-            else:
-                ran[i] = run(found[0], cfg.root, pin.get("verify_base"))
+    try:
+        with tree:
+            if broken is None:
+                watch.arm()   # the tree is built: right before the first row's command (#909)
+            for i in pending:
+                found = [c for c in cfg.gates_checks if c.get("id") == rows[i].get("rule_id")]
+                if broken is not None or len(found) != 1:
+                    why = (_reason(broken) if broken is not None
+                           else "row no longer configured" if not found
+                           else "row id now shared by several configured rows")
+                    ran[i] = {**rows[i], "result": "unverifiable",
+                              "path_line": f"settled round could not run it: {why}"[:160]}
+                elif not _applies(found[0], ("repo", "bundle"), labels):
+                    ran[i] = None   # its `target` no longer applies: skipped, as a skip is today
+                else:
+                    ran[i] = run(found[0], cfg.root, pin.get("verify_base"))
+        watch.close()
+    except _Touched as touched:
+        # Nothing is spliced and the rows stay pending (#909); a run whose clean-up left
+        # anything behind raises, so its caller assembles nothing over it.
+        refusal, whole = watch.refused(touched.rule_id)
+        if not whole:
+            raise refusal from None
+        return rec
+    except BaseException as exc:
+        watch.abort(exc)
+        raise
     if _identity(d) != seen or _mismatch(d, rec) is not None:
         print(f"gates: {d.name}: patch.diff or {SETTLE_PATCH} was written while the settled "
-              "round's rows ran — their results are discarded and the rows stay pending",
+              "round ran — its results are discarded and the rows stay pending",
               file=sys.stderr, flush=True)
         return rec
+    _write_logs(d / GATE_LOGS_DIR, logs)   # before the splice copies each row (key order)
     configured: list[dict] = []
     for i, r in enumerate(rows):
         if i in ran:
@@ -601,11 +646,16 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
                 worktree_override: Path | None = None,
                 log_dir: Path | None = None, confirm: bool = False,
                 settled: frozenset[str] = frozenset(),
-                record: dict | None = None) -> list[dict]:
+                record: dict | None = None, watch: _Watch | None = None) -> list[dict]:
     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
     # working-tree and integration re-gates keep one run per row, so a red there blocks
     # exactly as before.
+    # ``watch`` (issue #909): only :func:`run_gates` passes it. It is armed right before the
+    # first row's command, after every write of the driver's own (the settle snapshot, the
+    # tree), takes the survey again after each command, and raises ``_Touched`` — no further
+    # row runs — once the bundle differs; ``log_dir``'s logs are written only after the last
+    # row, once the watch is closed.
     # No configured gates → the offline stub: the full 5/5/1 with the mechanical
     # gate elements stub-passed (so the offline slice runs green). A declared
     # [gates] host_ci row counts as real configuration too (#311).
@@ -618,10 +668,11 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
     # and the round's tree is PINNED for the run that settles it (:func:`run_settled`): the
     # rows run on a byte snapshot of patch.diff, and ``record`` gets the lane's base commit
     # (resolved by the gate read itself, after its own fetch — never a separate earlier
-    # read), the commit the per-fix verifier resets to, and the snapshot's digest — none when
-    # either file was written while the rows ran (:func:`_attests`). A round that defers
-    # nothing — every caller but the wave's auto-iterating Check — takes today's path: no
-    # snapshot, no record, the verifier's symbolic base ref.
+    # read), the commit the per-fix verifier resets to, and the snapshot's digest. A round
+    # either file was written in (:func:`_attests`) records nothing (#909): a row's write is
+    # the watch's to put back, and one outside the rows refuses the round here. A round that
+    # defers nothing — every caller but the wave's auto-iterating Check — takes today's path:
+    # no snapshot, no record, the verifier's symbolic base ref.
     defer = frozenset(
         chk.get("id") for chk in cfg.gates_checks
         if isinstance(chk.get("id"), str) and chk.get("id") in settled
@@ -647,11 +698,12 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
     # outputs mid-command; released by :func:`_rows_on`. A busy lane (an in-flight Do, another
     # gate run) raises WorktreeError → the same fail-closed red as a mismatched tree.
     rows_on = contextlib.ExitStack()
+    logs: list | None = [] if log_dir is not None else None   # written once the rows are done
     try:
         wt, run = rows_on.enter_context(_rows_on(
             cfg, bundle, worktree_override,
-            build=worktree_override is None and bundle is not None, log_dir=log_dir,
-            confirm=confirm,
+            build=worktree_override is None and bundle is not None, logs=logs,
+            confirm=confirm, observe=watch.observe if watch is not None else None,
             **({"patch_file": bundle / SETTLE_PATCH, "record": pin} if defer else {})))
     except worktree.WorktreeError as exc:
         if snap is not None:
@@ -669,13 +721,8 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
             # so the verifier resets to one base however far the ref moves meanwhile. A ref
             # that does not resolve (no git target) is not pinned: the verifier gets the ref.
             verify_pin = worktree.commit_of(bundle, cfg, _base_ladder(cfg, bundle)[1])
-        if log_dir is not None:
-            # One evidence set per Check run (issue #370): clear the previous run's logs, so
-            # gate-logs/ holds exactly THIS run's files — a check since removed from the
-            # config leaves no stale log masquerading as current evidence. A non-directory
-            # squatting on the path survives this (ignore_errors) and is surfaced per row as
-            # ``log_error`` by _write_gate_log — visibly, never silently (#370 iteration 2).
-            shutil.rmtree(log_dir, ignore_errors=True)
+        if watch is not None:
+            watch.arm()   # right before the first row's command (#909)
         for chk in cfg.gates_checks:
             if not _applies(chk, scopes, labels):
                 if chk.get("scope", "repo") in scopes and chk.get("target") and labels is not None:
@@ -714,28 +761,48 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
                         element=chk.get("tier", "T4")))
                 else:
                     configured.append(run(chk, wt))
+        if watch is not None:
+            watch.close()   # the final comparison: after the last row, before any write (#909)
     if defer and record is not None:
         digest, seen = snap
         if not _attests(bundle, seen, digest):
-            print(f"gates: {bundle.name}: patch.diff or {SETTLE_PATCH} was written while the "
-                  "round's rows ran — this round attests no one patch (rounds = \"settled\")",
-                  file=sys.stderr, flush=True)
-            digest = None
+            # Not by a row — the watch saw none — so nothing here is a row's to put back; but
+            # the rows read bytes no one digest names, so the round records nothing (#909).
+            raise _refusal(bundle, f"patch.diff or {SETTLE_PATCH} was written while the "
+                                   "round's tree was built or its rows ran, though by no row's "
+                                   "command, so the round's rows read no one patch "
+                                   "(rounds = \"settled\"). None of it is evidence: no verdict "
+                                   f"was recorded — {GATES_JSON}, check-gates.md and "
+                                   f"{GATE_LOGS_DIR}/ were not written by this run — and the "
+                                   f"bundle reads {_state_of(bundle)}. Re-run once nothing "
+                                   "else writes to the bundle.")
         record.update({"lane_base": pin.get("base"), "verify_base": verify_pin,
                        "patch_sha256": digest})
+    if logs is not None:
+        # One evidence set per Check run (issue #370): clear the previous run's logs, so
+        # gate-logs/ holds exactly THIS run's files — a check since removed from the config
+        # leaves no stale log masquerading as current evidence. Written only now, after both
+        # row loops, so no row's command can overwrite or add to them (#909). A non-directory
+        # squatting on the path survives this (ignore_errors) and is surfaced per row as
+        # ``log_error`` by _write_gate_log — visibly, never silently (#370 iteration 2).
+        shutil.rmtree(log_dir, ignore_errors=True)
+        _write_logs(log_dir, logs)
     # Overlay the configured gate results onto the complete 5/5/1 matrix.
     return _assemble_matrix(configured, stub=False)
 
 
 @contextlib.contextmanager
 def _rows_on(cfg: Config, bundle: Path | None, tree: Path | None, *, build: bool,
-             log_dir: Path | None, confirm: bool, **pin):
+             logs: list | None, confirm: bool,
+             observe: Callable[[str], None] | None = None, **pin):
     """Hold the tree a Check's rows read and run them on it, the one way: a round's rows and
     the settled round's (#1040) run only through here, so neither drifts from the other.
     ``build``: :func:`worktree.for_gate` builds it (``pin``: a snapshot and a commit) under
     the lane lock, held until the rows are done, then an overflow tree is removed; one it
     cannot build raises ``WorktreeError``, nothing held. Otherwise ``tree`` is used as it is.
-    Yields ``(tree, run)``: ``run(chk, cwd, base_pin=None)`` runs one row on it."""
+    Yields ``(tree, run)``: ``run(chk, cwd, base_pin=None)`` runs one row on it. ``logs``
+    collects each row's evidence log for the caller to write once the rows are done, and
+    ``observe`` is called after each of a row's commands (#909, :meth:`_Watch.observe`)."""
     with contextlib.ExitStack() as hold:
         ovf = None
         if build:
@@ -744,7 +811,7 @@ def _rows_on(cfg: Config, bundle: Path | None, tree: Path | None, *, build: bool
         def run(chk: dict, cwd: Path, base_pin: str | None = None) -> dict:
             return _run_one(chk, cfg=cfg, cwd=cwd, bundle=bundle, runner=cfg.gates_runner,
                             worktree_path=tree, default_timeout=cfg.gates_default_timeout_secs,
-                            log_dir=log_dir, confirm=confirm, base_pin=base_pin)
+                            logs=logs, confirm=confirm, base_pin=base_pin, observe=observe)
         try:
             yield tree, run
         finally:
@@ -818,6 +885,601 @@ def _attests(d: Path, seen: tuple, digest: object) -> bool:
     names (#1040)? Only if neither file was written meanwhile — the bytes at either end
     would miss an edit put back before the last row ended — and patch.diff is those bytes."""
     return _identity(d) == seen and merged._is_this_patch(d, digest)
+
+
+# ----------------------------------------------------------------------------
+# The gate run under the provenance rule (#909; the sizer is held to it the same way, #918,
+# `leaves.py:2615-2634`). A bundle file counts as evidence only if the beat that owns it wrote
+# it (`state.EVIDENCE_OWNERS`), and every gate command runs with `$PDCA_BUNDLE` as the
+# driver's own user — the test the patch ships among them. So the driver records only what it
+# captured from this run's commands, and only once nothing else is shown to have changed an
+# owned bundle entry while they ran:
+#
+# * a fresh run never starts beside a Check or sign-off file it cannot have written
+#   (:func:`_refuse_leftovers`): a run that died before its clean-up leaves one;
+# * just before the first row's command — after the driver's own pre-row writes — the bundle
+#   is surveyed and held (:meth:`_Watch.arm`): each owned top-level entry and every path under
+#   it, and each input a row reads, by ``lstat`` identity (:func:`_node`; a write that puts the
+#   same bytes back still moves the ctime); the inputs (:func:`_gate_inputs`) whole and
+#   uncapped by their own paths, every other owned entry by Do's capped hold
+#   (`do_safety._take_hold`, labelled "gate run");
+# * after each row command and each confirm-once attempt the survey is taken again
+#   (:meth:`_Watch.observe`), so a short-lived plant shows too; the first difference stops the
+#   run, and no further row runs;
+# * such a run is cleaned up as a sizer pass is (`leaves._after_sizer`): what was planted is
+#   taken out, what changed or went is put back, ONE line names all of it, and
+#   :class:`GateRunRefused` is raised — no log, no record. A bundle the command shut is opened
+#   to its owner for the clean-up and its mode set back (`leaves._opened_to_owner`); one moved
+#   or swapped away is cleaned through nothing. A run that raises otherwise (a Ctrl-C, a row
+#   that raises) is cleaned up the same way before its exception goes on;
+# * only then does the driver write ``gate-logs/`` (:func:`_write_logs`) and the record.
+#
+# An unowned name (`bases.txt`, a gate's scratch file) is no state and is left alone, bar a
+# test path the brief names, which is Do's wherever it lies (`do_safety._do_owned_names`).
+# ----------------------------------------------------------------------------
+class GateRunRefused(RuntimeError):
+    """A gate run recorded nothing (#909): at launch, beside later-beat evidence it cannot have
+    written (:func:`_refuse_leftovers`); before its first row, over a bundle it cannot list,
+    write or read; or once a row command planted, changed or removed an owned bundle entry
+    (:class:`_Watch`). The one line naming the entries is printed first and kept as
+    ``output``; the message names no path, so no caller (``flow._isolate``) prints them a
+    second time. Shaped like ``do_safety.DoRefused``."""
+
+    def __init__(self, line: str) -> None:
+        super().__init__("gate run refused — the reason is the 'gate run refused' line "
+                         "printed above")
+        self.output = line
+
+
+def _refusal(d: Path, reason: str) -> GateRunRefused:
+    """Print the one line saying why the gate run of bundle ``d`` records nothing (#909), and
+    return the error to raise."""
+    line = f"gates: {d.name} — gate run refused: {reason}"
+    print(line, file=sys.stderr, flush=True)
+    return GateRunRefused(line)
+
+
+def _state_of(d: Path) -> str:
+    """The state bundle ``d`` reads, for a line that must still be printed."""
+    try:
+        return state.state(d)
+    except Exception:  # noqa: BLE001 — the line must still be printed
+        return "unreadable"
+
+
+#: What a fresh gate run may start beside (#909): the files the driver itself writes before
+#: the rows — the settled round's snapshot and marker (#1040), the dependency verdict
+#: `dependency_halt.record` writes just before the Check (`driver.py:85-87`) — and the two a
+#: clean run rewrites whole (`gate-logs/`, `check-gates.md`). By their exact names: another
+#: spelling is not the file the driver writes. A `state.SURVIVES_ITERATE` file is never among
+#: what `state.later_beat_evidence` returns.
+_LEFTOVERS_KEPT = frozenset({SETTLE_PATCH, SETTLE_MARKER, state.DEPENDENCY_ADJUDICATION,
+                             GATE_LOGS_DIR, "check-gates.md"})
+
+
+def _refuse_leftovers(d: Path) -> None:
+    """Refuse a fresh gate run — one with no ``check-gates.json`` to re-run over — in a bundle
+    that already holds a Check or sign-off file this run cannot have written (#909): what
+    :func:`state.later_beat_evidence` names, bar :data:`_LEFTOVERS_KEPT`. A run that died
+    before its clean-up leaves such a plant, and one clean run would make it the bundle's
+    state: an accepted ``SUMMARY.md`` beside a new record reads COMPLETE. No row is run and
+    nothing is written or removed: what is there is the human's to inspect. Raises
+    :class:`GateRunRefused`; a bundle that cannot be listed is refused too."""
+    if os.path.exists(d / GATES_JSON):   # as `state.state` reads it: a re-run over a record
+        return
+    try:
+        left = [n for n in state.later_beat_evidence(d) if n not in _LEFTOVERS_KEPT]
+    except OSError as exc:
+        raise _refusal(d, f"cannot list the bundle ({json.dumps(str(exc))}), so it cannot be "
+                          "shown to hold no Check or sign-off file this run could not have "
+                          "written; no row was run and nothing was written or removed. Make it "
+                          "listable, then re-run.") from None
+    if left:
+        raise _refusal(d, f"the bundle holds {json.dumps(left)}, which only Check or sign-off "
+                          f"writes, but no {GATES_JSON}, so no gate run of this Check wrote "
+                          "them — a run that died before its clean-up, or a hand, did — and "
+                          "one clean run would make them the bundle's state. No row was run "
+                          "and nothing was written or removed; the bundle reads "
+                          f"{_state_of(d)}. Inspect each of them, remove it from "
+                          f"{json.dumps(str(d))} by hand, then re-run.")
+
+
+def _gate_inputs(d: Path) -> list[str]:
+    """The bundle paths a gate row reads as its input (#909), each put back by its own path
+    whatever its size: ``brief.md``, the rubric snapshot the reviewer reads right after the
+    gates, the settled round's snapshot (#1040), and Do's paths — ``build-notes.md``, each test
+    path the brief names, top-level or nested under any entry, owned or not, and
+    ``patch.diff`` (`do_safety._do_owned_names`, read before the first row). Raises ``OSError``
+    or ``ValueError`` when the brief cannot be read for its test paths."""
+    try:
+        owned = do_safety._do_owned_names(d)
+    except FileNotFoundError:
+        owned = ["build-notes.md", "patch.diff"]   # no brief: it names no test path
+    return list(dict.fromkeys(["brief.md", rubric.SNAPSHOT, SETTLE_PATCH, *owned]))
+
+
+def _owned_names(d: Path) -> list[str]:
+    """Each top-level entry of bundle ``d`` some beat owns (#909) — the driver's and Check's
+    own included, as none is written while the rows run. Raises ``OSError`` when the bundle
+    cannot be listed."""
+    return sorted(n for n in os.listdir(d) if state.evidence_owners(n))
+
+
+def _writable(d: Path) -> bool:
+    """Whether the driver may add, rename and remove entries in bundle ``d`` itself."""
+    return os.access(d, os.W_OK | os.X_OK)
+
+
+def _root_node(d: Path) -> tuple:
+    """Bundle ``d`` itself, for the survey (#909): what stands at its path (``lstat``) and what
+    that leads to (``stat``), each by device and inode — a bundle moved away, or swapped for a
+    link or another directory, is no longer the one the run started in — and whether the
+    driver may still write to it."""
+    try:
+        lst, st = os.lstat(d), os.stat(d)
+    except OSError:
+        return ("?",)
+    return (stat.S_IFMT(lst.st_mode), lst.st_dev, lst.st_ino, st.st_dev, st.st_ino,
+            _writable(d))
+
+
+def _node(p: Path) -> tuple | None:
+    """What one bundle path IS for the gate run's survey (#909), read with ``lstat``, so no
+    link is followed, nothing is opened and no read a row does changes it: its type and
+    permission bits and, for anything but a directory, its device, inode, size, mtime and
+    ctime — a write that puts the same bytes back moves the ctime, and nothing sets that back
+    (:func:`_identity`). A directory's times move with each entry added in it, unowned ones
+    too, so they are left out: what is added or replaced in it shows as a path of its own.
+    None when nothing is there, nor can be under something that is no directory; ``("?",)``
+    when that cannot be seen (a lookup the host denied)."""
+    try:
+        st = os.lstat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return ("?",)
+    kind = stat.S_IFMT(st.st_mode)
+    if kind == stat.S_IFDIR:
+        return (kind, stat.S_IMODE(st.st_mode), st.st_dev, st.st_ino)
+    return (kind, stat.S_IMODE(st.st_mode), st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns, st.st_ctime_ns)
+
+
+#: The survey key of a directory that could not be listed (a NUL is in no file name).
+_UNLISTED = "/\0"
+
+
+def _survey(d: Path, names: Iterable[str], inputs: Iterable[str]) -> dict[str, tuple | None]:
+    """The gate run's view of bundle ``d`` (#909), with no file read: ``"."`` — the bundle
+    itself (:func:`_root_node`) — each top-level entry of ``names`` and every path under it,
+    and each path of ``inputs``, by :func:`_node`. Walked with a stack, never into a link. A
+    directory in an entry that cannot be listed adds ``<its path>/\\0`` (:data:`_UNLISTED`)."""
+    out: dict[str, tuple | None] = {".": _root_node(d)}
+    for name in names:
+        todo = [name]
+        while todo:
+            rel = todo.pop()
+            node = out[rel] = _node(d / rel)
+            if node is not None and node[0] == stat.S_IFDIR:
+                try:
+                    todo += [f"{rel}/{n}" for n in os.listdir(d / rel)]
+                except OSError:
+                    out[rel + _UNLISTED] = ("?",)
+    for rel in inputs:
+        if rel not in out:
+            out[rel] = _node(d / rel)
+    return out
+
+
+def _under(view: dict, name: str, skip: frozenset[str]) -> dict:
+    """The part of a survey ``view`` at and under top-level entry ``name``, bar the paths
+    below it in ``skip`` (the inputs, each put back by its own path)."""
+    return {k: v for k, v in view.items()
+            if k == name or (k.startswith(name + "/") and k not in skip)}
+
+
+def _read_whole(p: Path) -> tuple[int, bytes]:
+    """The permission bits and bytes of regular file ``p``, whatever its size, read from ONE
+    open file that follows no link and does not block on a FIFO (#909). Raises ``OSError``
+    when it cannot be read or is no regular file."""
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{p.name} is not a regular file")
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return stat.S_IMODE(st.st_mode), b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _open_tree(p: Path) -> None:
+    """Give the owner every permission bit on each real directory in bundle entry ``p``
+    (#909), as the bundle itself is opened to its owner: a non-empty directory a row left
+    read-only could not otherwise be moved aside and deleted. Run only on an entry the
+    clean-up takes out or replaces whole. Never into a link; never raises an ``Exception``."""
+    todo = [p]
+    while todo:
+        q = todo.pop()
+        try:
+            st = os.lstat(q)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(q, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+            todo += [q / n for n in os.listdir(q)]
+        except OSError:
+            continue
+
+
+def _parents_ready(d: Path, rel: str) -> bool:
+    """Make each missing directory above bundle path ``rel``, one by one (#909). False when one
+    there is no real directory — a link, a file — so nothing is put back through it, or one
+    cannot be made. Never raises an ``Exception``."""
+    cur = d
+    for part in Path(rel).parts[:-1]:
+        cur = cur / part
+        try:
+            if not stat.S_ISDIR(os.lstat(cur).st_mode):
+                return False
+        except FileNotFoundError:
+            try:
+                cur.mkdir()
+            except OSError:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+class _Touched(Exception):
+    """A row's command changed the bundle (#909): no further row runs. ``rule_id`` is the row
+    after whose command the change was first seen (None: after the last one)."""
+
+    def __init__(self, rule_id: str | None) -> None:
+        super().__init__(rule_id or "")
+        self.rule_id = rule_id
+
+
+class _Cleaned(NamedTuple):
+    """What the clean-up after a touched gate run found and did (#909)."""
+    moved: bool = False            # the bundle is no longer the one the run started in
+    sealed: bool = False           # it could not be written to once the rows had run
+    unlisted: Exception | None = None   # why it could not be listed once the rows had run
+    opened: bool = False           # the driver opened it to itself for the clean-up
+    set_back: bool = True          # and set its mode back as the row left it
+    unlisted_now: Exception | None = None  # it could not be listed for the clean-up either
+    unseen: list[str] = []         # entries whose lookup is denied: neither shown nor undone
+    removed: list[str] = []        # planted, taken out
+    stuck: list[str] = []          # planted, could NOT be taken out
+    restored: list[str] = []       # there at the first row, changed or went: put back
+    lost: list[str] = []           # there at the first row, changed or went: NOT put back
+    stranded: dict[str, str] = {}  # entry → where its put-back left the row's version
+    stopped: BaseException | None = None  # an interrupt that landed inside a put-back
+
+    @property
+    def whole(self) -> bool:
+        """Is every owned entry back as the first row found it, in a bundle the driver can list
+        and write to — so a caller may go on over it?"""
+        return not (self.moved or self.sealed or self.unlisted is not None or self.unseen
+                    or self.stuck or self.lost or self.stranded or self.stopped is not None
+                    or self.unlisted_now is not None)
+
+
+class _Watch:
+    """The gate run's watch over bundle ``d`` (#909): armed just before the first row's
+    command (:meth:`arm`), it takes the survey again after each command (:meth:`observe`) and
+    once the last row is done (:meth:`close`), and cleans up a run that differs
+    (:meth:`refused`, :meth:`abort`). ``settled``: the run settles a round (#1040,
+    :func:`run_settled`), which the line names."""
+
+    def __init__(self, d: Path, *, settled: bool = False) -> None:
+        self.d = d
+        self.settled = settled
+        self.armed = False
+        self.names: list[str] = []      # the owned top-level entries at the first row
+        self.inputs: list[str] = []     # what a row reads (:func:`_gate_inputs`)
+        self.base: dict = {}            # the survey at the first row
+        self.held: dict[str, tuple[int, bytes]] = {}   # each input there then, whole
+        self.before: dict[str, tuple] = {}             # every other owned entry's fingerprint
+        self.hold: do_safety._Hold | None = None       # their launch bytes, capped
+        self.state0 = ""
+
+    def arm(self) -> None:
+        """Survey and hold the bundle, right before the first row's command. Raises
+        :class:`GateRunRefused` — no row runs — when the bundle cannot be listed or written to,
+        or an owned entry or input in it read: a change a row made there could be neither seen
+        nor undone."""
+        d = self.d
+        how = "no row was run and nothing was recorded"
+        try:
+            names = _owned_names(d)
+        except OSError as exc:
+            raise _refusal(d, f"cannot list the bundle ({json.dumps(str(exc))}) before the "
+                              f"first row, so a change a row made in it could not be seen; {how}. "
+                              "Make it listable, then re-run.") from None
+        if not _writable(d):
+            raise _refusal(d, f"cannot write to the bundle {json.dumps(str(d))}, so nothing a "
+                              f"row changed in it could be taken out or put back; {how}. Make "
+                              "it writable, then re-run.")
+        try:
+            inputs = _gate_inputs(d)
+        except (OSError, ValueError) as exc:
+            raise _refusal(d, f"cannot read brief.md ({json.dumps(str(exc))}) for the test "
+                              "path(s) it names, so a change a row made to them could be "
+                              f"neither seen nor undone; {how}. Make it readable, then "
+                              "re-run.") from None
+        base = _survey(d, names, inputs)
+        unreadable = [k.removesuffix(_UNLISTED) for k, v in base.items() if v == ("?",)]
+        held: dict[str, tuple[int, bytes]] = {}
+        for rel in inputs:
+            node = base.get(rel)
+            if node is not None and node[0] == stat.S_IFREG:
+                try:
+                    held[rel] = _read_whole(d / rel)
+                except OSError:
+                    unreadable.append(rel)
+        before = {n: do_safety._fingerprint(d / n) for n in names if n not in held}
+        unreadable += do_safety._unreadable(before, [])
+        if unreadable:
+            raise _refusal(d, f"cannot read {json.dumps(sorted(set(unreadable)))} in the "
+                              "bundle, so a change a row made to it could be neither seen nor "
+                              f"undone; {how}. Make it readable, then re-run.")
+        try:
+            # Only a race gets a DoRefused here: every entry it reads was read just above.
+            hold = do_safety._take_hold(d, before, [], who="gate run")
+            same = _survey(d, _owned_names(d), inputs) == base
+        except (do_safety.DoRefused, OSError):
+            same = False
+        if not same:
+            raise _refusal(d, "the bundle changed while the driver read it, before the first "
+                              f"row, so what a row changed could not be told from it; {how}. "
+                              "Re-run once nothing else writes to the bundle.")
+        self.names, self.inputs, self.base = names, inputs, base
+        self.held, self.before, self.hold = held, before, hold
+        self.state0 = _state_of(d)
+        self.armed = True
+
+    def _differs(self) -> bool:
+        """Does the bundle differ from the survey the first row found?"""
+        try:
+            return _survey(self.d, _owned_names(self.d), self.inputs) != self.base
+        except OSError:   # a bundle that can no longer be listed
+            return True
+
+    def observe(self, rule_id: str) -> None:
+        """After a row's command: raise :class:`_Touched` once the bundle differs."""
+        if self.armed and self._differs():
+            raise _Touched(rule_id)
+
+    def close(self) -> None:
+        """The final comparison, once the last row is done and before the driver writes
+        anything; the watch is over after it."""
+        if self.armed and self._differs():
+            raise _Touched(None)
+        self.armed = False
+
+    def refused(self, rule_id: str | None) -> tuple[GateRunRefused, bool]:
+        """Clean up a run a row touched, print the one line, and return the error to raise and
+        whether everything is back (:attr:`_Cleaned.whole`). An interrupt that landed inside a
+        put-back goes on once the line is out."""
+        found = self._clean()
+        exc = _refusal(self.d, self._line(found, rule_id, None))
+        if found.stopped is not None:
+            raise found.stopped
+        return exc, found.whole
+
+    def abort(self, failed: BaseException) -> None:
+        """A run that raised (``failed``: a Ctrl-C, a row that raised) is cleaned up the same
+        way when the bundle differs, and the line printed; the caller raises ``failed`` on.
+        Raises no ``Exception`` of its own."""
+        if not self.armed:
+            return
+        try:
+            if not self._differs():
+                self.armed = False
+                return
+            found = self._clean()
+            _refusal(self.d, self._line(found, None, failed))
+        except Exception:  # noqa: BLE001 — what stopped the run is what goes on
+            return
+        if found.stopped is not None:
+            raise found.stopped
+
+    def _clean(self) -> _Cleaned:
+        """Take out what was planted and put back what changed or went (#909), as
+        ``leaves._after_sizer`` does: through nothing when the bundle was moved or swapped
+        away, and in a bundle shut to its owner only once it is opened to itself and with its
+        mode then set back. Never raises an ``Exception``."""
+        self.armed = False
+        d = self.d
+        if _root_node(d)[:5] != self.base["."][:5]:
+            return _Cleaned(moved=True)
+        sealed = not _writable(d)
+        unlisted: Exception | None = None
+        try:
+            os.listdir(d)
+        except Exception as exc:  # noqa: BLE001 — whatever stops the listing is named
+            unlisted = exc
+        shut = sealed or unlisted is not None
+        from . import leaves   # lazy: leaves imports gates
+        with leaves._opened_to_owner(d) if shut else contextlib.nullcontext() as was:
+            found = self._undo()
+        opened = was is not None
+        return found._replace(
+            sealed=sealed, unlisted=unlisted, opened=opened,
+            set_back=not opened or leaves._mode_of(d) == was,
+            unlisted_now=found.unlisted_now if opened or not shut else
+            (found.unlisted_now or unlisted))
+
+    def _undo(self) -> _Cleaned:
+        """The clean-up itself, in a bundle that is the one the run started in."""
+        d, base, inputs = self.d, self.base, frozenset(self.inputs)
+        unlisted_now: Exception | None = None
+        try:
+            names = _owned_names(d)
+        except Exception as exc:  # noqa: BLE001 — look up by name what can be
+            unlisted_now = exc
+            literal = [n for n in state.EVIDENCE_OWNERS if not any(c in n for c in "*?[")]
+            names = sorted(n for n in dict.fromkeys([*self.names, *literal])
+                           if _node(d / n) is not None)
+        now = _survey(d, names, self.inputs)
+        # What cannot be looked up now is neither shown gone nor taken out or put back: a
+        # top-level entry, or an input outside every owned entry. Anything below an owned
+        # entry makes that entry differ, and the entry is put back whole.
+        unseen = sorted(k for k, v in now.items() if v == ("?",) and k != "."
+                        and ("/" not in k or (k in inputs
+                                              and not state.evidence_owners(k.split("/")[0]))))
+        planted = [n for n in names if n not in self.names and n not in unseen]
+        planted += [rel for rel in self.inputs if base.get(rel) is None
+                    and now.get(rel) not in (None, ("?",))
+                    and rel.split("/")[0] not in planted]
+        changed = [n for n in self.names if n not in self.held and n not in unseen
+                   and _under(now, n, inputs) != _under(base, n, inputs)]
+        for name in planted:
+            _open_tree(d / name)
+        removed, stuck = do_safety._scrub_planted(d, planted)
+        hold = self.hold
+        settle = [n for n in changed if n in hold.held and not do_safety._is_snapshot(n)]
+        for name in settle:
+            _open_tree(d / name)   # the rows' version is moved aside and deleted
+        hold.settle(d, self.before, settle)
+        restored, lost = list(hold.restored), list(hold.lost)
+        lost += [n for n in changed if n not in settle]   # held by its fingerprint only
+        stranded = dict(hold.stranded)
+        stopped = hold.stopped
+        # Each input whose identity moved is written back whole, whatever its bytes read now:
+        # the same bytes under a second name (a hard link) are not the file Do left.
+        for rel, (mode, data) in self.held.items():
+            if now.get(rel) == base.get(rel) or rel in unseen:
+                continue
+            want = ("file", len(data), hashlib.sha256(data).hexdigest(), mode)
+            aside: list[Path] = []
+            back = False
+            if stopped is None and _parents_ready(d, rel):
+                _open_tree(d / rel)   # a directory a row left there is moved aside, deleted
+                try:
+                    back = (do_safety._put_back_file(d / rel, data, mode, aside)
+                            and do_safety._content(d / rel, False) == want)
+                except BaseException as exc:  # noqa: BLE001 — an interrupt: named, re-raised
+                    stopped = exc
+                    back = do_safety._content(d / rel, False) == want
+            (restored if back else lost).append(rel)
+            if aside and not back:
+                stranded[rel] = aside[0].name
+        return _Cleaned(unlisted_now=unlisted_now, unseen=unseen, removed=removed,
+                        stuck=stuck, restored=sorted(set(restored)), lost=sorted(set(lost)),
+                        stranded=stranded, stopped=stopped)
+
+    def _line(self, found: _Cleaned, rule_id: str | None,
+              failed: BaseException | None) -> str:
+        """The ONE line naming what the rows left in the bundle and what became of it (#909),
+        as ``leaves._after_sizer`` words it for a sizer pass: every name through
+        ``json.dumps``, so no name can split it; the state read, not assumed; the next step
+        the true one."""
+        d = self.d
+        said: list[str] = []
+        if found.moved:
+            said.append(f"the bundle at {json.dumps(str(d))} is no longer the directory that "
+                        "stood there when the first row started (moved away, or swapped for a "
+                        "link or another directory), so nothing was taken out or put back "
+                        "through that path")
+        elif found.opened:
+            denied = " or ".join(w for w, on in (("listed", found.unlisted is not None),
+                                                  ("written to", found.sealed)) if on)
+            why = (f" ({json.dumps(repr(found.unlisted))})" if found.unlisted is not None
+                   else "")
+            back = ("then set its mode back as the rows left it" if found.set_back else
+                    "and its mode could NOT be shown set back as the rows left it")
+            said.append(f"the bundle itself, which the driver could list and write to when "
+                        f"the first row started, could not be {denied} after the rows{why}, so "
+                        "the driver opened it to itself for the clean-up named here alone, "
+                        f"{back}")
+        elif found.sealed:
+            said.append("the bundle itself, which the driver could write to when the first row "
+                        "started, can no longer be written to")
+        if found.unlisted_now is not None:
+            said.append(f"the bundle could not be listed after the rows "
+                        f"({json.dumps(repr(found.unlisted_now))}), so it cannot be shown to "
+                        "hold nothing else a row added")
+        if found.unseen:
+            said.append(f"{json.dumps(found.unseen)} can no longer be looked up in the bundle, "
+                        "so whether a row changed it cannot be seen, and it was neither put "
+                        "back nor taken out")
+        if found.removed:
+            said.append(f"{json.dumps(found.removed)}, written into the bundle while the rows "
+                        "ran, was taken out again")
+        if found.stuck:
+            said.append(f"{json.dumps(found.stuck)}, written into the bundle while the rows "
+                        "ran, could NOT be taken out")
+        if found.restored:
+            said.append(f"{json.dumps(found.restored)}, there when the first row started, "
+                        "changed or went while the rows ran and was put back as it was then")
+        if found.lost:
+            said.append(f"{json.dumps(found.lost)}, there when the first row started, changed "
+                        "or went while the rows ran and could NOT be put back: put those right "
+                        "by hand now — the next Check gates them as they are")
+        for name, aside in found.stranded.items():
+            said.append(f"to put {json.dumps(name)} back, the rows' version of it was moved to "
+                        f"{json.dumps(aside)} in the bundle and could not be moved back: it is "
+                        f"there now, so move it back to {json.dumps(name)} by hand")
+        if not said:
+            said.append("what changed was gone again before the driver could name it")
+        if failed is not None:
+            how = (f"the gate run was stopped ({type(failed).__name__})"
+                   if not isinstance(failed, Exception)
+                   else f"the gate run failed ({json.dumps(f'{type(failed).__name__}: {failed}')})")
+            head = f"{how} after its rows had changed owned bundle entries"
+        elif rule_id is None:
+            head = "the rows changed owned bundle entries, seen once the last row was done"
+        else:
+            head = (f"a gate command changed owned bundle entries, seen once row "
+                    f"{json.dumps(rule_id)} had run, so no row after it was run")
+        now = _state_of(d)
+        if self.settled:
+            kept = (f"the settled round's results are discarded and nothing was spliced into "
+                    f"{GATES_JSON}: its rows stay {PENDING}, so accept stays refused")
+        else:
+            kept = (f"no verdict was recorded — {GATES_JSON}, check-gates.md and "
+                    f"{GATE_LOGS_DIR}/ were not written by this run")
+        distrust = ""
+        if not found.whole or now != self.state0:
+            distrust = (" Do NOT trust that state or this bundle until every entry named here "
+                        "is put right by hand.")
+        iid = d.name.removeprefix("issue_")
+        again = f"`pdca run {iid}`" + ("" if self.settled else f" (or `pdca gates {iid}`)")
+        if found.moved:
+            rerun = (f" Look in {json.dumps(str(d))} by hand before anything else runs on it; "
+                     "a fresh Check refuses to start beside a Check or sign-off file left "
+                     "there.")
+        elif found.sealed or found.unlisted is not None or found.unlisted_now is not None:
+            rerun = f" Once the bundle can be listed and written to again, re-run {again}."
+        else:
+            rerun = (" A re-run runs the rows again under the same rule, and is refused again "
+                     "while a row writes an owned bundle entry: fix the row, or the test it "
+                     "runs, so it writes outside the bundle or under a name no beat owns, then "
+                     f"re-run {again}.")
+        return (f"{head}: {'; '.join(said)}. None of it is evidence: {kept}, and the bundle "
+                f"reads {now}.{distrust}{rerun}")
+
+
+def _write_logs(log_dir: Path, logs: list) -> None:
+    """Write each row's evidence log (#370) — only once its rows are done and nothing else is
+    shown to have changed the bundle (#909) — and give the row its ``duration_secs`` and then
+    ``log`` or ``log_error`` key, as each row has always had them. A log that could not be
+    written is named on stderr, never silently (#370 iteration 2)."""
+    for row, label, kw in logs:
+        rel, log_error = _write_gate_log(log_dir, **kw)
+        row["duration_secs"] = kw["duration"]  # additive keys — existing consumers unchanged
+        if log_error is None:
+            row["log"] = rel                   # bundle-relative
+        else:
+            row["log_error"] = log_error
+            print(f"  ! gate {label}: evidence log {GATE_LOGS_DIR}/ not written — "
+                  f"{log_error}", file=sys.stderr, flush=True)
 
 
 def _delegated_cmd(chk: dict, runner: str) -> tuple[str, str]:
@@ -901,11 +1563,16 @@ def _base_ladder(cfg: Config, bundle: Path) -> tuple[str, str]:
 def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: str = "",
              worktree_path: Path | None = None,
              default_timeout: int | None = None,
-             log_dir: Path | None = None, confirm: bool = False,
-             base_pin: str | None = None) -> dict:
+             logs: list | None = None, confirm: bool = False,
+             base_pin: str | None = None,
+             observe: Callable[[str], None] | None = None) -> dict:
     # ``cfg`` is required (issue #387): the bundle-scoped base export resolves the brief's
     # own base as `<cfg.base_remote>/<branch or cfg.default_branch>` — the same ref publish
     # commits against — so it cannot be derived from the check row alone.
+    # ``observe`` (issue #909) is called with the row's id after each of its commands — the
+    # first run and a confirm-once re-run alike — and raises to stop the gate run once the
+    # bundle differs (:meth:`_Watch.observe`); ``logs`` gets the row's evidence log to write
+    # once every row is done (:func:`_write_logs`).
     cmd, cmd_error = _delegated_cmd(chk, runner)
     gating = bool(chk.get("gating", True))
     label = f"{chk.get('id', '')}: {chk.get('label', '')}".strip(": ")
@@ -980,6 +1647,8 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
     print(f"  · gate {label} (a Docker-backed gate can take minutes)…", file=sys.stderr, flush=True)
     attempts = [_attempt(cmd, cwd=cwd, env=env, label=label, bound=bound, watch=watch,
                          deferrable=deferrable)]
+    if observe is not None:
+        observe(chk.get("id") or label)
     if confirm and gating and attempts[0]["result"] == "fail" \
             and attempts[0]["rc"] is not None and _confirm_enabled(chk, cfg):
         # Confirm-once (issue #371): a gating row is ONE sample, and a single transient
@@ -991,6 +1660,8 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
               file=sys.stderr, flush=True)
         attempts.append(_attempt(cmd, cwd=cwd, env=env, label=label, bound=bound,
                                  watch=watch, deferrable=deferrable))
+        if observe is not None:
+            observe(chk.get("id") or label)
     result, evidence, flaky = _combine_attempts(attempts)
     duration = round(sum(a["duration"] for a in attempts), 2)
     row = _row(
@@ -1005,27 +1676,19 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
         row["attempts"] = [_attempt_outcome(a) for a in attempts]
         if flaky:
             row["flaky"] = True
-    if log_dir is not None:
+    if logs is not None:
         # Persist the FULL evidence (issue #370): the truncated path_line above stays the
         # summary, but the verdict's whole basis — including the partial capture of a
         # timed-out gate, and BOTH samples of a confirmed row (#371) — must be
-        # reconstructable from bundle files alone.
-        rel, log_error = _write_gate_log(log_dir, chk, cmd=cmd, cwd=cwd,
-                                         worktree_path=worktree_path, duration=duration,
-                                         result=result, timeout=bound,
-                                         attempts=attempts, flaky=flaky)
-        row["duration_secs"] = duration  # additive keys — existing consumers unchanged
-        if log_error is None:
-            row["log"] = rel             # bundle-relative
-        else:
-            # A persistence failure must never break the gate run or alter the verdict —
-            # but it must NOT be silent either (#370 iteration 2): the feature's promise
-            # is "full basis reconstructable from bundle files alone", so a run where
-            # that silently did not happen re-creates the original defect. Record the
-            # reason in the row (additive) and say so on stderr.
-            row["log_error"] = log_error
-            print(f"  ! gate {label}: evidence log {GATE_LOGS_DIR}/ not written — "
-                  f"{log_error}", file=sys.stderr, flush=True)
+        # reconstructable from bundle files alone. Kept here and written by the driver once
+        # every row is done (#909, :func:`_write_logs`), so no later row's command can
+        # overwrite it: a persistence failure must never break the gate run or alter the
+        # verdict — but it must NOT be silent either (#370 iteration 2), so the row then
+        # carries the reason as ``log_error`` and stderr says so.
+        logs.append((row, label, {"chk": chk, "cmd": cmd, "cwd": cwd,
+                                  "worktree_path": worktree_path, "duration": duration,
+                                  "result": result, "timeout": bound, "attempts": attempts,
+                                  "flaky": flaky}))
     return row
 
 

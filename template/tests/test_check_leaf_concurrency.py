@@ -863,8 +863,19 @@ class Cancellation(CheckLeavesBase):
                                     _advisory("codex-lens", family="codex")]
         setattr(self.cfg, "check_leaf_concurrency", 0)
         note = leaves.advisory_artifact(self.d, "decorrelation")
-        note.write_text("# Advisory review — decorrelation\n\n- NEEDS-HUMAN — an earlier "
-                        "round's: it ran same-vendor\n", encoding="utf-8")
+        real_gates = gates.run_gates
+        planted: list[bool] = []
+
+        def gates_then_an_earlier_record(d: Path, cfg: Config, **kw: object) -> dict:
+            # The earlier round's record is in the bundle as this round's leaves start. It
+            # is put there once the gates have run: a gate run refuses a bundle that holds a
+            # Check leaf's output but no check-gates.json (issue #909).
+            rec = real_gates(d, cfg, **kw)
+            note.write_text("# Advisory review — decorrelation\n\n- NEEDS-HUMAN — an "
+                            "earlier round's: it ran same-vendor\n", encoding="utf-8")
+            planted.append(True)
+            return rec
+
         spawns = _Spawns(self, SLEEPER_ARGV)
         picked = threading.Event()
         ran_on: list[threading.Thread] = []
@@ -884,11 +895,13 @@ class Cancellation(CheckLeavesBase):
             self._real_leaf(d, leaf_id, SLEEPER_ARGV, "review the patch")
 
         with spawns.watching(), \
+                mock.patch.object(gates, "run_gates", gates_then_an_earlier_record), \
                 mock.patch.object(leaves, "_run_review_sandboxed", review), \
                 mock.patch.object(leaves, "_run_advisory_sandboxed", advisory), \
                 contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaises(RuntimeError) as raised:
             driver.advance(self.d, self.cfg)
+        self.assertTrue(planted, "precondition: the gates ran and the earlier record was in")
         self.assertTrue(ran_on, "the picked leaf never started beside the reviewer: the Check "
                         "leaves ran one at a time")
         self.assertIsNot(ran_on[0], threading.main_thread())

@@ -470,6 +470,11 @@ def main(argv: list[str] | None = None) -> int:
         except worktree.WorktreeError as exc:
             print(f"pdca: {exc}", file=sys.stderr)
             return 1
+        except gates.GateRunRefused:
+            # A refused gate run (#909) — the Check's, or the settled round's under
+            # `_settle_backstop` — printed its one line naming every entry already; the
+            # message names none, so nothing more is printed.
+            return 1
     if args.cmd == "status":
         return _status(cfg, args.issue_id)
     if args.cmd == "waves":
@@ -1233,6 +1238,12 @@ def _gates(cfg: Config, args: argparse.Namespace) -> int:
 
     The single-sourced entry point: the driver runs gates per bundle during Do,
     CI runs ``pdca gates --working-tree`` on the PR — same impl, same pdca.toml.
+
+    Over a bundle, under its drive claim, taken without waiting as :func:`_settle_backstop`
+    takes it (#909): the gate run takes every change to an owned bundle entry while its rows
+    run for a row's, and would take out or put back what a live ``flow`` driving the same
+    bundle writes. A claim another run holds refuses, with nothing run. A refused gate run
+    (``gates.GateRunRefused``) exits 1: its one line is on stderr already.
     """
     if getattr(args, "promotions", False):
         return _gates_promotions(cfg)
@@ -1246,7 +1257,19 @@ def _gates(cfg: Config, args: argparse.Namespace) -> int:
         if not d.exists():
             print(f"no such bundle: {d}", file=sys.stderr)
             return 1
-        result = gates.run_gates(d, cfg)
+        iid = d.name.removeprefix("issue_")
+        with drive_claim.run(cfg) as claims:
+            why = claims.take(d)
+            if why is not None:
+                print(f"gates: {d.name} is {why.reason} — no gate row was run and nothing in "
+                      "the bundle was touched. To run them, "
+                      f"{'let that run finish' if why.held else why.remedy}, then "
+                      f"`pdca gates {iid}`.", file=sys.stderr)
+                return 1
+            try:
+                result = gates.run_gates(d, cfg)
+            except gates.GateRunRefused:
+                return 1   # its one line, naming every entry, is on stderr already
     print(gates.render_md(result))
     overall = result.get("overall")
     if overall == "pass":
@@ -1617,7 +1640,13 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
     (d / leaves.SIGNOFF_DECISION).unlink(missing_ok=True)
 
     # Apply the transition: accept freezes; iterate clears and re-runs the body.
-    final = driver.run_issue(d, cfg)
+    try:
+        final = driver.run_issue(d, cfg)
+    except gates.GateRunRefused:
+        # The rebuilt attempt's Check refused its gate run (#909): the transition is
+        # recorded, the one line naming every entry is on stderr already, and the bundle
+        # reads as that line says (BUILT) — so nothing more is printed.
+        return 1
     print(f"{final}\t{d}")
     if driver.held(final):
         # Same contract as `pdca run` (#351 review): an iterate that archives the attempt,

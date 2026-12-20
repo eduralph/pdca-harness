@@ -919,8 +919,11 @@ class AnIteratedBundleRebuilds(_Case):
         fake = _Fake(self.d)
         self._run(fake)
         self.assertEqual(state.state(self.d), state.BUILT)
+        with redirect_stderr(io.StringIO()):
+            gates.run_gates(self.d, self.cfg)
         # A Check whose review names a Do-fixable defect beside a judgment call, as every
-        # real review carries: the round iterates and defers the judgment call (#409).
+        # real review carries: the round iterates and defers the judgment call (#409). The
+        # reviewer runs after the gates, as in the Check beat (#909).
         (self.d / "check-review.md").write_text(
             "# Review\n\n| Item | Verdict | Basis |\n|---|---|---|\n"
             "| C4 Verification (red→green) | NEEDS-HUMAN | off-by-one |\n"
@@ -928,7 +931,6 @@ class AnIteratedBundleRebuilds(_Case):
             "| Validation — fitness-to-purpose | NEEDS-HUMAN | fitness is the human's call |\n",
             encoding="utf-8")
         with redirect_stderr(io.StringIO()):
-            gates.run_gates(self.d, self.cfg)
             assemble.assemble_summary(self.d, self.cfg)
         self.assertEqual(state.state(self.d), state.AWAITING_SIGNOFF)
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):

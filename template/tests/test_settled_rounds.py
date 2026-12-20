@@ -512,9 +512,11 @@ class SettledRounds(_Scenario):
 
     def test_d_prime_bytes_that_change_while_the_rows_run_are_attested_by_none(self) -> None:
         # Bytes that change under a pass may be what some of its rows read. In Pass A the
-        # round then attests no one patch: copying the snapshot back does not clear that, only
-        # a new Check does. In Pass B the rows' results are discarded, the rows stay owed, and
-        # they settle once the recorded bytes are back. An edit the row puts back counts too.
+        # round records nothing (issue #909, which supersedes the record that "attests no one
+        # patch"): its gate run is refused, patch.diff is put back to the bytes the rows were
+        # to read — the snapshot's — and the bundle stays BUILT, so the next Check runs every
+        # row again and settles. In Pass B the rows' results are discarded, the rows stay owed,
+        # and they settle once the recorded bytes are back. An edit the row puts back counts too.
         for row, back, iid in ((0, False, "SRDA"), (1, False, "SRDB"), (0, True, "SRDAB")):
             with self.subTest(pass_="AB"[row], put_back=back):
                 d = self._scenario(iid, fail_rounds=0)
@@ -524,18 +526,28 @@ class SettledRounds(_Scenario):
                         else f'echo "# changed" >> {p}')
                 chk = self.cfg.gates_checks[row]
                 chk["cmd"] = f'{chk["cmd"]} && {{ test -e {once} || {{ touch {once}; {edit}; }}; }}'
-                self._wave(d, max_passes=2)
-                self.assertEqual(self._runs(d), [] if row == 0 else ["0"])
-                self.assertEqual(_pending(d), [SETTLED_ID])
-                self.assertEqual(self.signoff_saw, [])
-                shutil.copyfile(d / SNAPSHOT, d / "patch.diff")
-                rc, out = self._cli_run(d)
+                err = self._wave(d, max_passes=1 if row == 0 else 2)
+                self.assertEqual([s for s in self.signoff_saw if s[0] == d.name], [])
                 if row == 0:
-                    self.assertNotEqual(rc, 0)
-                    self.assertIn("iterate-do", out)
+                    self.assertEqual(state.state(d), state.BUILT)
+                    self.assertIsNone(_rows(d))                       # no record at all
+                    self.assertEqual((d / "patch.diff").read_bytes(), (d / SNAPSHOT).read_bytes())
+                    self.assertEqual(self._runs(d), [])
+                    said = [ln for ln in err.splitlines()
+                            if ln.startswith(f"gates: {d.name} — gate run refused:")]
+                    self.assertEqual(len(said), 1, err)
+                    self.assertIn('"patch.diff"', said[0])
+                    rc, out = self._cli_run(d)                        # the next Check
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(self._runs(d), ["0"])
+                    self.assertEqual(_pending(d), [])
                     _tick_all(d)
-                    self.assertTrue(_blockers(d))
+                    self.assertEqual(_blockers(d), [])
                 else:
+                    self.assertEqual(self._runs(d), ["0"])
+                    self.assertEqual(_pending(d), [SETTLED_ID])
+                    shutil.copyfile(d / SNAPSHOT, d / "patch.diff")
+                    rc, out = self._cli_run(d)
                     self.assertEqual(rc, 0, out)
                     self.assertEqual(self._runs(d), ["0", "0"])
                     self.assertEqual(_pending(d), [])

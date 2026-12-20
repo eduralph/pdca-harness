@@ -266,9 +266,10 @@ class HoldReachesTheCaller(unittest.TestCase):
         cfg.gates_checks = [{"id": "C4", "tier": "C4", "label": "v", "scope": "bundle",
                              "gating": True, "cmd": "true"}]
         (self.d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
+        gates.run_gates(self.d, cfg)
+        # The reviewer runs after the gates, as in the Check beat (#909).
         (self.d / "check-review.md").write_text("All advisory items PASS.\n",
                                                 encoding="utf-8")
-        gates.run_gates(self.d, cfg)
         assemble.assemble_summary(self.d, cfg)
         summary = self.d / "SUMMARY.md"
         summary.write_text(summary.read_text().replace("- [ ]", "- [x]"), encoding="utf-8")
