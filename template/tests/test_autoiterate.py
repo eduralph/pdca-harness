@@ -137,13 +137,15 @@ class _Base(unittest.TestCase):
         d.mkdir(parents=True)
         (d / "brief.md").write_text(brief_body, encoding="utf-8")
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
-        (d / "check-review.md").write_text(review, encoding="utf-8")
-        if advisory is not None:
-            (d / "check-advisory-adversary.md").write_text(advisory, encoding="utf-8")
         if build_notes is not None:
             (d / "build-notes.md").write_text(build_notes, encoding="utf-8")
         self.cfg.gates_checks = [gate]
         gates.run_gates(d, self.cfg)
+        # The review leaves run after the gates, as in the Check beat (driver.py:108-119):
+        # a gate run refuses a bundle that already holds their output (issue #909).
+        (d / "check-review.md").write_text(review, encoding="utf-8")
+        if advisory is not None:
+            (d / "check-advisory-adversary.md").write_text(advisory, encoding="utf-8")
         assemble.assemble_summary(d, self.cfg)
         self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
         return d
@@ -2336,11 +2338,13 @@ class PlanAdvisoryTickSurvivesIterateDo(_Base):
         with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
             driver.advance(d, self.cfg)                          # the one iterate beat
 
-    def _rebuild(self, d: Path) -> None:
+    def _rebuild(self, d: Path, *, advisory: str | None = None) -> None:
         """A fresh Do + Check round on whatever brief and plan advisory the bundle holds."""
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
-        (d / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")
         gates.run_gates(d, self.cfg)
+        (d / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")  # after (#909)
+        if advisory is not None:
+            (d / "check-advisory-adversary.md").write_text(advisory, encoding="utf-8")
         assemble.assemble_summary(d, self.cfg)
         self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
 
@@ -2444,9 +2448,7 @@ class PlanAdvisoryTickSurvivesIterateDo(_Base):
         (d / "plan-advisory-x.md").write_text(self.PLAN, encoding="utf-8")
         assemble.assemble_summary(d, self.cfg)
         self._iterate(d, "iterate-do")                           # the human ticked nothing
-        (d / "check-advisory-adversary.md").write_text(f"# Adversary\n\n{quote}",
-                                                       encoding="utf-8")
-        self._rebuild(d)
+        self._rebuild(d, advisory=f"# Adversary\n\n{quote}")
         self._assert_open(d, self.TICKED)
 
 

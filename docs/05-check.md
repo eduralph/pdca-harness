@@ -595,6 +595,82 @@ Three properties every row has, learned from rows that lacked them:
   re-check. Wyrd's `T4-batch-review` row carries exactly that `confirm_fail =
   false`, since its three passes are model runs.
 
+#### Only the driver's capture is evidence
+
+Every row's command runs as the driver's own user with `$PDCA_BUNDLE` pointing
+at the bundle, and the commands include the test the patch ships, so a row can
+write the bundle while the gates run (issue #909). A bundle file counts as
+evidence only if the beat that owns it wrote it (`state.EVIDENCE_OWNERS`), so
+the gate run is held to the rule the sizer is held to (#918):
+
+- **The driver writes the evidence, after the rows.** `check-gates.json`,
+  `check-gates.md` and `gate-logs/` are written by the driver from what it
+  captured, only once both row loops (the configured rows, then `host_ci`) are
+  done and nothing else is shown to have changed the bundle. No row can
+  overwrite another row's log, or leave one for a rule that did not run.
+- **The bundle is watched while the rows run.** Just before the first row's
+  command, after the driver's own writes (the settle snapshot and marker), the
+  driver lists every owned top-level entry and every path under it, and each
+  input a row reads: `patch.diff`, `brief.md`, `build-notes.md`, each test path
+  the brief names wherever it lies (`template/tests/…` too), the rubric snapshot
+  and the settle snapshot. It records each one's inode, size and timestamps, and
+  holds the bytes it needs to put it back. After each row's command and each
+  confirm-once re-run it looks again, so a write that puts the same bytes back
+  is seen, and so is a short-lived plant. A name no beat owns (a gate's
+  `bases.txt` scratch file) is not evidence, and is left alone.
+- **A run that touched owned evidence records nothing.** At the first
+  difference no further row runs. What was planted is taken out, what changed
+  or went is put back (Do's and Plan's files and the test paths whatever their
+  size, every other entry within the hold caps Do uses), and ONE line,
+  `gates: <issue> — gate run refused: …`, names every entry, put back or not,
+  and the state the bundle reads. No record, matrix or log from that run is
+  written, so the bundle stays BUILT and the next Check runs every row again.
+  `pdca gates`, `pdca run` and `pdca signoff --iterate-do` exit 1 with that
+  line and no traceback; `pdca flow` skips the bundle, left BUILT, and its own
+  skip line names no entry a second time. A command that shut the bundle
+  (`chmod 555 "$PDCA_BUNDLE"`) is cleaned up all the same: the driver opens the
+  bundle to itself for the clean-up, then sets its mode back. A Ctrl-C or a row
+  that raises gets the same clean-up before it goes on.
+- **A fresh run never starts on a leftover.** A Check with no
+  `check-gates.json` yet refuses, before any row, when the bundle already holds
+  a Check or sign-off file it cannot have written: what a run that died before
+  its clean-up leaves, which one clean run would make the bundle's state (an
+  accepted `SUMMARY.md` beside a new record reads COMPLETE). It runs nothing,
+  writes and removes nothing, and names each file: inspect it, remove it by
+  hand, re-run. The files the driver writes before the rows
+  (`check-settle.patch`, `check-settle.inprogress`,
+  `dependency-adjudication.json`), the two a clean run rewrites (`gate-logs/`,
+  `check-gates.md`) and the files an iterate keeps (`state.SURVIVES_ITERATE`,
+  such as `tracker-comment.md`, `commit-msg.txt` and `pr-description.md`) do
+  not refuse it.
+- **`pdca gates <id>` takes the bundle's drive claim first**, without waiting,
+  as `pdca run` does to settle a round, and runs nothing while another run
+  holds it: the watch takes every change to an owned entry for a row's, and
+  would take out or put back what a live `flow` writes there.
+
+What this rule does not close is stated here, not built:
+
+1. The driver dying before its clean-up (SIGKILL, OOM, SIGTERM, SIGHUP, a closed
+   terminal, a lane worker thread whose process exits): no signal handler is
+   installed. The launch refusal catches every state-advancing leftover at the
+   next fresh Check.
+2. A background process a row leaves running that writes after the last
+   comparison.
+3. A row writing outside the bundle, another bundle included
+   (`$PDCA_BUNDLE/../<id>/…`): that needs gate confinement.
+4. A changed entry the hold caps leave unheld (not a Do or Plan file): named and
+   refused, but left changed.
+5. A row that moves the bundle away or swaps it for a link: refused and named,
+   with nothing cleaned up through that path; the launch refusal catches a
+   leftover at the next fresh Check.
+6. A put-back the host refuses even with the bundle opened to its owner (a
+   bundle another user owns, an immutable file): named, with the state the
+   bundle reads.
+7. A leftover from a dead run in a bundle that already has a record (a killed
+   `pdca gates` re-run at CHECKED or awaiting sign-off), and a leftover file of
+   the kind an iterate keeps, which the launch refusal cannot tell from a
+   legitimate one.
+
 #### Settled rows
 
 A slow row whose verdict cannot change what the auto-iterate loop does next can
@@ -625,16 +701,20 @@ checkout) both passes run in the primary checkout, as every round does there,
 and only the snapshot is pinned.
 
 A row reads `$PDCA_BUNDLE/patch.diff` itself (a verifier re-applies it), so
-both passes are also held to the bytes the round recorded: each checks that
-neither `patch.diff` nor the snapshot was written while its rows ran. A write
-that puts the same bytes back counts, since a row may have read the others in
-between; each file's inode, size and timestamps are compared, not just its
-bytes at either end. If one was written during Pass A, the round attests no one
-patch, and only a new Check (iterate-do) clears that. Pass B runs nothing while
-`patch.diff` is not the snapshot, and discards its results if either file is
-written while they run; the rows stay `pending`. It rebuilds a lane only from a
-snapshot that still holds the recorded bytes, and otherwise fails closed, as for
-any tree it cannot rebuild. A `pdca gates` run afterwards cannot clear a refusal.
+both passes are also held to the bytes the round recorded, under the rule above:
+neither `patch.diff` nor the snapshot may be written while the rows run, and a
+write that puts the same bytes back counts, since a row may have read the others
+in between. A row that writes either one in Pass A refuses the gate run: the
+round records nothing, the file is put back, and the bundle stays BUILT, so the
+next Check runs every row again. (Before issue #909 such a round was recorded as
+attesting no one patch, which only iterate-do cleared.) A write by no row's
+command refuses the round the same way. Pass B runs nothing while `patch.diff`
+is not the snapshot. When one of its rows writes either file, or any other owned
+entry, it splices nothing, so the rows stay `pending`, and puts the entry back;
+when it cannot put everything back, it raises, so `check-settle.inprogress`
+stays and SUMMARY is not re-assembled. It rebuilds a lane only from a snapshot
+that still holds the recorded bytes, and otherwise fails closed, as for any tree
+it cannot rebuild. A `pdca gates` run afterwards cannot clear a refusal.
 It writes `check-gates.json` but not SUMMARY, so on a bundle awaiting sign-off it
 first writes `check-settle.inprogress`: accept is refused until `pdca run <id>`,
 or the wave before it offers you the bundle, re-assembles SUMMARY from the rows

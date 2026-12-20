@@ -124,8 +124,9 @@ class SummarySpecFields(unittest.TestCase):
         d.mkdir(parents=True)
         (d / "brief.md").write_text(brief_body, encoding="utf-8")
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
-        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         gates.run_gates(d, self.cfg)
+        # The reviewer runs after the gates, as in the Check beat (#909).
+        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         assemble.assemble_summary(d, self.cfg)
         return (d / "SUMMARY.md").read_text(encoding="utf-8")
 

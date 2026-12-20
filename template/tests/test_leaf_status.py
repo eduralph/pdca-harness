@@ -112,9 +112,11 @@ class Section6Labelling(unittest.TestCase):
         d.mkdir(parents=True)
         (d / "brief.md").write_text("- **Slug:** x\n", encoding="utf-8")
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
-        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         with redirect_stdout(io.StringIO()):
             gates.run_gates(d, self.cfg)
+        # The reviewer runs after the gates, as in the Check beat (driver.py:108-119): a
+        # gate run refuses a bundle that already holds its review (issue #909).
+        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
         return d
 
     def _advisory_items(self, d: Path) -> list[assemble.NeedsHumanItem]:
