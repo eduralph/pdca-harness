@@ -14,7 +14,7 @@ tags:
 
 | Constraint | Source |
 |---|---|
-| Python ≥ 3.11, standard library only for the driver | ADR-0008 |
+| Python ≥ 3.11, standard library only for the driver, with one exactly pinned exception: `bashwalker`, the STOP guard's shell reader | ADR-0024 |
 | Distributed as a Copier template; instances update with `copier update` | ADR-0007 |
 | Models are reached only through their CLIs (`claude`, `codex`, optionally `gemini`) as subprocesses | `families.py` |
 | Tracker and PR operations go through `gh`; git operations through `git` | `doctor.py` checks both |

@@ -6,6 +6,7 @@ SAME single-sourced rules as the claude PreToolUse hook. Stdlib unittest; a fake
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess as sp
@@ -18,6 +19,14 @@ from pdca_harness import guard
 from pdca_harness.config import Config, LeafConfig
 
 HOOK = Path(__file__).resolve().parents[1] / ".claude" / "hooks" / "builder_guard.py"
+
+# Without its parser, bashwalker, the guard blocks every `gh` command (issue #957), so a cell
+# that needs one allowed skips, naming it, under a Python that cannot import it.
+_SPEC = importlib.util.spec_from_file_location(
+    "guard_parser_cells", Path(__file__).with_name("test_guard_parser.py"))
+_guard_parser = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_guard_parser)
+require_bashwalker = _guard_parser.require_bashwalker
 
 
 def _cfg(root: Path) -> Config:
@@ -51,6 +60,7 @@ class CommandMode(unittest.TestCase):
             self.assertEqual(self._rc(cmd), 2, cmd)
 
     def test_allows_draft_and_reads(self) -> None:
+        require_bashwalker(self)
         for cmd in ("gh pr create --draft",
                     "gh pr view 5",
                     "gh issue list",
@@ -93,6 +103,7 @@ class ShimEnv(unittest.TestCase):
         self.assertIn("STOP discipline", blocked.stderr)
         self.assertFalse(self.marker.exists(), "blocked call reached the real gh")
 
+        require_bashwalker(self)
         allowed = self._run(env, "gh pr create --draft --title t")
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertIn("pr create --draft", self.marker.read_text(encoding="utf-8"))
@@ -161,9 +172,10 @@ class DoBuildWiring(unittest.TestCase):
         leaves.do_build(d, cfg)
         probe = (target / "guard-probe.txt").read_text(encoding="utf-8")
         self.assertIn("ready-rc=2", probe)   # STOP discipline enforced
-        self.assertIn("draft-rc=0", probe)   # legitimate draft-PR path intact
         gh_log = self.marker.read_text(encoding="utf-8") if self.marker.exists() else ""
         self.assertNotIn("pr ready", gh_log)
+        require_bashwalker(self)
+        self.assertIn("draft-rc=0", probe)   # legitimate draft-PR path intact
         self.assertIn("pr create --draft", gh_log)
 
 

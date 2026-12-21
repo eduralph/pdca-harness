@@ -70,6 +70,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -86,6 +87,14 @@ from unittest import mock
 
 from pdca_harness import doctor, driver, families, leaves, state
 from pdca_harness.config import Config, LeafConfig
+
+# Without its parser, bashwalker, the guard blocks every `gh` command (issue #957), so a cell
+# that needs one allowed skips, naming it, under a Python that cannot import it.
+_SPEC = importlib.util.spec_from_file_location(
+    "guard_parser_cells", Path(__file__).with_name("test_guard_parser.py"))
+_guard_parser = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_guard_parser)
+require_bashwalker = _guard_parser.require_bashwalker
 
 TEMPLATE = Path(__file__).resolve().parents[1]
 DOCS = TEMPLATE.parent / "docs"
@@ -634,13 +643,14 @@ class ItRunsInItsOutputDirectory(_Lane):
                 self.assertIn("ready-rc=2", said, "`gh pr ready` was not blocked: no `gh` "
                                                   f"shim stood in\n{err.getvalue()}")
                 self.assertNotIn("pr ready", ran, "a blocked call reached gh")
-                self.assertIn("draft-rc=0", said, err.getvalue())
-                self.assertIn("pr create --draft", ran)
                 lines = [ln for ln in err.getvalue().splitlines() if UNCONFINED in ln]
                 self.assertEqual(len(lines), 1, err.getvalue())
                 self.assertIn(family, lines[0])
                 if native:
                     self.assertIn("`gh` PATH shim", lines[0])
+                require_bashwalker(self)
+                self.assertIn("draft-rc=0", said, err.getvalue())
+                self.assertIn("pr create --draft", ran)
 
 
 # --------------------------------------------------------------------------------------

@@ -17,7 +17,9 @@ code); a model is invoked only at the **leaves**, six standard roles. See
 tools and the configured leaf CLIs and prints the exact fix for anything missing. (Your gate
 toolchain is only checked if you declare it — see the last bullet.)
 
-- **Python 3.11+** — the driver is stdlib-only (`tomllib`).
+- **Python 3.11+** — the driver is stdlib-only (`tomllib`) but for one exactly pinned package:
+  `bashwalker`, the STOP guard's shell reader, which `make install` puts in the instance's
+  `.venv`. Without it the guard blocks every `gh` call of the builder and the publisher.
 - **git** and **make** — per-cycle worktree isolation, and the bootstrap / front-door target
   runner (on Windows use `scripts/install.ps1` instead of `make`).
 - a **pip-capable venv** (`python3-venv`; a clean Debian/Ubuntu lacks `ensurepip`) — `make

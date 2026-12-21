@@ -2,7 +2,8 @@
 
 The driver itself is project-agnostic; everything repo-specific is read from
 ``pdca.toml`` at the project root (the integration, docs 05). Parsed with the
-stdlib ``tomllib`` so the harness has no runtime dependencies.
+stdlib ``tomllib``, so reading it needs no third-party package: the harness's one
+runtime dependency is the STOP guard's shell reader (ADR-0024).
 """
 
 from __future__ import annotations
