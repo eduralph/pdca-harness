@@ -40,6 +40,7 @@ import contextvars
 import errno
 import functools
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -807,6 +808,60 @@ def _with_sandbox_bin(run_env: dict[str, str] | None,
     return run_env if new == old else {**base, "PATH": new}
 
 
+#: Names, for the STOP guard hook, a Python that has the hook's parser, bashwalker (issue
+#: #957). The hook re-runs itself under it when the Python that started it lacks the parser;
+#: the hook copy seeded into a claude builder's output directory (#919) has no ``.venv`` of
+#: its own to find one in.
+GUARD_PYTHON_ENV = "PDCA_GUARD_PYTHON"
+# The probe's answer once asked, a miss included, and the lock that makes it asked once: lanes
+# (flow.py) and Check workers start leaves on threads, so two launches can both be the first,
+# and the second must wait for the first's answer rather than ask again.
+_guard_parser_answer: list[bool] = []
+_guard_parser_lock = threading.Lock()
+
+
+def _guard_parser_found() -> bool:
+    """Whether this interpreter can find bashwalker. Found, never imported: the driver stays
+    stdlib-only (ADR-0024), and the guard hook is the parser's only reader. Asked at most
+    once per process, a miss included, however many threads ask at once; a probe that raises
+    is a miss."""
+    with _guard_parser_lock:
+        if not _guard_parser_answer:
+            try:
+                found = importlib.util.find_spec("bashwalker") is not None
+            except Exception:  # noqa: BLE001 — whatever the probe raises, it found nothing
+                found = False
+            _guard_parser_answer.append(found)
+        return _guard_parser_answer[0]
+
+
+def _with_guard_python(run_env: dict[str, str] | None,
+                       drop: collections.abc.Iterable[str] = ()) -> dict[str, str] | None:
+    """``run_env`` with :data:`GUARD_PYTHON_ENV` naming this interpreter, which then runs the
+    leaf's guard hook with the parser (issue #957). A copy, never the input mutated (the
+    :func:`guard.shim_env` rule). ``run_env`` comes back as given (None stays None) when this
+    interpreter cannot find bashwalker, when the env already holds a non-empty value, which
+    is kept, or when ``drop`` names the key: a ``drop_env`` that names it is respected, not
+    undone."""
+    if GUARD_PYTHON_ENV in frozenset(drop) or not sys.executable:
+        return run_env
+    base = os.environ if run_env is None else run_env
+    if base.get(GUARD_PYTHON_ENV) or not _guard_parser_found():
+        return run_env
+    return {**base, GUARD_PYTHON_ENV: sys.executable}
+
+
+def _spawn_env(env: dict | None, drop: collections.abc.Iterable[str],
+               profile: families.FamilyProfile) -> dict[str, str] | None:
+    """The environment :func:`_invoke` starts a leaf with, given its ``env`` overlay, its
+    ``drop_env`` set and its family profile: :func:`_leaf_env`'s, then the guard hook's
+    Python (:func:`_with_guard_python`, #957) and the leaf sandbox's bwrap copy
+    (:func:`_with_sandbox_bin`, #950). None (the leaf inherits this process's environment
+    unchanged) when none of them adds anything."""
+    drop = tuple(drop)
+    return _with_sandbox_bin(_with_guard_python(_leaf_env(env, drop), drop), profile)
+
+
 def _invoke(
     leaf: LeafConfig,
     workdir: Path,
@@ -893,9 +948,9 @@ def _invoke(
     cap = _memory_cap_prefix(leaf, cfg)
     argv = cap + argv
     prompt = prompt_prefix + prompt
-    # The leaf sandbox's bwrap copy (#950): one PATH rule for the interactive and headless
-    # spawns below.
-    run_env = _with_sandbox_bin(_leaf_env(env, drop_env), profile)
+    # The guard hook's Python (#957) and the leaf sandbox's bwrap copy (#950): one env rule
+    # for the interactive and headless spawns below.
+    run_env = _spawn_env(env, drop_env, profile)
     if on_spawn is not None and leaf.argv:
         # A script whose `#!/usr/bin/env` line names a command the run's PATH lacks: the
         # kernel execs `env`, which starts, finds no such command and exits 127, so the spawn
@@ -7950,13 +8005,14 @@ def run_publish(d: Path, cfg: Config) -> None:
             # clone, checkout and fetch for it would read the operator's config, hooks and
             # credential helper too. The git checked is each one the leaf's shell would run
             # for `git`, asked from `workdir` with the environment the leaf starts with:
-            # the composition _invoke builds the spawn's environment with, here given the
-            # same overlay, drop and profile, sandbox-bin's PATH entry included (#950,
-            # #1066), and nothing in between changes this process's own. Not closed: the
-            # spawn reads sandbox_bin_dir() again, so an install or bubblewrap upgrade
-            # landing in between can still change its PATH. All but PDCA_TARGET, which
-            # names the copy, so it is set once this passes.
-            leaf_env = _with_sandbox_bin(_leaf_env(merged, drop), profile)
+            # _spawn_env, the composition _invoke builds the spawn's environment with, here
+            # given the same overlay, drop and profile, sandbox-bin's PATH entry (#950,
+            # #1066) and the guard hook's Python (#957) included, and nothing in between
+            # changes this process's own. Not closed: the spawn reads sandbox_bin_dir()
+            # again, so an install or bubblewrap upgrade landing in between can still
+            # change its PATH. All but PDCA_TARGET, which names the copy, so it is set once
+            # this passes.
+            leaf_env = _spawn_env(merged, drop, profile)
             refusal = _publisher_git_refusal(leaf_env, workdir)
             if refusal:
                 print(f"leaves: the publisher leaf is not started: {refusal}. Upgrade git, "
