@@ -326,11 +326,13 @@ a subcommand needs neither Make nor a render.
 
 ### Constraints this design keeps
 
-- **[ADR-0008](../../adr/0008-stdlib-only-python.md), stdlib only.** The wheel declares
-  `dependencies = []` and `requires-python = ">=3.11"`, as the template does
-  (`template/pyproject.toml.jinja:10`, `:14`). The driver fetches and checks the hash record
-  and its origin with no third-party package: the standard library, or an external tool run
-  as a subprocess, as ADR-0008 already allows for `gh` (`0008-stdlib-only-python.md:21-22`).
+- **[ADR-0024](../../adr/0024-one-pinned-shell-reader.md), stdlib only but for one pin.** The
+  wheel declares `dependencies = ["bashwalker==0.2.1"]`, the STOP guard's shell reader and
+  the one exception ADR-0024 makes to ADR-0008, and `requires-python = ">=3.11"`, as the
+  template does (`template/pyproject.toml.jinja:10`, `:14`). The driver fetches and checks
+  the hash record and its origin with no third-party package: the standard library, or an
+  external tool run as a subprocess, as ADR-0008 already allows for `gh`
+  (`0008-stdlib-only-python.md:21-22`).
 - **[ADR-0016](../../adr/0016-strangler-migration.md), instances are not pinned**
   (`0016-strangler-migration.md:27`).
   [#1118](https://github.com/eduralph/pdca-harness/issues/1118) expects an instance to pin

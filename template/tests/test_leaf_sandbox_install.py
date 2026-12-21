@@ -915,6 +915,12 @@ class LaunchPath(unittest.TestCase):
         self.owner.patch(self)
         # The inherited PATH has a bwrap for the copy to stand in for, on any host.
         _patch_path(self, self.sys_bin, *os.environ.get("PATH", "").split(os.pathsep))
+        # The PATH rule alone decides here. The guard hook's Python (#957) is already in the
+        # inherited environment, so that rule keeps the env as given on a host with or
+        # without bashwalker; tests/test_guard_parser.py tests that rule, None kept included.
+        guard_python = mock.patch.dict(os.environ, {"PDCA_GUARD_PYTHON": sys.executable})
+        guard_python.start()
+        self.addCleanup(guard_python.stop)
 
     def _env(self, family: str = "claude", **kw):
         return _leaf_spawn_env(self.tmp, family, **kw)

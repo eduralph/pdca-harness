@@ -25,6 +25,8 @@ button does not sign them off; the commits a merge brings in are still checked.
 - A change ships with the means to verify it — a test, or a stated reason why a test
   is impractical plus a manual repro.
 - Keep the offline suite green: `cd template && PYTHONPATH=src python3 -m unittest discover -s tests`.
+  Without `bashwalker` the STOP guard's allow cells skip, so run the suite with the instance's
+  `.venv/bin/python3` after `make install` (or with `bashwalker==0.2.1` installed) to run them all.
 - Keep the root template suite green: `python3 -m tests.run_root_suite` (renders the template
   with copier and runs `copier update` from the previous release; it is what
   `.github/workflows/render-check.yml` runs). Those cases need copier importable **by the

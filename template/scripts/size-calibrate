@@ -362,8 +362,8 @@ def scan(cfg: Config) -> tuple[list[Row], int]:
 
 
 # ----------------------------------------------------------------------------
-# Correlation. Stdlib only — the harness has no runtime dependencies and this script
-# must not be the thing that introduces one.
+# Correlation. Stdlib only — the harness's one runtime dependency is the STOP guard's
+# shell reader (ADR-0024), and this script must not be the thing that introduces another.
 # ----------------------------------------------------------------------------
 def _ranks(values: list[float]) -> list[float]:
     """Fractional ranks, ties averaged — the tie handling Spearman requires.

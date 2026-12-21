@@ -46,11 +46,12 @@ cross-cycle Act review.
 
 ## Prerequisites
 
-The harness itself has **no runtime dependencies** — the driver is pure Python stdlib — but a
-real cycle shells out to a few host tools. `make install-check` (or `pdca doctor` once
-installed) reports the harness-universal tools and the configured leaf CLIs and prints the
-exact fix for anything missing. (Your project **gate toolchain** is only checked if you
-declare it — see the last bullet.)
+The harness itself has **one runtime dependency**, `bashwalker`: the exactly pinned shell
+reader of its STOP guard, which `make install` installs (ADR-0024). The rest of the driver is
+pure Python stdlib, but a real cycle shells out to a few host tools. `make install-check` (or
+`pdca doctor` once installed) reports the harness-universal tools and the configured leaf CLIs
+and prints the exact fix for anything missing. (Your project **gate toolchain** is only checked
+if you declare it — see the last bullet.)
 
 **To render the template**
 - **Python ≥ 3.11** — the driver parses config with stdlib `tomllib` (3.11+).

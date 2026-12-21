@@ -36,6 +36,9 @@ instance; this one governs work on the template itself.)
   body that explains the why.
 - Keep the offline suite green:
   `cd template && PYTHONPATH=src python3 -m unittest discover -s tests`.
+  Without `bashwalker` the STOP guard's allow cells skip, so run the suite with the
+  instance's `.venv/bin/python3` after `make install` (or with `bashwalker==0.2.1`
+  installed) to run them all.
 - **No private context.** What you write here (code, comments, docs, commit messages,
   issues and PR text) is read by everyone who can read this repository. Write from the
   repository itself, from public sources, and from what you work out from them: new

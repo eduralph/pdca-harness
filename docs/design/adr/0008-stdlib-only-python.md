@@ -1,7 +1,8 @@
 ---
 created: 15.10.2026
 type: adr
-status: Accepted
+status: Superseded
+superseded-by: 0024
 decided: 2026-06-04
 tags:
   - adr

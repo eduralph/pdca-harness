@@ -61,7 +61,7 @@ frontmatter, and both sides of every supersession agree. Run
 | [0005](0005-decorrelated-reviewer.md) | The reviewer is a different vendor from the builder and never sees `build-notes.md` | 2026-06-04 | Accepted |
 | [0006](0006-red-green-is-the-blocking-evidence.md) | Red-before / green-after is the only evidence allowed to block a sign-off | 2026-06-05 | Accepted |
 | [0007](0007-copier-template-distribution.md) | Distribution is a Copier template; instances concretize and update | 2026-06-04 | Accepted |
-| [0008](0008-stdlib-only-python.md) | The driver is pure stdlib, Python ≥ 3.11 | 2026-06-04 | Accepted |
+| [0008](0008-stdlib-only-python.md) | The driver is pure stdlib, Python ≥ 3.11 | 2026-06-04 | Superseded by 0024 |
 | 0009 | The bundle document format is a versioned spec; Markdown is rendered from typed records | step 1 | Planned ([#712](https://github.com/eduralph/pdca-harness/issues/712)) |
 | 0010 | Leaves run behind a `LeafRunner` protocol; budgets and token telemetry live in the runner | step 2 | Planned ([#711](https://github.com/eduralph/pdca-harness/issues/711)) |
 | 0011 | A role is data: prompt, input manifest, output schema, stub | step 3 | Planned ([#716](https://github.com/eduralph/pdca-harness/issues/716)) |
@@ -77,3 +77,4 @@ frontmatter, and both sides of every supersession agree. Run
 | [0021](0021-bug-track-runner.md) | Bug-track jobs run in containers on one disposable runner per batch; the driver runs in an operator's container and holds no leaf credential | — | Proposed |
 | [0022](0022-flight-claims.md) | A bundle in flight is claimed by a leased ref in the instance repository; its progress is read from that claim | — | Proposed |
 | [0023](0023-pinned-base-per-bundle.md) | The base is a pinned commit per bundle; the current main is met only at publish and fold, by merge | — | Proposed |
+| [0024](0024-one-pinned-shell-reader.md) | The driver stays stdlib-only, with one exactly pinned exception: bashwalker, the STOP guard's shell reader | 2026-11-14 | Accepted |

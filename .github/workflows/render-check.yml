@@ -37,8 +37,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install copier
-        run: pip install copier
+      # bashwalker beside copier: the rendered instance's STOP guard needs its parser
+      # (ADR-0024), so the generated slice runs the guard cells that skip without it. The
+      # pin must equal template/pyproject.toml.jinja's (tests/test_workflows.py).
+      - name: Install copier and the STOP guard's parser
+        run: pip install copier bashwalker==0.2.1
 
       # Run through tests/run_root_suite.py, not `python -m unittest`, for both steps: these
       # cases skip themselves when copier is not importable by the interpreter running them,
