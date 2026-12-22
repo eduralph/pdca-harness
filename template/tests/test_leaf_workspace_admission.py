@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import importlib.util
 import io
 import itertools
 import json
@@ -69,6 +70,14 @@ from unittest import mock
 
 from pdca_harness import handoff, leaves, publish, sweep, worktree
 from pdca_harness.config import Config, LeafConfig
+
+# Without its parser, bashwalker, the guard blocks every `gh` command (issue #957), so a cell
+# that needs one allowed skips, naming it, under a Python that cannot import it.
+_SPEC = importlib.util.spec_from_file_location(
+    "guard_parser_cells", Path(__file__).with_name("test_guard_parser.py"))
+_guard_parser = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_guard_parser)
+require_bashwalker = _guard_parser.require_bashwalker
 
 # An interactive leaf on a family that HAS a grounding mechanism, and one that has none
 # (an empty family resolves to the `generic` profile, whose grounding_flag is "" —
@@ -1190,6 +1199,10 @@ class PublisherLeafEnvironment(unittest.TestCase):
         no_env_token = dict.fromkeys(k for k in _FORGE_ENV if k.startswith(("GH_", "GITHUB_")))
         for family in ("claude", "codex"):
             with self.subTest(family=family):
+                if family == "codex":
+                    # codex's gh goes through the guard's shim, which blocks it unread
+                    # without the guard's parser: this subtest would pass with gh never run.
+                    require_bashwalker(self)
                 rec, parent, _ = self._real_publish(
                     family, environ={**no_env_token, "GH_CONFIG_DIR": str(config),
                                      "DBUS_SESSION_BUS_ADDRESS": dead_bus, "PROBE_GH": "1"})
@@ -1216,6 +1229,9 @@ class PublisherLeafEnvironment(unittest.TestCase):
         no_env_token = dict.fromkeys(k for k in _FORGE_ENV if k.startswith(("GH_", "GITHUB_")))
         for family in ("claude", "codex"):
             with self.subTest(family=family):
+                if family == "codex":
+                    # As above: blocked by the shim, gh would never reach the bus.
+                    require_bashwalker(self)
                 before = bus.connections
                 rec, parent, _ = self._real_publish(
                     family, environ={**no_env_token, "GH_CONFIG_DIR": str(operator_config),

@@ -100,6 +100,20 @@ class Workflows(unittest.TestCase):
                                      f"template/.github/workflows pins {action} differently "
                                      "from .github/workflows")
 
+    def test_render_check_installs_the_templates_bashwalker_pin(self) -> None:
+        """render-check runs the rendered instance's suite, whose STOP guard cells need the
+        guard's parser (ADR-0024): it installs exactly the version every instance gets."""
+        template = (REPO / "template" / "pyproject.toml.jinja").read_text(encoding="utf-8")
+        pinned = re.findall(r'"(bashwalker\b[^"]*)"', template)
+        self.assertEqual(len(pinned), 1, "template/pyproject.toml.jinja does not pin bashwalker "
+                                         "exactly once")
+        workflow = REPO / ".github" / "workflows" / "render-check.yml"
+        installed = [word for line in workflow.read_text(encoding="utf-8").splitlines()
+                     if re.search(r"\bpip install\b", line)
+                     for word in line.split() if word.startswith("bashwalker")]
+        self.assertEqual(installed, pinned,
+                         "render-check.yml installs a bashwalker other than the template's pin")
+
 
 if __name__ == "__main__":
     unittest.main()

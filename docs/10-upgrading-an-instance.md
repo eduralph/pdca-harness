@@ -89,6 +89,12 @@ a branch switch or `copier update` under a live `pdca flow` rewrites
 `src/pdca_harness/*.py` beneath a running interpreter, and any subprocess it
 spawns afterward runs mixed-version code.
 
+Step 4's `make install` provisions only the upgrade worktree's `.venv`, so after step 5's
+pull run `make install` in the live checkout too: the STOP guard requires `bashwalker`, the
+one package the harness pins (ADR-0024), from the environment of the checkout that runs the
+cycle, and until it is installed there the guard blocks every `gh` call of the builder and
+the publisher.
+
 Releases are tags of the form `vX.Y.0`, one minor per release, each annotated
 with its notes; the next version's work is the one open milestone on the
 template repo. Bug fixes for the latest release are patch tags, `vX.Y.Z`.
