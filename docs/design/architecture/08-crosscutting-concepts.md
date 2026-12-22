@@ -97,10 +97,53 @@ reviewer configured on the builder's vendor (#710).
 
 No leaf marks a PR ready, merges it or approves it; those are the human's. The rule binds
 every leaf. Two safeguards back it for the builder and the publisher: the `builder_guard`
-PreToolUse hook for a claude one, a `gh` shim on `PATH` for any other. They block the
-`gh pr ready` and `gh pr merge` command paths; they are not an authorization boundary, and
-the shim is skipped when the hook file or `gh` is not found. The other leaves run under the
-written rule and the human at the keyboard. Since 0.60 nothing
+PreToolUse hook for a claude one, a `gh` shim on `PATH` for any other. Both hold `gh` (by any
+path, in any case, `gh.exe` too) to the hook's one allow-list (#898) and block every other
+`gh` call:
+
+- reads, with any literal flags: `gh pr view|list|checks|diff|status`,
+  `gh issue view|list|status`, `gh repo view`, `gh run view|list|watch`, `gh search`,
+  `gh release view|list`, `gh label list`, `gh help`, `gh api` with GET and no field, `--input`
+  or `--verbose` flag, and `gh auth status` without its token flags;
+- `gh pr comment` and `gh issue comment`, with `--body`, `--body-file` and `--repo` only;
+- `gh pr create --draft`, with the flags `gh help pr create` shows except `--web`, `--editor`,
+  `--recover` and `--help`.
+
+An expansion is allowed only in the `--title` or `--body` value of the last two, when the whole
+value is one double-quoted string with no expansion but `$NAME`, `${NAME}`, `$(…)` and
+backticks. The hook reads the line through bashwalker (ADR-0024) and judges every command in
+it, the code of `sh -c`, `eval` and `trap` included. A line that names `gh` and that it cannot
+read is blocked: one over 8 KiB, an unknown option of a wrapper or a shell, code made at run
+time, any `alias`. The shim passes the words as `gh` gets them to the hook's `--argv` mode and
+runs `gh` only on its allow answer; it is skipped when the hook file or `gh` is not found.
+`git` is not judged: keeping a push off a protected branch is the host's job.
+
+The two are a backstop against a confused model, not an authorization boundary. What they do
+not see or judge:
+
+- by the hook, `gh` started through `find -exec`, `xargs`, `flock -c`, `env -S`, `source`,
+  `mapfile -C`, `complete -C` or `bind -x`, by a shell that reads stdin or a script file, by a
+  function or alias of an earlier call, by a script or any other program that runs its
+  arguments (`python -c`, `sudo`, `watch`, …), by a command word made at run time on a line
+  that does not name `gh`, or through a link to it by another name;
+- by the hook, `gh` spelled otherwise (`GH`, or with a backslash or quotes inside it) on a line
+  it cannot read, as when a variable hides it, or run with no parser in reach: a line names `gh`
+  when it holds the plain lower-case word;
+- by the shim, a `gh` run past its `PATH` entry: an absolute path, `command -p gh`,
+  `env -i gh`, `PATH=… gh`;
+- environment variables that change what an allowed call does: `GH_DEBUG`, `GH_BROWSER`,
+  `GH_EDITOR`, `EDITOR`, `GH_PAGER` (#1246);
+- what an allowed call sets off: a comment reaches a host that merges on a comment command,
+  and `gh api` GET reads whatever the token can;
+- a native crash while the launching Python itself imports bashwalker (#1244).
+
+The other way, the hook blocks a harmless `gh` line that bashwalker does not trust: one whose
+quoted text has a `[` before a backtick or `$(`, as a Markdown checklist that quotes code does,
+one continued with a backslash, one on which `gh` follows `source`, `eval` or `trap`, or one
+with arithmetic such as `((i++))`. Run `gh` by itself, on one line, and give such text with
+`--body-file`.
+
+The other leaves run under the written rule and the human at the keyboard. Since 0.60 nothing
 a claude builder loads can switch the hook off ([§8.10](#810-security)). That holds for an
 instance rendered with the guard, the default; one rendered with `ship_merge_guard = false` ships no hook and relies on
 the host's own governance. A builder may still push a feature branch and

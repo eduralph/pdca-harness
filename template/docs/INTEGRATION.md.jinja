@@ -67,14 +67,24 @@ test, not the full suite.
   `AGENTS.md` now carries general codex **project context** (STOP discipline, boundaries),
   not the reviewer role.
 - **Builder family:** {{ builder_family }} — canonical role body `agents/builder.md`; the
-  Claude wrapper `.claude/agents/builder.md` (with the ready-mark block enforced by the
-  `.claude/hooks/builder_guard.py` PreToolUse hook) is materialized only when the builder
+  Claude wrapper `.claude/agents/builder.md` (with the STOP discipline's `gh` allow-list —
+  reads; comments with `--body`, `--body-file` and `--repo` only; a draft PR — enforced by
+  the `.claude/hooks/builder_guard.py` PreToolUse hook) is materialized only when the builder
   family is claude. A codex builder runs `codex exec --sandbox workspace-write`, confined to
-  the worktree cwd.
+  the worktree cwd. The hook does not judge `git` (protected branches are the host's job) and
+  is a backstop with stated limits: it does not see a `gh` that another program or a script
+  starts (`xargs`, `find -exec`, `python -c`, …), a comment reaches a host that merges on a
+  comment command, `gh api` GET reads whatever the token can, and environment variables such
+  as `GH_DEBUG` or `GH_PAGER` are not judged.
 - **Interactive family:** {{ interactive_family }} — the human-in-the-loop leaves (Plan,
   Sign-off, Publish, Act) run a seeded `claude --agent <name>` REPL or a `codex` TUI, chosen
   by `interactive_family`. A codex publisher gets the same `gh` STOP-shim the builder does
-  (it has no PreToolUse hook), so it can't `gh pr ready`/`merge`.
+  (it has no PreToolUse hook), so its `gh` calls are held to the same allow-list: reads,
+  comments and a draft PR, never `gh pr ready`/`merge`. `git` is not judged: protected
+  branches are the host's job. Stated limits: the shim misses a `gh` run past its `PATH`
+  entry (an absolute path, `env -i gh`, …), a comment reaches a host that merges on a
+  comment command, `gh api` GET reads whatever the token can, and environment variables
+  such as `GH_DEBUG` or `GH_PAGER` are not judged.
 - **Role prompts (vendor-neutral source):** each leaf's instructions live once in
   `agents/<name>.md`. Claude leaves also get `.claude/agents/<name>.md` (frontmatter wrapper
   that includes that body, so `--agent` resolves); non-Claude (inline) leaves read the
@@ -83,7 +93,13 @@ test, not the full suite.
   role-prompt injection, STOP-guard mechanism) is data in `pdca_harness.families`,
   overridable via `pdca.toml [families.<name>]` — swapping or adding a vendor is a
   config edit, not a driver change. A non-claude builder gets the STOP discipline
-  from the driver's `gh` PATH shim (same `builder_guard.py` rules as the claude hook).
+  from the driver's `gh` PATH shim: it asks `builder_guard.py --argv` with the words
+  `gh` gets, so the claude hook's `gh` allow-list holds (reads, comments, a draft PR), and
+  runs `gh` only on the hook's allow answer. `git` is not judged: protected branches are
+  the host's job. Stated limits: the shim misses a `gh` run past its `PATH` entry (an
+  absolute path, `command -p gh`, `env -i gh`, `PATH=… gh`), a comment reaches a host
+  that merges on a comment command, `gh api` GET reads whatever the token can, and
+  environment variables such as `GH_DEBUG` or `GH_PAGER` are not judged.
 - **Project-defined human-only items** (reviewer emits NEEDS-HUMAN by design): TODO
   enumerate them so the model knows when to defer and the human what to expect.
 
@@ -124,7 +140,7 @@ List every project-specific script the cycle invokes (role → path + invocation
 | Act tooling (L4) | `src/pdca_harness/act.py` | `{{ cli_name }} act index`, `{{ cli_name }} act log --date <d>` | [built] |
 | Gates (single-sourced) | `pdca.toml` `[[gates.checks]]` | `{{ cli_name }} gates [<id>] [--working-tree]` | [built — stub fallback; fill checks] |
 | Reviewer role prompt | `agents/reviewer.md` (canonical body; inlined for codex, `.claude/agents/reviewer.md` is the Claude packaging) | (model leaf) | [built — contract; wire command mode] |
-| Builder role prompt | `agents/builder.md` (canonical body); `.claude/agents/builder.md` (Claude wrapper) + `.claude/hooks/builder_guard.py` | (model leaf) | [built — ready-mark blocked] |
+| Builder role prompt | `agents/builder.md` (canonical body); `.claude/agents/builder.md` (Claude wrapper) + `.claude/hooks/builder_guard.py` | (model leaf) | [built — `gh` allow-list enforced: reads, comments, a draft PR; `git` not judged (the host's protected branches); limits: a `gh` that another program or a script starts or that runs past the shim's `PATH` entry, comment-command merges, `gh api` GET reads, environment variables such as `GH_DEBUG` or `GH_PAGER`] |
 
 ## 10. Maintainer and governance
 - **Who reviews:** {{ author_name or "TODO" }}
@@ -140,7 +156,7 @@ the harness onto what your host already enforces:
 | Host gate (governance layer) | PDCA equivalent (supplement) | How they compose |
 |---|---|---|
 | require-linked-issue on PRs | `[tracker].issue_trailer` (`Fixes #{id}`) in the publish commit/PR | The trailer satisfies the host's linked-issue rule; `init from brief` maps onto an issue that already passes it. |
-| DCO / append-only-doc / ready-mark policy | builder/publisher STOP-discipline (`builder_guard.py` PreToolUse hook) | The hook is a *backstop* that blocks `gh pr ready` / `gh pr merge` for the leaves; your host policy is the authority. |
+| DCO / append-only-doc / ready-mark policy | builder/publisher STOP-discipline (`builder_guard.py` PreToolUse hook) | The hook is a *backstop*, not an authorization boundary: it holds the leaves' `gh` calls to an allow-list (reads; comments with `--body`, `--body-file` and `--repo` only; a draft PR; no ready-mark, no merge). It does not judge `git`: keeping pushes off protected branches is your host's job. Stated limits: it does not see a `gh` that another program or a script starts (`xargs`, `find -exec`, `python -c`, a function or alias of an earlier call), the `gh` shim of a non-claude leaf misses one run past its `PATH` entry (an absolute path, `command -p gh`, `env -i gh`, `PATH=… gh`), a comment reaches a host that merges on a comment command, `gh api` GET reads whatever the token can, and environment variables such as `GH_DEBUG` or `GH_PAGER` are not judged. Your host policy is the authority. |
 | Your own CI (`cargo xtask ci`, etc.) | `{{ cli_name }} gates --working-tree` merge re-gate workflow | Delegate gates to your runner (§4) so both run the *same* checks — no second definition. |
 
 If the host already provides one of these, omit the shipped equivalent at render time:

@@ -41,7 +41,19 @@ optional Act; `--no-publish` stops at COMPLETE.
   (useful for CI). You MUST NOT mark a PR ready or merge it — that is the human's
   sign-off step. This is enforced mechanically: the `builder` subagent
   (`.claude/agents/builder.md`) runs a PreToolUse hook
-  (`.claude/hooks/builder_guard.py`) that blocks `gh pr ready` / `gh pr merge`.
+  (`.claude/hooks/builder_guard.py`) that holds its `gh` calls to an allow-list (reads;
+  `gh pr comment` / `gh issue comment` with `--body`, `--body-file` and `--repo` only;
+  `gh pr create --draft` without `--web`, `--editor` or `--recover`) and blocks the rest,
+  `gh pr ready` / `gh pr merge` included. Run `gh` by itself, not after `source` and not
+  continued with a backslash. An expansion may stand only in a `--title` or `--body` value
+  that is one double-quoted string; a PR body that holds brackets and backticks goes in a
+  file passed with `--body-file`. `git` is not judged: protected branches are the host's
+  job. The hook is a backstop with stated limits, and the rule binds you all the same: it
+  does not see a `gh` that another program or a script starts (`xargs`, `find -exec`,
+  `python -c`, …), the `gh` shim of a non-claude leaf misses one run past its `PATH` entry
+  (an absolute path, `env -i gh`, …), a comment still reaches a host that merges on a
+  comment command, `gh api` GET reads whatever the token can, and environment variables
+  such as `GH_DEBUG` or `GH_PAGER` are not judged.
 
 ## What a leaf may write down
 

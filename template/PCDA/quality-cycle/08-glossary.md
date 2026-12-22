@@ -358,8 +358,16 @@ status: active
 - **Ready-mark** — the explicit "this is ready to merge" transition; the one action reserved
   for the human at sign-off.
 - **builder_guard** — the per-subagent PreToolUse hook (`.claude/hooks/builder_guard.py`)
-  that mechanically blocks `gh pr ready` / `gh pr merge` for the builder (and publisher),
-  not a global deny.
+  that mechanically holds the builder's (and publisher's) `gh` calls to an allow-list —
+  reads, `gh pr comment` / `gh issue comment` (`--body`, `--body-file` and `--repo` only),
+  `gh pr create --draft` (without `--web`, `--editor` or `--recover`) — so `gh pr ready`,
+  `gh pr merge` and every other `gh` call are blocked; not a global deny. Its `--argv` mode
+  backs the `gh` PATH shim of a non-claude leaf. It does not judge `git` (protected
+  branches are the host's job). The hook does not see a `gh` started by `xargs`,
+  `find -exec` or a script; the shim sees those, but not a `gh` run past its `PATH` entry
+  (by absolute path, say). Under both, a comment reaches a host that merges on a comment
+  command, `gh api` GET reads whatever the token can, and environment variables such as
+  `GH_DEBUG` or `GH_PAGER` are not judged.
 - **Seeded policy** — the sandbox settings the driver writes for a Claude leaf before every
   launch: sandbox on and failing closed, the credential locations it names denied to sandboxed
   commands. A leaf whose policy cannot be built or written does not start. For the builder

@@ -78,9 +78,16 @@ it there, not by editing this file (so `copier update` keeps the rules current).
   `merge_requires = "required"` skips all of this but the target-base check, and trusts
   the host's branch protection, stale base included. A fork keeps the default
   `wave_mode = "stack"`, where nothing is ever readied or merged for you.
-- No push / PR-open / ready-mark happens without explicit instruction. This is
+- No push / PR-open / ready-mark happens without explicit instruction. For `gh` this is
   **mechanically enforced** by the builder/publisher PreToolUse hook (`builder_guard.py`),
-  not left to prompt discipline.
+  not left to prompt discipline: it holds their `gh` calls to an allow-list (reads;
+  comments with `--body`, `--body-file` and `--repo` only; a draft PR). It does not judge
+  `git`, so a push to a protected branch is the host's to refuse. It is a backstop with
+  stated limits: it does not see a `gh` that another program or a script starts (`xargs`,
+  `find -exec`, `python -c`, …), the `gh` shim of a non-claude leaf misses one run past its
+  `PATH` entry (an absolute path, `env -i gh`, …), a comment reaches a host that merges on a
+  comment command, `gh api` GET reads whatever the token can, and environment variables such
+  as `GH_DEBUG` or `GH_PAGER` are not judged.
 - If a brief seems to require marking a PR ready, that is a brief defect — surface it
   and stop; do not work around the block.
 

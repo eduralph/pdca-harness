@@ -5,7 +5,8 @@ pinned shell reader ADR-0024 adds, and no failure inside it may turn into an all
 Code reads every PreToolUse exit other than 2 as "go ahead". The cells hold it to that:
 
 * **Unchanged verdicts** (criterion 2). With the parser loaded, the exit code and stderr of
-  every command in :data:`UNCHANGED` are main's, in ``--command`` mode and in JSON mode,
+  every command in :data:`UNCHANGED` are main's (but for the three rows the #898 allow-list
+  corrects), in ``--command`` mode and in JSON mode,
   judged by the launching Python or by a re-run; and the re-run judges the command the
   parent read, however the parent decoded it (:class:`SameCommandThroughTheReRun`).
 * **No parser in reach** (criterion 3). A command whose text names ``gh`` is blocked, with
@@ -73,8 +74,16 @@ BLOCK = ("Blocked by the builder STOP discipline: the Do beat must not mark a PR
          "sign-off (docs 03 §Do).\n")
 SUBST = ("Blocked by the builder STOP discipline: `gh pr` with command substitution cannot be "
          "statically verified — write the gh arguments literally.\n")
+#: #898's block text for a line that names gh and that bashwalker does not trust.
+UNTRUSTED = ("Blocked by the builder STOP discipline: this line names gh, and the guard's parser "
+             "does not trust its reading of it (quoted text holding a subscript with a "
+             "substitution bash may evaluate). Run gh as a plain command; text that holds "
+             "brackets and backticks or $(…), such as a Markdown body, goes in a file passed "
+             "with --body-file.\n")
 
-#: (command, exit code, stderr) as main's hook gives them (recorded 2026-12-20 on b968224).
+#: (command, exit code, stderr) as main's hook gives them (recorded 2026-12-20 on b968224),
+#: but for the three rows marked #898, which #898's allow-list, reading the line through
+#: bashwalker, judges otherwise.
 UNCHANGED = (
     ("gh pr merge 5", 2, BLOCK),
     ("gh pr ready 5", 2, BLOCK),
@@ -82,13 +91,13 @@ UNCHANGED = (
     ("timeout 30 gh pr merge 123", 2, BLOCK),
     ("git push origin feat && gh pr ready 123", 2, BLOCK),
     ("gh pr view $(echo 5)", 2, SUBST),
-    ("gh pr comment 5 --body 'x; gh pr merge 5'", 2, BLOCK),   # today's false block, kept
+    ("gh pr comment 5 --body 'x; gh pr merge 5'", 0, ""),      # #898: main's false block
     ("bash -c 'cd x && gh pr merge 5'", 2, BLOCK),
-    ("gh pr create --draft --body 'see [x](`y`)'", 2, SUBST),
+    ("gh pr create --draft --body 'see [x](`y`)'", 2, UNTRUSTED),   # #898: not trusted
     ("gh pr view 5", 0, ""),
     ("gh pr create --draft --fill", 0, ""),
     ("gh issue list", 0, ""),
-    ("FOO=1 gh pr merge 5", 0, ""),                             # today's false allow (#898)
+    ("FOO=1 gh pr merge 5", 2, BLOCK),                          # #898: main's false allow
     ("ls -la", 0, ""),
     ("git status", 0, ""),
     ("git checkout gh-pages", 0, ""),

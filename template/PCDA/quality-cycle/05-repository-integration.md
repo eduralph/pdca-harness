@@ -232,7 +232,7 @@ The testbed's integration lived across `CLAUDE.md`, `agent-work/`, and
 | Pre-commit hooks (forks) | `agent-work/dev-tooling/pre-commit/` | Installed via `install.sh` into the forks; per-repo configs. | **[built]** |
 | Driver (state machine + leaf invocations) | `src/pdca_harness/` | `pdca run` / `flow` / `gates` / `queue` / `act index`. The [03 - Cycle Automation](03-cycle-automation.md) §Driver skeleton, now shipped. | **[built]** |
 | Reviewer subagent config | `.claude/agents/reviewer.md` (+ `AGENTS.md` for cross-vendor Codex) | execute-only scope; build-notes withheld via sandbox. | **[built]** |
-| Builder subagent config | `.claude/agents/builder.md` | builder subagent scope + the `builder_guard.py` ready-mark hook ([03 - Cycle Automation](03-cycle-automation.md) §Do). | **[built]** |
+| Builder subagent config | `.claude/agents/builder.md` | builder subagent scope + the `builder_guard.py` STOP hook, which holds `gh` to an allow-list (reads; comments with `--body`, `--body-file` and `--repo` only; a draft PR) and does not judge `git`, protected branches being the host's job ([03 - Cycle Automation](03-cycle-automation.md) §Do). A backstop with stated limits: it does not see a `gh` that another program or a script starts, a comment reaches a host that merges on a comment command, `gh api` GET reads whatever the token can, and environment variables such as `GH_DEBUG` or `GH_PAGER` are not judged. | **[built]** |
 
 The honest read of this table: the driver and the leaf subagents now ship with the
 harness (`[built]`); the integration's Family-B analyzer plumbing is mature; the

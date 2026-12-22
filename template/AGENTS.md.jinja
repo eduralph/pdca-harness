@@ -12,8 +12,18 @@ there. `agents/<name>.md` is the canonical, vendor-neutral source of truth for e
 You may open a **draft** PR and `git push`, but you MUST NOT mark a PR ready, merge it, or
 approve it — `gh pr ready`, `gh pr merge`, and `gh pr review --approve` are the human's
 Check sign-off, not the model's. This is enforced mechanically too: the driver puts a
-guarded `gh` shim first on `PATH` that refuses those calls (single-sourced from
-`.claude/hooks/builder_guard.py`).
+guarded `gh` shim first on `PATH` (single-sourced from `.claude/hooks/builder_guard.py`)
+that runs only the `gh` calls on its allow-list — reads (`view`, `list`, `status`,
+`checks`, `diff`, `gh api` GET, `gh auth status` without `-t`, `gh search`, `gh help`),
+`gh pr comment` and `gh issue comment` with `--body`, `--body-file` and `--repo` only, and
+`gh pr create --draft` without `--web`, `--editor` or `--recover` — and refuses every other
+one. `git` is not judged: what a push may reach is the host's to enforce, through its
+protected branches. The guard is a backstop with stated limits, and the rule binds you
+where it does not reach: the shim misses a `gh` run past its `PATH` entry (an absolute
+path, `command -p gh`, `env -i gh`, `PATH=… gh`), the claude hook a `gh` that another
+program or a script starts (`xargs`, `find -exec`, `python -c`, …); a comment still
+reaches a host that merges on a comment command, `gh api` GET reads whatever the token
+can, and environment variables such as `GH_DEBUG` or `GH_PAGER` are not judged.
 
 ## Boundaries
 
