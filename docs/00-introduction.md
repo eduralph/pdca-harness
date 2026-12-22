@@ -129,7 +129,7 @@ project-specific parts are yours.
 | **File-derived state machine** | A bundle's state is *computed from which files exist* — no DB, fully resumable | [02](02-rehearse-offline.md) |
 | **Offline rehearsal** | `pdca flow <id> --rehearse` drives the whole flow with stubs — instant, free | [02](02-rehearse-offline.md) |
 | **The brief** | A parsed, field-structured spec every later beat consumes | [03](03-plan.md) |
-| **Headless, confined builder** | The Do leaf edits one tree, sandboxed by default, and writes its patch to a staging directory the driver copies from; it can never mark a PR ready or merge it — STOP discipline by capability | [04](04-do.md) |
+| **Headless, confined builder** | The Do leaf edits one tree, sandboxed by default, and writes its patch to a staging directory the driver copies from; it may not mark a PR ready or merge it, and the STOP guard holds its `gh` calls to an allow-list, with [stated limits](design/architecture/08-crosscutting-concepts.md#86-stop-discipline) | [04](04-do.md) |
 | **Deterministic gates** | Your check commands, each tagged gating (blocks) or advisory (informs); baseline-diffed | [05](05-check.md) |
 | **Decorrelated reviewer** | An advisory second-opinion leaf that never sees the builder's notes (ideally a different model family) | [05](05-check.md) |
 | **The assembled SUMMARY** | brief + gates + review folded into one 10-section verdict, with a §6 NEEDS-HUMAN checklist | [05](05-check.md) |

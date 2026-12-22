@@ -156,10 +156,18 @@ PCDA/               the generic model (reference docs)
 - **Iteration is built in.** `iterate-do` rebuilds against the same brief;
   `iterate-plan` re-opens Plan. The flow loops until `COMPLETE` (bounded).
 - **Nothing is merged for you.** Publish pushes a branch and opens a *draft* PR; marking
-  it ready and merging it stay yours. The builder may open a *draft* PR for CI but can
-  never mark it ready/merge — enforced by `.claude/hooks/builder_guard.py`. The one
+  it ready and merging it stay yours. The builder may open a *draft* PR for CI but may
+  not mark it ready or merge it — `.claude/hooks/builder_guard.py` holds its `gh` calls
+  to an allow-list (reads; comments with `--body`, `--body-file` and `--repo` only; a draft
+  PR). It does not judge `git`: your host's branch protection keeps pushes off protected
+  branches. The one
   exception is `[driver].wave_mode = "merge"`, which merges the PRs of a batch's earlier
-  waves so the next wave builds on them.
+  waves so the next wave builds on them. The guard is a backstop with stated limits: it
+  does not see a `gh` that another program or a script starts (`xargs`, `find -exec`,
+  `python -c`, …), the `gh` shim of a non-claude leaf misses one run past its `PATH`
+  entry (an absolute path, `env -i gh`, …), a comment reaches a host that merges on a
+  comment command, `gh api` GET reads whatever the token can, and environment variables
+  such as `GH_DEBUG` or `GH_PAGER` are not judged.
 - **A batch runs in dependency waves.** Briefs declare `Depends on` / `Conflicts with`;
   `[driver].wave_mode` (`stack`, `merge` or `none`) says how one wave's accepted work
   reaches the next. A bundle the run cannot carry forward is held and named, the rest

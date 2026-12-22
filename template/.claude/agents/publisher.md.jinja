@@ -15,8 +15,15 @@ hooks:
       hooks:
         - type: command
           # Defense in depth: the publisher writes files, the driver pushes — but
-          # block `gh pr ready` / `gh pr merge` here too. Rooted at the project dir
-          # (the leaf's Bash cwd is the project root).
+          # hold its `gh` calls to the guard's allow-list here too (reads; comments with
+          # --body, --body-file and --repo only; a draft PR), so `gh pr ready` /
+          # `gh pr merge` are blocked. `git` is not judged: protected branches are the
+          # host's job. A backstop with stated limits (the hook's docstring lists them):
+          # it does not see a `gh` that another program or a script starts, a comment
+          # reaches a host that merges on a comment command, `gh api` GET reads whatever
+          # the token can, and environment variables such as GH_DEBUG or GH_PAGER are not
+          # judged.
+          # Rooted at the project dir (the leaf's Bash cwd is the project root).
           command: python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py"
 {% endif %}
 ---

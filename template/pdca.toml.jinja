@@ -775,7 +775,13 @@ argv = []
 {% endif %}
 # Publisher — Check's closing step: writes commit-msg.txt + pr-description.md (the
 # git/draft-PR mechanics are deterministic code in pdca_harness.publish). A non-claude
-# publisher gets the driver's `gh` STOP-shim (guard.py) since it has no PreToolUse hook.
+# publisher gets the driver's `gh` STOP-shim (guard.py) since it has no PreToolUse hook:
+# the shim asks builder_guard.py --argv with the words gh gets (its `gh` allow-list:
+# reads; comments with --body, --body-file and --repo only; a draft PR). `git` is not
+# judged: protected branches are the host's job. Stated limits: the shim misses a `gh` run
+# past its PATH entry (an absolute path, `env -i gh`, …), a comment reaches a host that
+# merges on a comment command, `gh api` GET reads whatever the token can, and environment
+# variables such as GH_DEBUG or GH_PAGER are not judged (#1246).
 [leaves.publisher]
 mode = "{{ leaves_mode }}"
 family = "{{ interactive_family }}"
@@ -796,7 +802,13 @@ argv = []
 # its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
 # other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
 # and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
-# the same builder_guard.py rules as claude's PreToolUse hook, vendor-neutrally.
+# the same builder_guard.py `gh` allow-list as claude's PreToolUse hook (reads; comments
+# with --body, --body-file and --repo only; a draft PR), asked through its --argv mode with
+# the words gh gets, vendor-neutrally. `git` is not judged: protected branches are the
+# host's job. Stated limits: the shim misses a `gh` run past its PATH entry (an absolute
+# path, `command -p gh`, `env -i gh`, `PATH=… gh`), a comment reaches a host that merges on
+# a comment command, `gh api` GET reads whatever the token can, and environment variables
+# such as GH_DEBUG or GH_PAGER are not judged (#1246).
 # A Check leaf the harness confines (docs 05, "The leaf sandbox") ignores these tables.
 # Override or extend per instance; adding a vendor is config, not a driver change:
 # [families.mycli]
