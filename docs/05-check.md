@@ -1101,10 +1101,13 @@ leaf no longer reads your user settings:
   `sandbox.credentials.envVars` entries with `mode: "deny"`. An `allowRead`
   of yours is carried only when it lies inside one of your own denies and,
   with `..` folded and symlinks resolved, reaches nothing the harness
-  denies: `~/src/../.ssh` is dropped, as is `~/keys/pub` when `~/keys` links
-  to `~/.ssh`, and any entry through a link that cannot be followed. Entries
-  are read as written, spaces included, and a dropped one is named on
-  stderr. Nothing else is carried.
+  denies, in `denyRead` or by a `Read(...)` rule: `~/src/../.ssh` is
+  dropped, as is `~/keys/pub` when `~/keys` links to `~/.ssh`, `/proc/self`
+  (the harness denies `/proc` by a rule alone), and any entry through a link
+  that cannot be followed. A rule also counts where its path resolves to,
+  since Claude Code applies it there too. Entries are read as written,
+  spaces included, and a dropped one is named on stderr. Nothing else is
+  carried.
 
 **Write and network confinement now apply.** A reviewer that ran with no
 sandbox now gets its write and network confinement, so a red→green that

@@ -765,8 +765,9 @@ def _operator_denies(homes: list[Path], harness: list[str]) -> tuple[list[str], 
     An ``allowRead`` gives reading back inside a denied region, so one is carried only when it
     is no pattern, lies under a ``denyRead`` of the same file with ``..`` folded, and in each
     spelling (:func:`_allow_spellings`) every link resolves and it meets nothing the harness
-    denies (``harness``). A NUL entry is dropped too; each drop is named on stderr.
-    Best-effort: a file it cannot read costs these extras, never the harness's policy."""
+    denies (``harness``, from :func:`_harness_read_denies`). A NUL entry is dropped too; each
+    drop is named on stderr. Best-effort: a file it cannot read costs these extras, never the
+    harness's policy."""
     paths: list[str] = []
     rules: list[str] = []
     allows: list[str] = []
@@ -839,12 +840,51 @@ def _operator_denies(homes: list[Path], harness: list[str]) -> tuple[list[str], 
     return paths, rules, allows, names
 
 
+def _harness_read_denies(policy: dict) -> list[str]:
+    """Every path the harness denies reading in ``policy``, by either channel it writes
+    (:func:`_deny_credentials`), each as it goes into a rule: what an operator's ``allowRead``
+    must not meet (:func:`_meets`). That is the sandbox's ``denyRead`` and what each
+    ``Read(...)`` rule in ``permissions.deny`` stands for. ``/proc`` is denied by such a rule
+    alone (:data:`_PROC_READ_DENY`).
+
+    A rule stands for its path up to the first component with a wildcard other than ``?``:
+    ``/abs`` for ``Read(//abs/**)``, ``Read(//abs)`` and ``Read(//abs/*/*.jsonl)`` alike. It
+    stands for that path's physical twin too, as Claude Code applies it there as well
+    (:func:`_physical_twin`): a profile linked into ``~/.claude/profiles`` from another disk,
+    beside the active one, is denied where it lies by nothing else. What a ``Read`` rule of any
+    other shape denies cannot be told, so it stands for ``/``, which meets every path. Another
+    tool's rule (``Edit(...)``, ``Bash(...)``) denies no reading and is not compared.
+
+    A rule's path at or under a ``denyRead`` entry is left out: what meets it meets the entry.
+    Nearly every one is, and a config dir has one for each past session, thousands on some hosts.
+    """
+    deny_read = policy["sandbox"]["filesystem"]["denyRead"]
+    found: list[str] = []
+    for rule in policy["permissions"]["deny"]:
+        if rule.partition("(")[0].strip() != "Read":
+            continue
+        if not (rule.startswith("Read(//") and rule.endswith(")")):
+            found.append("/")
+            continue
+        # Sliced, not matched by a regex: a path may hold a line break, where `.` stops.
+        parts = rule[len("Read(/"):-1].split("/")
+        cut = next((i for i, part in enumerate(parts) if _PATH_GLOB.search(part.replace("?", ""))),
+                   len(parts))
+        path = "/".join(parts[:cut]) or "/"
+        # Only what comes before a `?` is resolved, so the path as written serves for both.
+        found += [path, _physical_twin(path, path) or path]
+    return [*deny_read, *(path for path in dict.fromkeys(found)
+                          if not _at_or_under(path, deny_read))]
+
+
 def _carry_operator_denies(policy: dict) -> dict:
     """Add the operator's own denies (:func:`_operator_denies`) to a seeded policy beside the
-    harness's (:func:`_deny_credentials`), in place."""
+    harness's (:func:`_deny_credentials`), in place. What the harness denies is read off
+    ``policy`` first, while the rules in it are the harness's alone."""
     box = policy["sandbox"]
     filesystem = box["filesystem"]
-    paths, rules, allows, names = _operator_denies(_credential_homes(), filesystem["denyRead"])
+    paths, rules, allows, names = _operator_denies(_credential_homes(),
+                                                   _harness_read_denies(policy))
     filesystem["denyRead"] = list(dict.fromkeys(filesystem["denyRead"] + paths))
     if allows:
         filesystem["allowRead"] = list(dict.fromkeys(allows))
