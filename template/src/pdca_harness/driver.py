@@ -367,7 +367,8 @@ def _retire_cleared_deferrals(d: Path, cfg: Config) -> None:
     adjudicated returns to §6 unticked at the next assembly and blocks accept again, every
     round. Best-effort like the carry-forward: a failure here must not break the transition,
     and it fails in the safe direction — the entry stays in the ledger, visible, rather than
-    being dropped.
+    being dropped. A gate record that cannot be read is such a failure: which rows §6 left out
+    (``assemble.hidden_deferrals``) is then unknown, so no tick may count.
     """
     try:
         if not autoiterate.deferred(d):
