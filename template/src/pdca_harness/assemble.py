@@ -432,7 +432,8 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
     # cannot fix an intermittent environment; NOT no_verdict, because both samples are
-    # verdicts on this round's tree, so auto-iterate may defer it (#409).
+    # verdicts on this round's tree, so auto-iterate may defer it (#409). Deferred, it is
+    # settled in §6 by a later clean pass of that gate (`hidden_deferrals`, #1253).
     items += [NeedsHumanItem(t, HUMAN) for t in _flaky_items(gates_json)]
     items += _failed_gating_items(gates_json)
     build_notes = d / "build-notes.md"
@@ -598,7 +599,8 @@ def assemble_summary(d: Path, cfg: Config) -> None:
     # source (it also tags each item IMPL/HUMAN for the auto-iterate decision, #264).
     needs_human = [it.text for it in collect_needs_human(d, cfg)]
     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
-    # the ledger once its round's SUMMARY is archived.
+    # the ledger once its round's SUMMARY is archived — but not a gate's own row while that
+    # gate passes cleanly (#1253).
     needs_human += _deferred_needs_human(d, needs_human)
 
     advisory_block = "\n".join(
@@ -678,6 +680,8 @@ def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
     with — were the two to differ, a re-raised finding would render twice, and a tick on it
     would match two rows and retire nothing.
 
+    A gate's own row is left out while that gate passes cleanly (:func:`hidden_deferrals`).
+
     A ledger that exists but cannot be read becomes one fixed §6 row
     (``autoiterate.UNREADABLE_LEDGER_ITEM``), which blocks accept until the human clears it.
     Local import: ``autoiterate`` imports this module at its top level.
@@ -691,13 +695,61 @@ def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
     # A plan-advisory finding the human cleared (#603) is not brought back by its ledger copy
     # either: plan findings are HUMAN, so an auto-iterate round may have deferred one.
     seen = {autoiterate._norm(t) for t in fresh} | plan_advisory_cleared(d)
+    hidden = hidden_deferrals(d, ledger)
     out: list[str] = []
     for text in ledger:
         key = autoiterate._norm(text)
-        if key and key not in seen:
+        if key and key not in seen and text not in hidden:
             seen.add(key)
             out.append(text)
     return out
+
+
+# What stands between a gate's `check` and the rest of its own §6 row, as `_flaky_items`,
+# `_failed_gating_items` and `_unverifiable_items` write it. A ledger keeps the wording it was
+# written in (the last form is only in one from before #409), so rewording one of those rows
+# ADDS a form here.
+_GATE_ROW_FORMS = (" FLAKY — ", " FAILED (gating) — ", " unverifiable — ")
+
+
+def hidden_deferrals(d: Path, ledger: list[str]) -> set[str]:
+    """The entries of the deferred ``ledger`` that §6 does not list this round: a gate's own
+    row, while that gate passes cleanly (#1253).
+
+    The ONE rule for that, read by assembly (:func:`_deferred_needs_human` leaves these out of
+    §6) and by the iterate (``autoiterate.retire_cleared`` lets no tick retire one): two
+    readings that disagree is what #335 was. It only hides. The entry stays in the ledger, and
+    is listed again in any round where its gate is not clean.
+
+    A gate is clean when ``check-gates.json`` holds its ``check`` now and EVERY row of it is a
+    ``pass`` that is not ``flaky``: two gates may share a tier and label. The ``check`` is
+    compared exactly, never through ``autoiterate._norm``: `C4 Verify` is not `C4 verify`.
+
+    An entry is plain text, and the ``check`` it is about is what stands before one of
+    :data:`_GATE_ROW_FORMS`. A gate's name, or its evidence, can hold such a form as well, and
+    then the text could be about more than one ``check``. It is hidden only while EVERY one of
+    them is clean, and a ``check`` that is not on record is not. The ``check`` the entry was
+    written for is always among them, so once it is off the record no other pass hides the row.
+    The price is one tick on a row that only reads as if it named a second gate.
+
+    With no gate record nothing is hidden. One that cannot be read, or has no ``rows``, RAISES:
+    what is hidden is then unknown, and no caller may take that for "nothing is".
+    """
+    try:
+        record = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    clean: dict[str, bool] = {}   # each `check` on record → is every one of its rows clean?
+    for r in record["rows"]:
+        clean[r["check"]] = (clean.get(r["check"], True)
+                             and r.get("result") == "pass" and not r.get("flaky"))
+    hidden: set[str] = set()
+    for text in ledger:
+        # Every `check` the text could be about, whether or not it is on record.
+        named = [text[:i] for i in range(len(text)) if text.startswith(_GATE_ROW_FORMS, i)]
+        if named and all(clean.get(check) for check in named):
+            hidden.add(text)
+    return hidden
 
 
 def _plan_advisory_act_lines(d: Path) -> list[str]:
@@ -727,7 +779,10 @@ def _gate_lines(gates: dict, *, prefix: str) -> str:
     for r in gates["rows"]:
         if r["check"].startswith(prefix):
             ev = r["path_line"] or r["oracle"]
-            lines.append(f"- {r['check']}: {r['result']} — {ev}")
+            # A row without a result is no pass, so its gate's deferred row is still owed to the
+            # human (`hidden_deferrals`): say so here, never fail before §6 is written.
+            result = r.get("result") or "no result recorded"
+            lines.append(f"- {r['check']}: {result} — {ev}")
     return "\n".join(lines)
 
 
@@ -781,7 +836,9 @@ def _flaky_items(gates: dict) -> list[str]:
     ``gates._run_one`` re-runs a failed gating row once at Check; a fail→pass records
     ``pass`` so one transient red no longer parks the bundle. A pass that needed a second
     sample is still not a clean green: lifting it here makes C6 hold accept until the human
-    has read the red sample (its output is in ``gate-logs/<rule_id>.log``)."""
+    has read the red sample (its output is in ``gate-logs/<rule_id>.log``). That is this
+    round's own row. A copy an auto-iterate round deferred holds accept only while the gate
+    is not clean (:func:`hidden_deferrals`, #1253)."""
     out = []
     for r in gates["rows"]:
         if not r.get("flaky"):

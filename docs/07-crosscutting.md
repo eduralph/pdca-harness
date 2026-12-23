@@ -481,7 +481,8 @@ A HUMAN finding next to an IMPL one **does not stop the rebuild — it's
 deferred to you.** The driver records it in the bundle's
 `deferred-findings.json` and merges it back into §6 at every assembly, so it's
 waiting for you as an open `- [ ]` item when the loop hands the bundle over,
-even if no later round's reviewer raises it again. (A single HUMAN row used to
+even if no later round's reviewer raises it again. The one exception, described
+below, is a gate row whose gate passes cleanly by then. (A single HUMAN row used to
 veto the rebuild; auto-iterate then fired on only 31 of 230 attempts, and
 bundles you'd have called broken spent zero rounds.) A §6 with *no* IMPL
 item — HUMAN findings only, or nothing at all — halts straight away, since
@@ -516,6 +517,19 @@ checkbox a reviewer quoted in §5 is not yours, for a tick here or for an
 accept. If the ledger file exists but can't be read, §6 says so as its own
 `- [ ]` item, and an accept is refused until you clear it.
 
+A deferred gate row — a gate's own `FLAKY` or `FAILED (gating)` row, or an
+`unverifiable` one in an older ledger — is not listed in §6 while that gate
+passes cleanly: every row under exactly that name in this round's
+`check-gates.json` is a `pass`, and none of them needed the confirm re-run. The
+red it reports is gone, so there's nothing for you to clear. The row stays in
+the ledger, though, and §6 lists it again in any round where the gate isn't
+clean or no longer runs under that name. A row whose text could name more than
+one gate (one gate's name can contain another's) is left out only while all of
+them run and pass cleanly. While §6 doesn't list a row, no tick removes it from
+the ledger, not even one with the same words. And if `check-gates.json` can't be
+read when you iterate, the driver can't tell which rows §6 left out, so every
+deferred finding stays in the ledger, ticked or not.
+
 **Exactly two things stop the loop while there's still implementation work:**
 
 - **The size backstop** — the early stop. At Check the driver measures what the
@@ -534,7 +548,8 @@ accept. If the ledger file exists but can't be read, §6 says so as its own
   holds when the backstop is off or hasn't fired.
 
 There's no third, softer budget. Either way the bundle halts at
-`AWAITING_SIGNOFF` for you, with every deferred finding in §6 — never dropped.
+`AWAITING_SIGNOFF` for you, with every deferred finding in §6 except a gate row
+whose gate now passes cleanly. That one stays in the ledger; none is dropped.
 
 Three guarantees hold by construction, worth knowing before you flip it on:
 

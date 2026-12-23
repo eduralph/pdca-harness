@@ -16,7 +16,10 @@ IMPL or HUMAN from exactly that source.
 So: when a bundle reaches ``AWAITING_SIGNOFF`` with at least one IMPL item, the driver writes
 an ``iterate-do`` decision and re-drives Do. HUMAN items beside the IMPL ones do NOT veto that
 rebuild (#409): they are **deferred** — held in :data:`DEFERRED_FILE` and merged back into §6
-at handover, so each one still reaches the human under the C6 accept-guard. The veto was what
+at handover, so each one still reaches the human under the C6 accept-guard — all but a gate's
+own row whose gate passes cleanly by then (``assemble.hidden_deferrals``, #1253). That row
+stays in the ledger, but §6 does not list it, so a bundle may be accepted without anyone having
+acknowledged the earlier red. The veto that #409 removed was what
 stopped the loop in practice: auto-iterate fired on 31 of 230 eligible-checked attempts
 (13.5%), because one situational HUMAN row beside any number of build defects declined the
 round. A set with NO implementation work — an empty §6, or HUMAN items only — still halts at
@@ -67,7 +70,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from . import signoff, size_signal
-from .assemble import FINDING_LABELS, HUMAN, IMPL, NeedsHumanItem
+from .assemble import FINDING_LABELS, HUMAN, IMPL, NeedsHumanItem, hidden_deferrals
 from .leaves import SIGNOFF_DECISION
 
 BUDGET_FILE = "auto-iterate.json"
@@ -75,7 +78,8 @@ BUDGET_FILE = "auto-iterate.json"
 # The HUMAN findings a round iterated PAST (#409). An `iterate-do` archives SUMMARY.md and
 # check-review.md and the rebuild assembles a fresh §6, so a HUMAN finding raised in an early
 # round exists nowhere afterwards unless a later reviewer happens to raise it again. Each one
-# is recorded here and merged back into §6 at every assembly (`assemble.assemble_summary`).
+# is recorded here and merged back into §6 at every assembly (`assemble.assemble_summary`),
+# except a gate's own row while that gate passes cleanly (`assemble.hidden_deferrals`, #1253).
 # Like BUDGET_FILE it is deliberately NOT in `state.DOWNSTREAM_OF_BRIEF`, so the archive
 # step leaves it in place and it accumulates across rebuilds; it IS in
 # `state.CYCLE_EVIDENCE_ONLY`, since a bundle cannot hold one without having run a cycle.
@@ -377,6 +381,15 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
     must never be read as an edit of a deferred one whose own row the human deleted. More
     than one hit fails closed, and so does a hit on a fresh row.
 
+    An entry §6 does not list (``assemble.hidden_deferrals``: a gate's own row whose gate
+    passes cleanly, #1253) is never retired: a tick is no consent for a row that was not
+    shown. It still counts as a row a tick may belong to, the way a fresh one does, so a tick
+    that could be an edit of it retires no other entry either. (No tick EQUALS both it and an
+    entry §6 does list: :func:`defer` holds no two entries that :func:`_norm` makes equal.)
+    Which entries those are is decided from the gate record as it is now, not as it was at
+    assembly. A record that cannot be read raises, before anything is written: no tick can
+    count then.
+
     A still-open row protects entries by the SAME relation, assigned exact-first over the same
     rendered rows, in two tiers (#335):
 
@@ -400,7 +413,7 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
     if not ledger:
         return ledger
     norm = [_norm(t) for t in ledger]
-    # Every row assembly rendered, the ledger's entries first — so an index below
+    # Every row a tick may belong to, the ledger's entries first — so an index below
     # len(ledger) is an entry, and only an entry is ever retired. A fresh finding the ledger
     # already holds rendered once, as that entry (`assemble._deferred_needs_human`).
     rendered, rnorm = list(ledger), list(norm)
@@ -412,7 +425,10 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
     still_open = [_row_text(line) for line in signoff.open_needs_human(summary_path)]
     ticked = [_row_text(line) for line in signoff.cleared_needs_human(summary_path)]
 
-    protected: set[int] = set()
+    # An entry §6 left out is protected from the start, whatever was ticked. It stays in
+    # `rendered`: a tick that could be an edit of it must find it there.
+    hidden = hidden_deferrals(d, ledger)
+    protected = {i for i, t in enumerate(ledger) if t in hidden}
     for o in still_open:
         owned = [i for i, t in enumerate(rnorm) if t == o]
         protected.update([i for i in owned if i < len(ledger)] if owned else
