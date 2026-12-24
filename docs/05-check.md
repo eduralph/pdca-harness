@@ -1564,7 +1564,9 @@ Only the driver's own §9 counts: the one `## 9. Check sign-off` heading, from
 `## 6.` on, that no code fence or HTML comment quotes. So a §6 or §10 note can
 quote a filled-in §9: the quote is kept, is not the outcome and is no second
 §9. When it isn't clear which §9 is the driver's, none counts, and the file is
-moved aside: for example when
+moved aside. A comment opens at the start of a line or list item, or after a
+block-level tag such as `<div>`; a `<!--` after other text quotes nothing. It
+isn't clear, for example, when
 
 - a second one stands there unquoted;
 - a fence opened in §6 is closed only below §9;

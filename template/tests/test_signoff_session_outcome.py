@@ -57,6 +57,8 @@ QUOTES = {
     "fence": "```\n``` x\n{}```\n",
     "info string, below a comment": "<!-- x -->\n~~~markdown\n- ~~~\n-->\n{}~~~\n",
     "HTML comment": "<!-- the shape a signed §9 has:\n{}-->\n",
+    "HTML comment after a tag": "<div><!--\n{}--></div>\n",
+    "HTML comment after a tag and a whole one": "<DIV id='x'><!-- b --> <!-- c\n{}-->\n</DIV>\n",
     "longer fence around a shorter one": "````\n```\n{}```\n````\n",
     "fence around lines that look like its end": "```\n~~~\n    ```\n{}```\n",
     "fence below a list's, and inline code": "- ```\n  x\n  ```\n```x``` y\n```\n{}```\n",
@@ -565,6 +567,17 @@ class QuotedExamples(_Base):
                 d = self._halted()
                 _under(d, SIX, stray)
                 _edit(d, row, row + example)
+                self.assertTrue(_row_open(d))
+
+    def test_a_comment_mark_in_a_line_of_text_takes_no_row_out_of_sight(self) -> None:
+        # Markdown opens no comment there that reaches over the row, though its end stands below.
+        row = f"- [ ] {OPEN_ROW}\n"
+        for line in ("- [x] drop the <!-- marker\n", "see <!-- marker\n", "<b>x</b> <!-- marker\n",
+                     "<div><!-- whole --></div>\n", "<https://example.org> <!-- marker\n"):
+            with self.subTest(line=line):
+                d = self._halted()
+                _under(d, SIX, line)
+                _edit(d, row, f"{row}and its end -->\n")
                 self.assertTrue(_row_open(d))
 
     def test_a_row_the_session_only_hid_is_open_again(self) -> None:

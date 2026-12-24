@@ -95,11 +95,25 @@ def names(line: str, canonical: str) -> bool:
 # or more backticks or tildes) or an HTML comment. Groups: what stands before the mark, the mark,
 # the rest of the line.
 _OPEN_RE = re.compile(r"([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(`{3,}|~{3,}|<!--)(.*)", re.DOTALL)
+# An HTML comment can open further on in a line too, but only in one that starts an HTML block,
+# with a block-level tag (CommonMark's list, and ``pre``). After plain text, as in a §6 row that
+# names the mark, ``<!--`` opens nothing that reaches over the next heading or row. The groups are
+# the same; the mark is the line's last.
+_TAG_OPEN_RE = re.compile(
+    r"([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)</?(?:address|article|aside|base|basefont|blockquote|body"
+    r"|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure"
+    r"|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu"
+    r"|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|search|section|summary|table|tbody|td"
+    r"|tfoot|th|thead|title|tr|track|ul)(?=[\s/>]).*(<!--)(.*)", re.DOTALL | re.IGNORECASE)
 
 
 def _opener(line: str) -> re.Match[str] | None:
     """The mark ``line`` opens a block with, if any. A backtick fence's info string holds no
-    backtick, so a line of inline code opens nothing."""
+    backtick, so a line of inline code opens nothing; nor does a comment that ends on its own line
+    after a tag."""
+    m = _TAG_OPEN_RE.match(line)
+    if m and "-->" not in m[3]:
+        return m
     m = _OPEN_RE.match(line)
     return None if m and m[2][0] == "`" and "`" in m[3] else m
 
@@ -124,7 +138,8 @@ def _blocks(lines: list[str]) -> tuple[list[bool], int]:
     while i < len(lines):
         opener = _opener(lines[i])
         if opener:
-            first = i if opener[2] == "<!--" else i + 1   # a comment can end on its own line
+            # A comment that starts its line can end on it; one after a tag is known not to.
+            first = i if opener[2] == "<!--" and opener.re is _OPEN_RE else i + 1
             end = next((j for j in range(first, len(lines)) if _closes(lines[j], opener)), None)
             if end is None:
                 left = min(left, i)
