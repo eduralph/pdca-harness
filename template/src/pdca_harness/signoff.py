@@ -558,12 +558,13 @@ def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
     return True if now == signoff_section(before) else None
 
 
-def reopen_hidden_rows(summary_path: Path, before: str) -> list[str]:
+def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]:
     """Add back, open, each §6 row that was open in ``before``, SUMMARY.md's text before a
-    sign-off session, and that C6 no longer sees although the file still has it, open: in an
-    example (:func:`_rows`), or outside §6. Returns them. So an example's box can be left out of
+    sign-off session, and that C6 no longer sees although ``after``, its text as the session left
+    it, still has it, open: in an example (:func:`_rows`), or outside §6, in §9 too, which has
+    been put back since (:func:`put_back_signoff`). Returns them. So an example's box can be left out of
     C6 without a stray fence, or one put around a row, clearing what nobody ticked (#710)."""
-    lines = summary_path.read_text(encoding="utf-8").splitlines()
+    lines = after.splitlines()
     span = _section_span(lines, NEEDS_HUMAN_HEADING)
     if span is None:
         return []   # C6 then reads the whole file, and nothing is recorded (:func:`unrecordable`)

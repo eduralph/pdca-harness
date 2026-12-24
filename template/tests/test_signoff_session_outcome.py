@@ -587,6 +587,7 @@ class QuotedExamples(_Base):
         for hid, where, text in (
                 *((row, SIX, quote.format(row)) for quote in QUOTES.values()),
                 (row, SIX, f"{row}{SIX}\n"), (row, "## 5.", row), (row, TEN, row),
+                (row, NINE, row), (row, NINE, QUOTES["fence"].format(row)),
                 (row, TEN, row.replace("\n", f"{ROW_NOTE}\n")), (longer, TEN, longer),
                 (row, TEN, QUOTES["fence"].format(row))):
             with self.subTest(under=where, text=text):
@@ -595,7 +596,7 @@ class QuotedExamples(_Base):
                 self.assertEqual(self._signoff(d, lambda b: (
                     _edit(b, hid, ""), _tick_and_note(b), _under(b, where, text), _accept(b))),
                     "blocked")
-                self._assert_kept(d, text)
+                self._assert_kept(d, "" if where == NINE else text)   # §9 is put back whole
                 self.assertEqual(signoff.open_needs_human(d / "SUMMARY.md"), [hid.strip()])
                 self.assertTrue(self._said(d, OPEN_ROW), self.err.getvalue())
 

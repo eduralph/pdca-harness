@@ -195,11 +195,13 @@ def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
     changed: bool | None = None
     try:
         left = signoff.outcome_token(summary)
+        # Read first: putting §9 back drops a §6 row the session moved into it.
+        after = summary.read_text(encoding="utf-8") if summary.exists() else ""
         changed = signoff.put_back_signoff(summary, before)
         if changed is None:
             why = "it cannot be shown to read as it did"
         elif before is not None and summary.exists():
-            reopened = signoff.reopen_hidden_rows(summary, before)
+            reopened = signoff.reopen_hidden_rows(summary, before, after)
     except Exception as exc:  # noqa: BLE001 — not shown to be as before
         changed, why = None, f"{type(exc).__name__}: {exc}"
     refused = changed is not False and left in signoff.VALID_OUTCOMES
