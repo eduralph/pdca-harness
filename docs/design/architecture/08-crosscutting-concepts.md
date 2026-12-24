@@ -82,7 +82,9 @@ The spec has the full account:
 §6 NEEDS-HUMAN lists what only a person can clear; §9 records the decision. `accept` is refused
 while any §6 row is open (ADR-0004). A plan-advisory finding the human ticked stays cleared
 across an iterate-do, and a sign-off reason is kept on one line so pasted text cannot pass
-for a §6 list (#603, #604). **[OPEN]** roughly 30% of §6 rows are items no leaf can ever
+for a §6 list (#603, #604). A gate row an auto-iterate round deferred is not listed while that
+gate passes cleanly; it stays in `deferred-findings.json` (#1253).
+**[OPEN]** roughly 30% of §6 rows are items no leaf can ever
 clear (risk R2); the evidence contract in step 1 addresses it (#712).
 
 ## 8.5 Decorrelation

@@ -583,7 +583,10 @@ Three properties every row has, learned from rows that lacked them:
   Check, a gating row that fails with a real exit code is re-run once with the
   same command, environment and timeout. Fail then pass records `pass` with
   `flaky = true` and lands in §6 as a human item naming both outcomes, so you
-  still see the red sample before accepting. Fail then fail records `fail` with
+  still see the red sample before accepting that round. (If an auto-iterate
+  round deferred the item instead, §6 stops listing it once the gate passes
+  cleanly: [step 07](07-crosscutting.md#auto-iterate-the-driver-deciding-for-itself).)
+  Fail then fail records `fail` with
   the second run's evidence. If the second run gives no clean answer (timeout,
   unverifiable, deferred, or the command could not start), the first `fail`
   stands. The row's `attempts` lists both outcomes and its log holds both runs.
