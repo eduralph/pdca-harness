@@ -1550,3 +1550,114 @@ class SecretGuard(unittest.TestCase):
             with self.subTest(written=written):
                 self._set_hooks_path_raw(written)
                 self.assertNotIn("contains a newline", self._status()[1])
+
+
+class ReviewerVendor(unittest.TestCase):
+    """The "reviewer vendor" row (#710): `pdca doctor` fails a Check reviewer of the builder's
+    own vendor family, REQUIRED, unless `[leaves.reviewer] same_family_reason` records why.
+
+    The leaves' argv name CLIs that exist nowhere: plain, non-required MISSING rows. The posture
+    rows (#917) and the sandbox dependency rows (#289, #950) are kept out: the host decides them.
+    """
+
+    _REASON = "single-vendor org; reviewed by hand, see ADR-x"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for name, answer in (("_check_leaf_readings", []), ("_sandbox_expected", False)):
+            patched = mock.patch.object(doctor, name, return_value=answer)
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def _cfg(self, builder: str, reviewer: str, extra: str = "", builder_mode: str = "command",
+             reviewer_mode: str = "command", err: io.StringIO | None = None) -> Config:
+        (self.tmp / "pdca.toml").write_text(
+            '[project]\ndefault_branch = "main"\n'
+            f'[leaves.builder]\nmode = "{builder_mode}"\n{builder}'
+            'argv = ["no-such-builder-cli-710"]\n'
+            f'[leaves.reviewer]\nmode = "{reviewer_mode}"\n{reviewer}'
+            'argv = ["no-such-reviewer-cli-710"]\n' + extra, encoding="utf-8")
+        with mock.patch.dict(os.environ), contextlib.redirect_stderr(err or io.StringIO()):
+            os.environ.pop("PDCA_LEAVES_MODE", None)
+            return Config.load(self.tmp)
+
+    def _row(self, cfg: Config) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = doctor.run(cfg)
+        rows = [ln for ln in out.getvalue().splitlines() if "reviewer vendor" in ln]
+        self.assertLessEqual(len(rows), 1, out.getvalue())
+        return rc, rows[0] if rows else ""
+
+    def test_same_family_is_a_required_failure(self) -> None:
+        for fam, rev in (("codex", 'family = "codex"\n'), ("Claude", 'family = " claude "\n'),
+                         ("claude", "")):   # an unset reviewer family is claude
+            with self.subTest(builder=fam, reviewer=rev):
+                rc, row = self._row(self._cfg(f'family = "{fam}"\n', rev))
+                self.assertTrue(row.startswith(doctor.MISSING), row)
+                self.assertIn("same_family_reason", row)
+                self.assertEqual(rc, 1)
+
+    def test_a_recorded_reason_makes_it_a_warn_quoting_it(self) -> None:
+        rc, row = self._row(self._cfg('family = "codex"\n', 'family = "codex"\n'
+                                      f'same_family_reason = "{self._REASON}"\n'))
+        self.assertTrue(row.startswith(doctor.WARN), row)
+        self.assertIn(self._REASON, row)
+        self.assertEqual(rc, 0)
+
+    def test_a_blank_or_non_string_reason_counts_as_absent(self) -> None:
+        for literal in ('"   "', "true", "3"):
+            with self.subTest(reason=literal):
+                err = io.StringIO()
+                rc, row = self._row(self._cfg(
+                    'family = "codex"\n',
+                    f'family = "codex"\nsame_family_reason = {literal}\n', err=err))
+                self.assertIn("config: [leaves.reviewer] same_family_reason", err.getvalue())
+                self.assertTrue(row.startswith(doctor.MISSING), row)
+                self.assertEqual(rc, 1)
+
+    def test_different_families_are_ok_with_or_without_a_reason(self) -> None:
+        for builder, extra in (("claude", ""), ("other", ""),
+                               ("claude", f'same_family_reason = "{self._REASON}"\n')):
+            with self.subTest(builder=builder, reason=bool(extra)):
+                err = io.StringIO()
+                rc, row = self._row(self._cfg(f'family = "{builder}"\n',
+                                              'family = "codex"\n' + extra, err=err))
+                self.assertTrue(row.startswith(doctor.OK), row)
+                self.assertEqual(rc, 0)
+                self.assertNotIn("same_family_reason", err.getvalue())
+
+    def test_a_vendor_that_cannot_be_told_is_a_warn_not_required(self) -> None:
+        for builder, reviewer in (("", 'family = "codex"\n'),          # builder family unset
+                                  ('family = "other"\n', 'family = "other"\n'),
+                                  ('family = "generic"\n', 'family = " Generic"\n')):
+            with self.subTest(builder=builder, reviewer=reviewer):
+                rc, row = self._row(self._cfg(builder, reviewer))
+                self.assertTrue(row.startswith(doctor.WARN), row)
+                self.assertIn("cannot tell", row)
+                self.assertEqual(rc, 0)
+
+    def test_a_stub_on_either_side_gives_no_row(self) -> None:
+        for bm, rm in (("stub", "command"), ("command", "stub")):
+            with self.subTest(builder=bm, reviewer=rm):
+                _, row = self._row(self._cfg('family = "codex"\n', 'family = "codex"\n',
+                                             builder_mode=bm, reviewer_mode=rm))
+                self.assertEqual(row, "")
+
+    def test_a_builder_rung_not_known_to_be_another_vendor_is_a_warn_naming_it(self) -> None:
+        # Each rung read as Do builds it: an empty `family`, or one that is no string, is unknown,
+        # not the base builder's; only an absent one is inherited.
+        for spec, verdict in (('family = "codex"\n', doctor.WARN), ('family = ""\n', doctor.WARN),
+                              ('family = "  "\n', doctor.WARN), ("family = 3\n", doctor.WARN),
+                              ("", doctor.OK),
+                              ('family = "codex"\nmode = "stub"\n', doctor.OK)):
+            for kind in ("builder_variant", "builder_escalation"):
+                with self.subTest(spec=spec, kind=kind):
+                    rc, row = self._row(self._cfg(
+                        'family = "claude"\n', 'family = "codex"\n',
+                        f'[[leaves.{kind}]]\nmodel = "rung"\n{spec}'
+                        'argv = ["no-such-rung-cli-710"]\n'))
+                    self.assertTrue(row.startswith(verdict), row)
+                    self.assertEqual(f"[[leaves.{kind}]] rung" in row, verdict == doctor.WARN)
+                    self.assertEqual(rc, 0)

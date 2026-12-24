@@ -193,6 +193,34 @@ def resolve(name: str, overrides: dict[str, dict] | None = None) -> FamilyProfil
     return replace(base, **kwargs)
 
 
+#: Family names that name no vendor: the template's "Other / not yet wired" choice and the
+#: generic profile. The same one on both sides does not say the vendors are the same (#710).
+NO_VENDOR = frozenset({"other", "generic"})
+
+
+def reviewer_family(name: str) -> str:
+    """A reviewer's family as the harness spawns it: ``name`` trimmed, an unset one claude
+    (``leaf_confine._check_leaf_confinement``)."""
+    return (name or "").strip() or "claude"
+
+
+def same_vendor(reviewer: str, builder: str) -> bool | None:
+    """Whether a reviewer and a builder of these families run on the same vendor (#710): True,
+    False, or None when it cannot be told. The one rule for the ``pdca doctor`` "reviewer
+    vendor" row and the §6 row a Check writes.
+
+    Names are compared trimmed and case-folded. An unset REVIEWER family is claude
+    (:func:`reviewer_family`); an unset BUILDER family is unknown, for Do records it as written,
+    and so is the same :data:`NO_VENDOR` name on both sides. Different names are different
+    vendors, as the advisory selection reads them (``leaves._advisory_choice``).
+    """
+    rev = reviewer_family(reviewer).casefold()
+    bld = builder.strip().casefold() if isinstance(builder, str) else ""
+    if not bld or (rev == bld and rev in NO_VENDOR):
+        return None
+    return rev == bld
+
+
 # ----------------------------------------------------------------------------
 # The codex Do builder's confinement, read from the argv it is launched with (#1031). Every
 # option below is from `codex exec --help` of codex-cli 0.172.0; `--yolo` is the one hidden

@@ -139,6 +139,115 @@ def _repair_unsignable(d: Path, *, action: str, today: str, why: str) -> str | N
     return REASSEMBLE if kept else None
 
 
+#: What :func:`_put_back_signoff` answers when §9 reads as it did before the sign-off session,
+#: or there is no SUMMARY.md: the session's decision is applied as usual. Otherwise it is
+#: :data:`REASSEMBLE` (the file was moved aside) or :data:`UNRESTORED`.
+PUT_BACK = "put-back"
+#: Neither put back nor moved aside: the run applies, publishes, folds and accepts nothing of
+#: the bundle (#710), whatever ``state.state`` reads from disk.
+UNRESTORED = "unrestored"
+#: What a line about an outcome found in §9 after a session says of it.
+_NOT_BELIEVED = ("that outcome was not the driver's (only `signoff.record`, after the C6 guard, "
+                 "records one), so it is not believed; if you recorded it with `pdca signoff` from "
+                 "another shell while the session was open, sign off again")
+
+
+def _signoff_before(bundles: list[Path]) -> dict[str, str | None]:
+    """Each bundle's SUMMARY.md before a sign-off session, by name: what :func:`_put_back_all`
+    restores §9 from once it ends (#710). None: there was none to read, so nothing shows what §9
+    was."""
+    before: dict[str, str | None] = {}
+    for d in bundles:
+        before[d.name] = None
+        with contextlib.suppress(Exception):
+            before[d.name] = (d / "SUMMARY.md").read_text(encoding="utf-8")
+    return before
+
+
+def _put_back_all(bundles: list[Path], before: dict[str, str | None], *,
+                  today: str) -> dict[str, str]:
+    """:func:`_put_back_signoff` for each bundle a session covered, by name. Never raises: it
+    runs in a ``finally``, where a raise would replace the session's own exception."""
+    out: dict[str, str] = {}
+    for d in bundles:
+        try:
+            out[d.name] = _put_back_signoff(d, before.get(d.name), today=today)
+        except Exception as exc:  # noqa: BLE001 — not shown to be as before: apply nothing
+            out[d.name] = _unrestored(d, f"{type(exc).__name__}: {exc}")
+    return out
+
+
+def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
+    """Once a sign-off session over ``d`` has ended, however it ended, make §9 read as it did
+    before the session (ADR-0025, #710); :data:`PUT_BACK`, :data:`REASSEMBLE` or
+    :data:`UNRESTORED`.
+
+    ``state.state`` reads COMPLETE straight from §9, and the session can write there. So an
+    outcome it left in §9 — or one ``pdca signoff`` recorded from another shell while it was
+    open, which cannot be told apart — is never believed: §9 is put back, and the decision in
+    ``signoff-decision`` is then applied by :func:`_apply_decision` exactly as it would have
+    been, with every §6 row the session only hid open again for C6. When §9 cannot be shown to
+    read as before, the file is moved aside so the bundle reassembles, its decision dropped; when
+    that fails too, the run holds the bundle.
+    """
+    summary = d / "SUMMARY.md"
+    left, why, reopened = "", "", []
+    changed: bool | None = None
+    try:
+        left = signoff.outcome_token(summary)
+        changed = signoff.put_back_signoff(summary, before)
+        if changed is None:
+            why = "it cannot be shown to read as it did"
+        elif before is not None and summary.exists():
+            reopened = signoff.reopen_hidden_rows(summary, before)
+    except Exception as exc:  # noqa: BLE001 — not shown to be as before
+        changed, why = None, f"{type(exc).__name__}: {exc}"
+    refused = changed is not False and left in signoff.VALID_OUTCOMES
+    if refused:
+        print(f"flow: {d.name} — the sign-off session ended with outcome '{left}' in SUMMARY.md "
+              f"§9; {_NOT_BELIEVED}.", file=sys.stderr)
+    if not why:
+        if changed:
+            print(f"flow: {d.name} — SUMMARY.md §9 put back as it was before the sign-off "
+                  f"session; nothing written there since is kept.", file=sys.stderr)
+        for row in reopened:
+            print(f"flow: {d.name} — the sign-off session left this open §6 row where C6 does not "
+                  f"read it, so it is open again: {row}", file=sys.stderr)
+        return PUT_BACK
+    kept = _quarantine_summary(d, today)
+    if kept is None:
+        return _unrestored(d, why)
+    # The file is aside already, so a decision that cannot be removed is no reason to hold the
+    # bundle: it reassembles, and C6 guards that decision like any other.
+    decision = "the session's decision dropped"
+    try:
+        (d / leaves.SIGNOFF_DECISION).unlink(missing_ok=True)
+    except OSError as exc:
+        decision = (f"the session's {leaves.SIGNOFF_DECISION} could not be removed "
+                    f"({type(exc).__name__}: {exc}), so remove it by hand or it is applied to "
+                    f"the reassembled summary")
+    print(f"flow: {d.name} — could not put SUMMARY.md §9 back as it was before the sign-off "
+          f"session ({why}). SUMMARY.md kept as {kept.name}; {decision}; the bundle reassembles "
+          f"and is offered for sign-off again."
+          + ("" if refused else f" If a §9 in it holds an outcome, {_NOT_BELIEVED}."),
+          file=sys.stderr)
+    return REASSEMBLE
+
+
+def _unrestored(d: Path, why: str) -> str:
+    """Hold ``d`` for the rest of the run: on disk its §9 may hold an outcome the driver did not
+    record. The line names the file to repair."""
+    summary = d / "SUMMARY.md"
+    hold.unrestored(d, summary)
+    with contextlib.suppress(Exception):
+        print(f"flow: {d.name} — could not put SUMMARY.md §9 back as it was before the sign-off "
+              f"session ({why}), nor move the file aside: this run applies no decision to it "
+              f"and will not publish, fold or accept it. Repair {summary} by hand (put §9 back "
+              f"as the driver assembled it, or move the file away so the bundle reassembles) "
+              f"before any later command reads it.", file=sys.stderr)
+    return UNRESTORED
+
+
 @dataclasses.dataclass(frozen=True)
 class _SameWave:
     """What an accept is checked against in a wave the fold runs after (#782,
@@ -229,8 +338,8 @@ def _apply_decision(
                        date=today, delta=rationale)
     except ValueError as exc:
         # The `unrecordable` pre-check above catches the ordinary shapes; this stays as the
-        # backstop for the ones only the write can detect (a duplicated §9 body, where the
-        # substitution lands on the wrong copy). Contained HERE rather than left to
+        # backstop for the ones only the write can detect (a §9 with no `- By / date:` field
+        # to record the attribution in). Contained HERE rather than left to
         # `_isolate` because the single-issue flow has no `_isolate` around this call, and a
         # traceback would abandon the run instead of reporting one bad bundle.
         return _repair_unsignable(d, action=action, today=today, why=str(exc))
@@ -738,7 +847,15 @@ def _signoff_and_apply(
     applied = _apply_recorded_decision(cfg, d, by=by, today=today, apply_now=apply_now)
     if applied not in (UNDECIDED, "blocked"):
         return applied
-    leaves.run_signoff(d, cfg)
+    # What the session leaves in §9 is never believed (#710): §9 is put back however the
+    # session ends, a raise or ^C included, before anything reads it.
+    before = _signoff_before([d])
+    try:
+        leaves.run_signoff(d, cfg)
+    finally:
+        after = _put_back_all([d], before, today=today)[d.name]
+    if after != PUT_BACK:
+        return after
     return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
 
 
@@ -925,6 +1042,8 @@ def flow(
             # stopping one beat short of a usable summary. Bounded by `max_iters` like every
             # other retry here, and reassembly is deterministic code, so it cannot spin.
             continue
+        if applied == UNRESTORED:
+            return state.HELD   # on disk it may read COMPLETE: nothing below reads it (#710)
         if applied in (None, "blocked"):
             break
         if state.state(d) == state.COMPLETE:
@@ -4308,6 +4427,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
             if applied in (UNDECIDED, "blocked"):
                 needing_session.append(d)
         for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
+            before = _signoff_before(chunk)   # put back however the session ends (#710)
             try:
                 leaves.run_signoff_batch(cfg, chunk)
             except Exception as exc:  # noqa: BLE001 — a dropped session is not fatal
@@ -4320,7 +4440,11 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 # so a new refusal it brings gets one more session of its own.
                 for d in chunk:
                     _session_offered(d)
+            finally:
+                after = _put_back_all(chunk, before, today=today)
             for d in chunk:
+                if after[d.name] != PUT_BACK:
+                    continue   # moved aside, so it reassembles next pass, or held
                 _isolate(d, "sign-off", lambda d=d: _apply_decision(
                     cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
         if all(state.state(d) in _TERMINAL or _settled(d) for d in wave):

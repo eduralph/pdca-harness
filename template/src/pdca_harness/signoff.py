@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 # Canonical §9 outcome tokens written into SUMMARY.md. The token → bundle-state
 # mapping lives in :mod:`pdca_harness.state` (which owns the state names); this
@@ -44,9 +45,22 @@ _LINE_BREAKS_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
 #: section is not a sign-off, #327), so a typo in one copy would reopen the fail-open.
 SIGNOFF_HEADING = "9. Check sign-off"
 
-#: The §6 heading. Its ABSENCE is load-bearing too — see :func:`unrecordable`. Every §6
-#: reader takes the LAST such heading (:func:`_needs_human_section` says why).
+#: The §6 heading. Its ABSENCE is load-bearing too — see :func:`unrecordable`.
+#: :func:`_needs_human_section` says which such heading is the real one.
 NEEDS_HUMAN_HEADING = "6. NEEDS-HUMAN"
+
+#: How a §6 row opens: open, or ticked.
+_BOXES = ("- [ ]", "- [x]", "- [X]")
+
+#: The headings ``assemble`` ends every SUMMARY.md with, one right after the other; no release
+#: ever wrote others. A note or a review can quote a §9, but only a copy of the whole end has all
+#: four in a row, so they help tell which §9 is the driver's own (:func:`_own_signoff`, #710).
+END_HEADINGS = (
+    "## 7. Proven / not proven",
+    "## 8. Ready-to-ship attachments",
+    f"## {SIGNOFF_HEADING}                     ← human completes Check here",
+    "## 10. Act candidates (hints for the next Act review)",
+)
 
 
 def heading_is(heading_text: str, canonical: str) -> bool:
@@ -72,6 +86,112 @@ def heading_is(heading_text: str, canonical: str) -> bool:
     return tail == "" or tail[0].isspace()
 
 
+def names(line: str, canonical: str) -> bool:
+    """Whether ``line`` is a ``## `` heading of the section ``canonical`` (:func:`heading_is`)."""
+    return line.startswith("## ") and heading_is(line[3:].lstrip(), canonical)
+
+
+# What opens a quoted block, at the start of a line or of a list item in it: a code fence (three
+# or more backticks or tildes) or an HTML comment. Groups: what stands before the mark, the mark,
+# the rest of the line.
+_OPEN_RE = re.compile(r"([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(`{3,}|~{3,}|<!--)(.*)", re.DOTALL)
+
+
+def _opener(line: str) -> re.Match[str] | None:
+    """The mark ``line`` opens a block with, if any. A backtick fence's info string holds no
+    backtick, so a line of inline code opens nothing."""
+    m = _OPEN_RE.match(line)
+    return None if m and m[2][0] == "`" and "`" in m[3] else m
+
+
+def _closes(line: str, opener: re.Match[str]) -> bool:
+    """Whether ``line`` ends what ``opener`` opened. A comment: ``-->`` anywhere in it. A fence:
+    a run of the same character, at least as long, with nothing after it, indented at most three
+    columns deeper (CommonMark)."""
+    if opener[2] == "<!--":
+        return "-->" in line
+    m = _OPEN_RE.match(line)
+    return bool(m and m[2].startswith(opener[2]) and not m[1].strip() and not m[3].strip()
+                and len(m[1]) <= len(opener[1]) + 3)
+
+
+def _blocks(lines: list[str]) -> tuple[list[bool], int]:
+    """Which of ``lines`` stand in a fenced code block or an HTML comment that they also close,
+    marks included; and the first line that opens one they never close (``len(lines)``: none).
+    What a block left open quotes is for the caller to say."""
+    quoted, left = [False] * len(lines), len(lines)
+    i = 0
+    while i < len(lines):
+        opener = _opener(lines[i])
+        if opener:
+            first = i if opener[2] == "<!--" else i + 1   # a comment can end on its own line
+            end = next((j for j in range(first, len(lines)) if _closes(lines[j], opener)), None)
+            if end is None:
+                left = min(left, i)
+            else:
+                quoted[i:end + 1] = [True] * (end + 1 - i)
+                i = end
+        i += 1
+    return quoted, left
+
+
+class _Own(NamedTuple):
+    """Where the driver's own §9 stands in SUMMARY.md, as line indices."""
+
+    six: int     #: the first ``## 6.`` heading, or 0; above it stands what a leaf wrote
+    top: int     #: the ``## 7.`` heading, which ends §6; §9's own when the file has no whole end
+    start: int   #: the §9 heading
+    end: int     #: the heading below §9, or the end of the file
+
+
+def _own_signoff(lines: list[str]) -> _Own | None:
+    """The §9 ``assemble`` wrote, the only one an outcome counts in (#710); ``None`` when there
+    is none, or when it cannot be told which one it is.
+
+    Read as Markdown from §6's heading on, since nothing a pasted review leaves open above may
+    reach over it, it is the only §9 heading that no block quotes. When the file holds a whole
+    end, the driver's four closing headings (:data:`END_HEADINGS`), it is the one in it, and a
+    block that is never closed does not hide it.
+
+    One fence too many turns the pairs around: the driver's §9 reads as quoted, and a quote as
+    the only §9. So there is none either when it stands below an unquoted ``## 10.`` of the
+    driver's; nor, in a file with a copy of the whole end, when anything above it is quoted or
+    left open."""
+    heads = [i for i, line in enumerate(lines) if line.startswith("## ")]
+    six = next((i for i in heads if names(lines[i], NEEDS_HUMAN_HEADING)), 0)
+    heads = [i for i in heads if i >= six]
+    closing = [heading.split() for heading in END_HEADINGS]
+    ends = [_Own(six, run[0], run[2], run[3])
+            for run in zip(heads, heads[1:], heads[2:], heads[3:])
+            if [lines[i].split() for i in run] == closing]
+    nines = [_Own(six, i, i, end) for i, end in zip(heads, [*heads[1:], len(lines)])
+             if names(lines[i], SIGNOFF_HEADING)]
+    quoted, left = _blocks(lines[six:])
+    shown = [nine.start for nine in nines if not quoted[nine.start - six]]
+    shown = [i for i in shown if i - six < left] or (shown if ends else [])
+    own = next((own for own in ends or nines if [own.start] == shown), None)
+    if own is None or any(lines[i].split() == closing[3] and not quoted[i - six]
+                          for i in heads if i < own.start):
+        return None
+    above = own.top - six
+    if len(ends) > 1 and (any(quoted[:above]) or left < above or _blocks(lines[:six])[1] < six):
+        return None
+    return own
+
+
+def quoted_lines(lines: list[str]) -> list[bool]:
+    """Which of SUMMARY.md's ``lines`` are a quoted example and not structure: those in a code
+    fence or an HTML comment (#710). What stands above §6, in it, and below the driver's own §9
+    is read apart, so no block reaches over a heading of the driver's. Above §9, one that is not
+    closed there quotes nothing; below, it runs to the end of the file, as Markdown has it."""
+    own = _own_signoff(lines) or _Own(0, 0, 0, 0)
+    above, _ = _blocks(lines[:own.six])
+    six, _ = _blocks(lines[own.six:own.top])
+    below, left = _blocks(lines[own.end:])
+    below[left:] = [True] * (len(below) - left)
+    return [*above, *six, *[False] * (own.end - own.top), *below]
+
+
 def outcome_token(summary_path: Path) -> str:
     """The §9 Outcome value, or "" if unset or the summary is absent. Scoped to §9.
 
@@ -82,12 +202,16 @@ def outcome_token(summary_path: Path) -> str:
     """
     if not summary_path.exists():
         return ""
-    text = summary_path.read_text(encoding="utf-8")
     # Restrict to §9 so a stray "Outcome:" elsewhere can't match — strictly, because falling
     # back to the whole document is what let any such line grant a sign-off (#327).
-    section = _section(text, SIGNOFF_HEADING, whole_on_missing=False)
-    m = _OUTCOME_RE.search(section)
+    m = _OUTCOME_RE.search(signoff_section(summary_path.read_text(encoding="utf-8")))
     return (m.group(1).strip() if m else "")
+
+
+def signoff_section(text: str) -> str:
+    """The driver's own §9 (:func:`_own_signoff`), heading included, or ``""``. Every reader of
+    an outcome, a signer or a sign-off date takes it from here, so they cannot disagree."""
+    return _section(text, SIGNOFF_HEADING, whole_on_missing=False)
 
 
 def is_set(summary_path: Path) -> bool:
@@ -102,14 +226,13 @@ def iteration_delta(summary_path: Path) -> str:
     driver folds into the brief's carry-forward so the next iteration isn't blind."""
     if not summary_path.exists():
         return ""
-    section = _section(summary_path.read_text(encoding="utf-8"), SIGNOFF_HEADING,
-                       whole_on_missing=False)
-    m = _DELTA_RE.search(section)
+    m = _DELTA_RE.search(signoff_section(summary_path.read_text(encoding="utf-8")))
     return (m.group(1).strip() if m else "")
 
 
 def _needs_human_section(text: str, *, whole_on_missing: bool) -> str:
-    """§6 as ``assemble`` wrote it: the section under the LAST ``## 6. NEEDS-HUMAN`` heading.
+    """§6 as ``assemble`` wrote it: the section under the LAST ``## 6. NEEDS-HUMAN`` heading
+    above the driver's own §7 (:func:`_section_span`).
 
     Every §6 reader goes through here — the C6 accept-guard (:func:`open_needs_human`), the
     tick reader (:func:`cleared_needs_human`), the row writer (:func:`ensure_needs_human_item`)
@@ -117,14 +240,14 @@ def _needs_human_section(text: str, *, whole_on_missing: bool) -> str:
     a leaf: an artifact can quote a whole ``## 6. NEEDS-HUMAN`` block, and ``assemble`` pastes
     review and advisory text into §5 verbatim, ABOVE the §6 it writes itself. Read there, a
     quoted block of ticked rows let C6 pass an accept while the real §6 still had open rows,
-    and a row added for the human landed inside the quote. Nothing after the assembled §6 is
-    a leaf's multi-line text — §6's own rows are one line each, and §9 holds only the
-    sign-off record, every value of which :func:`record` writes on one line (#604) — so the
-    last §6 heading is the one ``assemble`` wrote, and the one the human ticks.
+    and a row added for the human landed inside the quote. Assembly writes nothing of a leaf's
+    below its §6 but one-line rows, and :func:`record` one-line values (#604), so the last §6
+    heading is the one the human ticks, unless a note quotes one: a heading in a fence or a
+    comment is not taken when there are several (#710).
 
     ``whole_on_missing`` is the caller's fail-safe direction, as for :func:`_section`.
     """
-    return _section(text, NEEDS_HUMAN_HEADING, whole_on_missing=whole_on_missing, last=True)
+    return _section(text, NEEDS_HUMAN_HEADING, whole_on_missing=whole_on_missing)
 
 
 def open_needs_human(summary_path: Path) -> list[str]:
@@ -139,16 +262,32 @@ def open_needs_human(summary_path: Path) -> list[str]:
     fail-open — a malformed summary would report zero open items.
 
     The §6 it reads is the one ``assemble`` wrote, never a block a leaf quoted into §5
-    (:func:`_needs_human_section`)."""
+    (:func:`_needs_human_section`), and a box in an example there is no item (:func:`_rows`)."""
     if not summary_path.exists():
         return []
-    section = _needs_human_section(summary_path.read_text(encoding="utf-8"),
-                                   whole_on_missing=True)
-    return [
-        line.strip()
-        for line in section.splitlines()
-        if line.lstrip().startswith("- [ ]")
-    ]
+    return needs_human_rows(summary_path.read_text(encoding="utf-8"), ("- [ ]",),
+                            whole_on_missing=True)
+
+
+def needs_human_rows(text: str, boxes: tuple[str, ...] = _BOXES, *,
+                     whole_on_missing: bool = False) -> list[str]:
+    """§6's rows that open with one of ``boxes``, stripped. With no §6: none, or every such line
+    of the file, quoted or not, when ``whole_on_missing`` (as for :func:`_section`)."""
+    lines = text.splitlines()
+    span = _section_span(lines, NEEDS_HUMAN_HEADING)
+    at = _rows(lines, span) if span else range(len(lines) if whole_on_missing else 0)
+    return [lines[i].strip() for i in at if lines[i].lstrip().startswith(boxes)]
+
+
+def _rows(lines: list[str], span: tuple[int, int]) -> list[int]:
+    """The lines of the §6 at ``span`` that can be one of its rows. A box in a fence or a comment
+    that §6 opens and closes is a note's example, not something to clear (#710). While §6 leaves
+    a block open, though, its marks may pair the wrong way round, so an open box counts wherever
+    it stands: one stray fence must not take a row out of C6's sight."""
+    start, end = span
+    quoted, left = _blocks(lines[start:end])
+    return [i for i in range(start + 1, end) if not quoted[i - start]
+            or (left < end - start and lines[i].lstrip().startswith("- [ ]"))]
 
 
 def cleared_needs_human(summary_path: Path) -> list[str]:
@@ -165,13 +304,7 @@ def cleared_needs_human(summary_path: Path) -> list[str]:
     """
     if not summary_path.exists():
         return []
-    section = _needs_human_section(summary_path.read_text(encoding="utf-8"),
-                                   whole_on_missing=False)
-    return [
-        line.strip()
-        for line in section.splitlines()
-        if line.lstrip().startswith(("- [x]", "- [X]"))
-    ]
+    return needs_human_rows(summary_path.read_text(encoding="utf-8"), ("- [x]", "- [X]"))
 
 
 def ensure_needs_human_item(summary_path: Path, item: str) -> bool:
@@ -192,14 +325,14 @@ def ensure_needs_human_item(summary_path: Path, item: str) -> bool:
     if not summary_path.exists():
         return False
     lines = summary_path.read_text(encoding="utf-8").splitlines(keepends=True)
-    span = _section_span(lines, NEEDS_HUMAN_HEADING, last=True)
+    span = _section_span(lines, NEEDS_HUMAN_HEADING)
     if span is None:
         return False
     start, end = span
     want = " ".join(item.split()).casefold()
     rows = lines[start + 1:end]
-    for line in rows:
-        body = line.strip()
+    for i in _rows(lines, span):
+        body = lines[i].strip()
         for box in ("- [ ]", "- [x]", "- [X]"):
             if body.startswith(box) and " ".join(body[len(box):].split()).casefold() == want:
                 return False
@@ -234,12 +367,11 @@ def reopen_needs_human_item(summary_path: Path, item: str) -> bool:
     if not summary_path.exists():
         return False
     lines = summary_path.read_text(encoding="utf-8").splitlines(keepends=True)
-    span = _section_span(lines, NEEDS_HUMAN_HEADING, last=True)
+    span = _section_span(lines, NEEDS_HUMAN_HEADING)
     if span is None:
         return False
-    start, end = span
     want = " ".join(item.split()).casefold()
-    for i in range(start + 1, end):
+    for i in _rows(lines, span):
         line = lines[i]
         body = line.lstrip()
         for box in ("- [x]", "- [X]"):
@@ -277,9 +409,9 @@ def unrecordable(summary_path: Path) -> str:
     if not summary_path.exists():
         return "no SUMMARY.md"
     text = summary_path.read_text(encoding="utf-8")
-    section = _section(text, SIGNOFF_HEADING, whole_on_missing=False)
+    section = signoff_section(text)
     if not section:
-        return f"no '## {SIGNOFF_HEADING}' section"
+        return f"no '## {SIGNOFF_HEADING}' section that is clearly the driver's own"
     if not _OUTCOME_RE.search(section):
         return f"'## {SIGNOFF_HEADING}' has no '- Outcome:' field to record into"
     if not _needs_human_section(text, whole_on_missing=False):
@@ -336,8 +468,9 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
         new, n = pat.subn(repl, body, count=1)
         return (new, n) if n else (body, 0)
 
-    section = _section(text, SIGNOFF_HEADING, whole_on_missing=False)
-    updated, wrote_outcome = set_field(section, "Outcome", outcome)
+    lines = text.splitlines(keepends=True)
+    start, end = _section_span(lines, SIGNOFF_HEADING) or (0, 0)
+    updated, wrote_outcome = set_field("".join(lines[start:end]), "Outcome", outcome)
     # Asserted on the MATCH COUNT, not on the text changing: re-recording the same outcome
     # (the batch sweep defers an iterate-do, then the single-issue path applies it) is a
     # legitimate no-op whose text is identical, and treating that as a failure broke a real
@@ -365,12 +498,77 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
                 "'- Iteration delta (if iterating):' field — refusing to record an iterate "
                 "whose reason would be dropped before the next Do reads it. Re-run Check to "
                 "reassemble it.")
-    summary_path.write_text(text.replace(section, updated, 1), encoding="utf-8")
+    # By line position, not by finding §9's text: a note above it can quote a §9 that is
+    # byte-for-byte the real one, and the first match of that text is the quote (#710).
+    lines[start:end] = [updated]
+    summary_path.write_text("".join(lines), encoding="utf-8")
 
 
-def _section(text: str, heading_substr: str, *, whole_on_missing: bool,
-             last: bool = False) -> str:
-    """Return the body of the ``## ...`` section whose heading starts with the substr.
+def _around(lines: list[str]) -> tuple[list[str], list[str], int] | None:
+    """What a sign-off session must leave as it was for §9 to be put back: the words of the
+    heading above the driver's own §9 and of the one that ends it, and how many §9 headings stand
+    above §6, where none belongs. ``None``: no §9 is the driver's own."""
+    own = _own_signoff(lines)
+    if own is None:
+        return None
+    above = next((line for line in reversed(lines[:own.start]) if line.startswith("## ")), "")
+    return (above.split(), "".join(lines[own.end:own.end + 1]).split(),
+            sum(names(line, SIGNOFF_HEADING) for line in lines[:own.six]))
+
+
+def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
+    """Make §9 read as in ``before``, SUMMARY.md's text before a sign-off session, again (#710).
+    True when it had to be put back; False when it reads so already, or there is no SUMMARY.md to
+    read an outcome from; ``None`` when it cannot be shown to read so.
+
+    Only §9's own lines are replaced, so the §6 ticks and the §10 lines the session wrote are
+    kept. ``None`` when the file was not there, or not readable, before; when §9 is gone, or a
+    second one was added; and when it no longer stands between the two headings it stood between,
+    since its lines may then be another section's. Raises when the file cannot be read or written.
+    """
+    if not summary_path.exists():
+        return False
+    if before is None:
+        return None
+    lines = summary_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    was = before.splitlines(keepends=True)
+    if _around(lines) != _around(was):
+        return None
+    span, had = _section_span(lines, SIGNOFF_HEADING), _section_span(was, SIGNOFF_HEADING)
+    if span is None or had is None or lines[slice(*span)] == was[slice(*had)]:
+        return False
+    lines[slice(*span)] = was[slice(*had)]
+    summary_path.write_text("".join(lines), encoding="utf-8")
+    now = signoff_section(summary_path.read_text(encoding="utf-8"))
+    return True if now == signoff_section(before) else None
+
+
+def reopen_hidden_rows(summary_path: Path, before: str) -> list[str]:
+    """Add back, open, each §6 row that was open in ``before``, SUMMARY.md's text before a
+    sign-off session, and that C6 no longer sees although the file still has it, open: in an
+    example (:func:`_rows`), or outside §6. Returns them. So an example's box can be left out of
+    C6 without a stray fence, or one put around a row, clearing what nobody ticked (#710)."""
+    lines = summary_path.read_text(encoding="utf-8").splitlines()
+    span = _section_span(lines, NEEDS_HUMAN_HEADING)
+    if span is None:
+        return []   # C6 then reads the whole file, and nothing is recorded (:func:`unrecordable`)
+    was = [row[5:] for row in needs_human_rows(before)]
+
+    def row_of(line: str) -> str:
+        """The row a box line is: the longest it opens with, since a note may follow its text."""
+        return max((row for row in was if line.strip()[5:].startswith(row)), key=len, default="")
+    rows = set(_rows(lines, span))
+    seen = {row_of(lines[i]) for i in rows if lines[i].lstrip().startswith(_BOXES)}
+    unseen = {row_of(line) for i, line in enumerate(lines)
+              if i not in rows and line.lstrip().startswith("- [ ]")}
+    hidden = [row for row in needs_human_rows(before, ("- [ ]",)) if row[5:] in unseen - seen]
+    for row in hidden:
+        ensure_needs_human_item(summary_path, row[5:].strip())
+    return hidden
+
+
+def _section(text: str, heading: str, *, whole_on_missing: bool) -> str:
+    """Return the ``## ...`` section ``heading`` names, §6 or §9, its heading line included.
 
     ``whole_on_missing`` says what an ABSENT heading means. It has no default because the
     two callers need opposite answers — their failure directions are opposite:
@@ -389,35 +587,29 @@ def _section(text: str, heading_substr: str, *, whole_on_missing: bool,
     is a live input, not a theoretical one.
 
     Which headings count is :func:`heading_is` — a prefix plus a boundary, so a lookalike
-    cannot pose as the section.
-
-    When the heading occurs more than once, the FIRST wins — unless ``last``, which takes the
-    last one. The §6 readers pass it (:func:`_needs_human_section` says why); every other
-    caller keeps the first.
+    cannot pose as the section — and which of several is :func:`_section_span`.
     """
     lines = text.splitlines(keepends=True)
-    span = _section_span(lines, heading_substr, last=last)
+    span = _section_span(lines, heading)
     if span is None:
         return text if whole_on_missing else ""
     return "".join(lines[span[0]:span[1]])
 
 
-def _section_span(lines: list[str], heading_substr: str, *,
-                  last: bool) -> tuple[int, int] | None:
+def _section_span(lines: list[str], heading: str) -> tuple[int, int] | None:
     """``(start, end)`` line indices of the section :func:`_section` returns, or ``None`` when
-    no heading names it — for a caller that must write back into that section, at that
-    position."""
-    start = None
-    for i, line in enumerate(lines):
-        if line.startswith("## ") and heading_is(line[3:].lstrip(), heading_substr):
-            start = i
-            if not last:
-                break
-    if start is None:
-        return None
-    end = len(lines)
-    for j in range(start + 1, len(lines)):
-        if lines[j].startswith("## "):
-            end = j
-            break
-    return start, end
+    there is none — for a caller that must write back into that section, at that position.
+
+    §9 is the driver's own (:func:`_own_signoff`). §6 is the last one above that which no block
+    quotes; of several, none when a block is left open there. It runs to the driver's own
+    closing sections (:class:`_Own`), or to the end of a file without them, so no heading in a
+    note takes the rows below it out of C6's sight."""
+    own = _own_signoff(lines)
+    if heading == SIGNOFF_HEADING:
+        return (own.start, own.end) if own else None
+    top = own.top if own else len(lines)
+    found = [i for i in range(top) if names(lines[i], heading)]
+    if len(found) > 1:
+        quoted, left = _blocks(lines[:top])
+        found = [i for i in found if not quoted[i] and left == top]
+    return (found[-1], top) if found else None
