@@ -1067,6 +1067,40 @@ def _table_header(lines: list[str], i: int) -> list[str]:
             for c in lines[i].strip().strip("|").split("|")]
 
 
+# How a marker line in build-notes.md names an external dependency (#1252): in one of four forms,
+# right after the words `external dependency`. Emphasis and whitespace around the words or the
+# name carry no meaning, and neither does a backtick that touches the words.
+_DEP_MARKER_RE = re.compile(r"[-*+_\s]*needs-human", re.IGNORECASE)
+_EMPHASIS = r"[\s*_]*"  # and whitespace
+_SPACED_DASH = rf"\s{_EMPHASIS}[—–-]+(?=[*_`]*(?:\s|$))"
+_DEP_NAME_RE = re.compile(rf"""external\ dependency[*_`]*(?:
+      {_EMPHASIS}(?::|[—–-]+)(?P<value>.*?)(?=$|{_SPACED_DASH})    # a separator, then a value
+    | {_EMPHASIS}\((?![\s*]*\))(?P<inside>[^)]*)                   # a parenthesis, if not empty
+    | \s{_EMPHASIS}(?P<code>`+[^`]*`*)                             # a code span, closed or not
+    | {_EMPHASIS}\s(?P<word>[^\s(]*[^\s(:*]\**)                    # ONE bare word, not `word:`
+      (?={_EMPHASIS}(?:\(|$)|{_SPACED_DASH})
+    )""", re.VERBOSE | re.IGNORECASE)
+# `none` or `n/a`, with or without a final period, is no name. Nothing but emphasis and a closed code
+# span may stand around it: `` `none — legacy` ``, `` `none`` `` and `none..` are names.
+_DEP_NONE_RE = re.compile(r"[\s*]*(`*)(?:none|n/a)(?:\.\1|\1(?:[\s*]*\.)?)[\s*]*", re.IGNORECASE)
+# That code span may also open at the words: `` `external dependency: none` ``.
+_NONE_SPAN_RE = re.compile(
+    r"((?<!`)(`+)external dependency[^`]*(?:none|n/a)\.?)\s*\2", re.IGNORECASE)
+# `_` is emphasis only in a pair, and the innermost pair comes first. A lone `_`, as in `none_`, is
+# part of the name.
+_UNDERSCORE_PAIR_RE = re.compile(r"(?<!\w)_((?:[^_]|(?<=\w)_)*?[^\s_])_(?![^\W_])")
+
+
+def _names_external_dep(line: str) -> bool:
+    """Whether marker ``line`` names a dependency right after some occurrence of the words
+    ``external dependency``. A separator with nothing after it counts: the name was left out."""
+    while _UNDERSCORE_PAIR_RE.search(line):
+        line = _UNDERSCORE_PAIR_RE.sub(r"*\1*", line)  # `*` is always emphasis
+    line = _NONE_SPAN_RE.sub(r"\1", line)  # the end of that span is no part of the name
+    return any(not _DEP_NONE_RE.fullmatch(form[form.lastgroup])
+               for form in _DEP_NAME_RE.finditer(line))
+
+
 def _declared_external_deps(build_notes_text: str) -> list[str]:
     """Builder-declared external dependencies (#250) → §6 items.
 
@@ -1076,15 +1110,23 @@ def _declared_external_deps(build_notes_text: str) -> list[str]:
     reach the human. The builder marks each with a line
     ``NEEDS-HUMAN external dependency: <dep> — <what it blocks>`` (see agents/builder.md);
     this lifts them into §6 deterministically, independent of the reviewer and the gate set.
-    Match is bullet- and case-insensitive; the remainder after the marker becomes the item.
+
+    A line is a marker when only ``-``, ``*``, ``+``, ``_`` and whitespace stand before
+    ``NEEDS-HUMAN``; what follows it becomes the item. Upper and lower case are the same. The
+    line counts when a dependency stands right after the words ``external dependency``, anywhere
+    in it (#1252): a separator (``:`` or a dash) and a value, a parenthesis, a code span, or one
+    bare word that ends the line or stands before a spaced dash or a ``(``. A separator with
+    nothing after it counts too: the name was left out. ``none`` and ``n/a`` name nothing, and
+    neither does prose: a sentence that wraps just before ``NEEDS-HUMAN``, or a bare word that
+    runs on (``protoc is missing``). Each line is read on its own, and one that can be read
+    either way counts: a false item costs the human one tick, a dropped declaration hides a gap.
     """
     items: list[str] = []
     seen: set[str] = set()
     for line in build_notes_text.splitlines():
-        s = line.strip().lstrip("-*").strip()
-        low = s.lower()
-        if low.startswith("needs-human") and "external dependency" in low:
-            item = s[len("needs-human"):].lstrip(" —:-").strip()
+        marker = _DEP_MARKER_RE.match(line)
+        if marker and _names_external_dep(line):
+            item = line[marker.end():].lstrip(" —:-").strip()
             if item and item.lower() not in seen:
                 seen.add(item.lower())
                 items.append(item)
