@@ -764,6 +764,38 @@ grounds every citation there and is told **not** to wander into other
 checkouts on the machine — without this it can't ground, or hunts the
 filesystem for "the target" (issue #75).
 
+#### The reviewer's vendor
+
+The reviewer is meant to run on a different vendor from the builder
+(ADR-0005), and two things check that (issue #710). Both compare the `family`
+names, trimmed and case-folded. An unset reviewer family is `claude`; an unset
+builder family, or `other` or `generic` on both sides, cannot be told apart.
+
+- **`pdca doctor`** prints a `reviewer vendor` row when both are command
+  leaves. Different families are `OK`. The same family is a REQUIRED `MISSING`,
+  so doctor exits 1, until you record why; it is then a `WARN` quoting you:
+
+  ```toml
+  [leaves.reviewer]
+  same_family_reason = "single-vendor org; the maintainer re-reads every review"
+  ```
+
+  Families that cannot be told apart are a `WARN`, never required. So is a
+  `[[leaves.builder_variant]]` or `[[leaves.builder_escalation]]` rung that is
+  not known to be another vendor than the reviewer, while the base builder is.
+- **Every Check** whose reviewer ran on the family of the builder that actually
+  ran (a routed variant or an escalation rung counts) adds one open §6 row
+  saying the review was not independent, quoting `same_family_reason` when it
+  is set. When the families cannot be told apart, the row says that instead.
+  Check records both leaves in `check-reviewer.json` beside the review, so a
+  later re-assembly under another configuration gives the same row. A review no
+  such record goes with (an older harness filed it, or the record was not
+  written) gets a row saying so, and only a new review takes that row away, not
+  a change of configuration. There is no row when no reviewer filed a review (a
+  close, a confirmed missing dependency, a reviewer that failed) or either leaf
+  is a stub. Each Check decides the row again: it blocks `--accept` until you
+  tick it, but it never stops an auto-iterate rebuild and is never deferred.
+
 #### Runtime tests that bind a loopback socket
 
 That isolation sandbox is a *temp working directory*, not an OS jail. The jail
@@ -1625,6 +1657,47 @@ COMPLETE. The guard reads the §6 the driver assembled, the last
 `## 6. NEEDS-HUMAN` heading in the file: a reviewer that quotes a §6 block in
 its report puts that quote in §5, above the real one, and a box ticked in the
 quote doesn't count.
+
+**What the sign-off session leaves in §9 is never believed** (ADR-0025, issue
+#710). The session needs `Edit`, `Write` and `Bash` on the bundle to tick §6
+and write `signoff-decision`, so nothing stops it writing an outcome into §9.
+Instead, the driver puts §9's own lines back as they were once the session
+ends, however it ends. Your §6 ticks and notes and your §10 lines are kept.
+The decision in `signoff-decision` is then applied as usual: C6 refuses an
+accept while a §6 row is open, and `signoff.record` writes §9 otherwise. A
+stderr line names the bundle and says the outcome was not the driver's. A
+`pdca signoff` you run from another shell while the session is open is undone
+the same way, so sign off again.
+
+If §9 cannot be put back (it was removed or doubled, another section's lines
+ended up in it, or the file cannot be written), `SUMMARY.md` is moved aside and
+the bundle reassembles. If that fails too, the run publishes, folds and accepts
+nothing of the bundle, exits 1, and names the file to repair. No marker is
+written, so repair the file before a later command reads it.
+
+Only the driver's own §9 counts: the one `## 9. Check sign-off` heading, from
+`## 6.` on, that no code fence or HTML comment quotes. So a §6 or §10 note can
+quote a filled-in §9: the quote is kept, is not the outcome and is no second
+§9. When it isn't clear which §9 is the driver's, none counts, and the file is
+moved aside. A comment opens at the start of a line or list item, or after a
+block-level tag such as `<div>`; a `<!--` after other text quotes nothing. It
+isn't clear, for example, when
+
+- a second one stands there unquoted;
+- a fence opened in §6 is closed only below §9;
+- a note copies all four closing headings, `## 7.` to `## 10.`, and there is a
+  quote in §6, be it that copy or another one.
+
+A `## 6. NEEDS-HUMAN` or `## 9. Check sign-off` line in the text assembly pastes
+above §6, such as the review, goes down a level.
+
+A box in a code fence or an HTML comment in §6 is an example, not a row, so a
+note's `- [ ] example only` holds no accept back. A fence or comment that is
+never closed quotes nothing there. While §6 has one, every open box in it
+counts, an example's too, since one fence too many turns the pairs around. A
+row that was open before the session, and that the session left open in such an
+example or outside §6, is open in §6 again once the session ends; a stderr line
+names it.
 
 ### The four dispositions, mechanically
 

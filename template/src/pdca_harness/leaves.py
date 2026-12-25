@@ -3238,6 +3238,15 @@ def select_builder(d: Path, cfg: Config, n: int) -> LeafConfig:
     return builder
 
 
+def stub_builder(d: Path, cfg: Config) -> bool:
+    """Whether the builder configured for the bundle's current attempt is a stub. False when the
+    configuration does not say, as with a rung whose ``min_iteration`` is no number."""
+    try:
+        return select_builder(d, cfg, attempt_no(d)).mode != "command"
+    except (TypeError, ValueError):
+        return False
+
+
 def _argv_pinned(argv: list[str], token: str) -> str | None:
     """The value ``token`` is pinned to in ``argv``, or ``None`` when ``token`` is absent.
 
@@ -6247,10 +6256,57 @@ def run_review(d: Path, cfg: Config) -> None:
     inputs = reviewer_input_paths(d)
     assert (d / "build-notes.md") not in inputs, "independence contract violated"
 
-    if cfg.reviewer.mode == "command":
-        _run_review_sandboxed(d, cfg)
-        return
-    _stub_review(d, cfg)
+    # An earlier review's record goes first, so it can never pass for this one's when this one's
+    # is not written (#710). One that cannot be removed raises, before anything is filed.
+    (d / state.REVIEWER_RECORD).unlink(missing_ok=True)
+    if cfg.reviewer.mode != "command":
+        _stub_review(d, cfg)
+    elif not _run_review_sandboxed(d, cfg):
+        return   # the bundle holds a placeholder: no reviewer's review to record
+    _record_review_leaves(d, cfg)
+
+
+def _record_review_leaves(d: Path, cfg: Config) -> None:
+    """Record who filed this round's review and who built what it reviewed
+    (:data:`state.REVIEWER_RECORD`, #710), for §6's vendor row
+    (``assemble.reviewer_vendor_item``). The builder is the one Do recorded for THIS attempt, so
+    a routed variant or an escalation rung counts. Where Do recorded none it is null for a
+    stub, which records none, and ``""``, unknown, otherwise: an earlier round's entry says
+    nothing about this one. A record that cannot be written costs the round nothing: §6 then
+    says that none goes with this review."""
+    built = _last_attempt(d)
+    if built.get("n") == attempt_no(d):
+        builder = str(built.get("family") or "")
+    else:
+        builder = None if stub_builder(d, cfg) else ""
+    try:
+        rec = {"review_sha256": _review_digest(d),
+               "reviewer": cfg.reviewer.family if cfg.reviewer.mode == "command" else None,
+               "builder": builder, "same_family_reason": cfg.reviewer_same_family_reason}
+        _replace_record(d / state.REVIEWER_RECORD,
+                        json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"leaves: {d.name} — could not write {state.REVIEWER_RECORD} ({exc}); §6 will say "
+              "that no reviewer record goes with this review", file=sys.stderr)
+
+
+def _review_digest(d: Path) -> str:
+    return hashlib.sha256((d / "check-review.md").read_bytes()).hexdigest()
+
+
+def review_leaves(d: Path) -> dict | None:
+    """What :func:`_record_review_leaves` recorded for the review now in the bundle, or
+    ``None``: there is no record, it does not say what each leaf was, or it goes with another
+    review — one a close note, an older harness or a hand has since written over."""
+    try:
+        rec = json.loads((d / state.REVIEWER_RECORD).read_text(encoding="utf-8"))
+        if rec["review_sha256"] == _review_digest(d) and all(
+                rec[leaf] is None or isinstance(rec[leaf], str)
+                for leaf in ("reviewer", "builder")):
+            return rec
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return None
 
 
 def review_never_ran(d: Path) -> bool:
@@ -6316,8 +6372,9 @@ def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: P
     return None
 
 
-def _run_review_sandboxed(d: Path, cfg: Config) -> None:
-    """Run the reviewer in a temp dir holding ONLY the reviewer inputs.
+def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
+    """Run the reviewer in a temp dir holding ONLY the reviewer inputs; True iff it filed a
+    review, False when the bundle holds the placeholder for one.
 
     This makes the independence contract mechanical, not prompt-based: with the
     reviewer's cwd containing no build-notes.md, the builder's framing cannot
@@ -6346,7 +6403,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
             _review_unavailable(d, reason, failure=failure, error_log=error_log)
 
         if (got := _confine_and_seed(cfg, cfg.reviewer, sandbox, error_log, unavailable)) is None:
-            return
+            return False
         reviewer, profile, flags, preflight = got
         # Ground citations on the brief's target checkout (#75): name it via $PDCA_TARGET
         # so the reviewer doesn't wander into unrelated checkouts. For a bundle WITH a
@@ -6381,7 +6438,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
         # attempt's stream, and the shared account turns it into `sandbox-empty`.
         bash = _BashSandboxProbe()
         empty = "reviewer produced no check-review.md"
-        _LeafHarvest(
+        return _LeafHarvest(
             produced=sandbox / "check-review.md", dest=d / "check-review.md",
             unavailable=unavailable,
             failed_reason="reviewer leaf failed",
@@ -6463,7 +6520,7 @@ def _review_unavailable(d: Path, reason: str, *, failure: str = _FAIL_SUBSTANTIV
     the placeholder points at it."""
     print(f"leaves: {d.name} — advisory review unavailable ({reason})", file=sys.stderr)
     (d / "check-review.md").write_text(
-        "# Advisory review — NOT COMPLETED\n\n"
+        f"{assemble.REVIEW_NOT_COMPLETED}\n\n"
         f"The reviewer did not produce a verdict table ({reason}).\n\n"
         + _unavailable_classification(failure, error_log)
         # Defined in `assemble`, which recognises this exact row as no verdict (#409).
@@ -6684,17 +6741,18 @@ def _resolved_builder_family(d: Path) -> str:
     *resolved* fact, so it holds whichever way the backend was chosen — an explicit
     ``Do model`` (#167), difficulty routing (#134) or escalation (#135). Best-effort: an
     absent / garbled file ⇒ ``""`` (unknown), never a crash."""
-    path = d / "loop-telemetry.json"
-    if not path.exists():
-        return ""
+    return str(_last_attempt(d).get("family", "") or "")
+
+
+def _last_attempt(d: Path) -> dict:
+    """The last attempt ``loop-telemetry.json`` records, or ``{}``: none, or a garbled file.
+    The file outlives an iterate, so ``n`` says whose attempt it is (:func:`attempt_no`)."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        attempts = data.get("attempts") if isinstance(data, dict) else None
-        if attempts:
-            return str(attempts[-1].get("family", "") or "")
-    except (ValueError, OSError, AttributeError, IndexError):
-        pass
-    return ""
+        data = json.loads((d / "loop-telemetry.json").read_text(encoding="utf-8"))
+        last = data["attempts"][-1]
+    except (ValueError, OSError, KeyError, TypeError, IndexError):
+        return {}
+    return last if isinstance(last, dict) else {}
 
 
 def _decorrelation_note(d: Path, msg: str) -> None:

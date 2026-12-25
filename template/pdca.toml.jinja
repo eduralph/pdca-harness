@@ -616,7 +616,9 @@ argv = []
 # Check reviewer (advisory; build-notes withheld via a sandbox). Cross-vendor
 # decorrelation is the default and the ideal — a DIFFERENT family from the builder
 # (INTEGRATION §4). `--agent reviewer` (same family as the builder) is the
-# documented FALLBACK only; it weakens the independence Check relies on.
+# documented FALLBACK only; it weakens the independence Check relies on, so
+# `{{ cli_name }} doctor` FAILS on it until `[leaves.reviewer] same_family_reason` records
+# why, and every such Check adds a §6 row (#710).
 # The cheap-model SIZE judgment (issue #320) — advisory, optional, off by default.
 #
 # Answers the one question the structural estimator provably cannot: how many
@@ -698,10 +700,17 @@ agent = "reviewer"
 argv = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
 {% elif reviewer_family == "claude" -%}
 # Same-family fallback (weakens Check independence — prefer a cross-vendor reviewer).
+# With a claude builder, `{{ cli_name }} doctor` fails its "reviewer vendor" row until
+# `same_family_reason` (below) records why (#710).
 argv = ["claude", "-p", "--agent", "reviewer", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Bash,Grep,Glob"]
 {% else -%}
 argv = []
 {% endif %}
+# `same_family_reason` — WHY you accept a reviewer of the builder's own vendor family (#710).
+# Until it is set, `{{ cli_name }} doctor` fails its "reviewer vendor" row on one, REQUIRED;
+# then that row is a WARN. Both it and the §6 row every such Check adds quote the reason.
+# Ignored while the families differ; a non-string or blank value counts as absent.
+# same_family_reason = "single-vendor org; the maintainer re-reads every review"
 # Interactive leaves — the human-in-the-loop touch points (Plan, Sign-off, Publish,
 # Act) hand the terminal to a seeded model+human REPL, chosen by `interactive_family`
 # ({{ interactive_family }}). Claude gets a `claude --agent <name>` REPL; codex gets a

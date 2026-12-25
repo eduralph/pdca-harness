@@ -278,6 +278,10 @@ class Config:
     # variable that refuses a Check leaf, stays required whatever it says. Stripped; "" (the
     # default) ⇒ no reason recorded.
     leaf_posture_reason: str = ""
+    # WHY this instance accepts a Check reviewer of the builder's own vendor family
+    # ([leaves.reviewer] same_family_reason, issue #710): until it says so, `pdca doctor` fails
+    # its "reviewer vendor" row. Stripped; "" (the default) ⇒ no reason recorded.
+    reviewer_same_family_reason: str = ""
     # The claude Do builder's own sandbox ([leaves.builder] sandbox, issue #1054). A claude
     # builder runs in its output directory under a seeded, fail-closed Claude Code sandbox
     # (`leaves._seed_claude_builder`), and Do refuses to launch it on a host whose sandbox
@@ -742,6 +746,14 @@ class Config:
             print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
                   f"{_reason!r} — treating it as ABSENT (no reason recorded, so `doctor` keeps "
                   "every weaker reviewer sandbox posture row required).", file=sys.stderr)
+        # …and the operator's reason for a Check reviewer of the builder's own vendor family
+        # (issue #710). It turns a REQUIRED row into a WARN, so it fails CLOSED the same way.
+        _sfr = leaves.get("reviewer", {}).get("same_family_reason")
+        reviewer_same_family_reason = _sfr.strip() if isinstance(_sfr, str) else ""
+        if _sfr is not None and not reviewer_same_family_reason:
+            print(f"config: [leaves.reviewer] same_family_reason must be a non-empty string, got "
+                  f"{_sfr!r} — treating it as ABSENT (so `doctor` keeps a same-family reviewer "
+                  "vendor row required).", file=sys.stderr)
         # …and the claude builder's sandbox opt-out (issue #1054). The other way up from the
         # grant above: this key turns a confinement OFF, so only the boolean `false` does that.
         _bsb = leaves.get("builder", {}).get("sandbox", True)
@@ -936,6 +948,7 @@ class Config:
             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
             leaf_network_access=leaf_network_access,
             leaf_posture_reason=leaf_posture_reason,
+            reviewer_same_family_reason=reviewer_same_family_reason,
             builder_sandbox=builder_sandbox,
             advisory_selection=advisory_selection,
             plan_advisory_leaves=plan_advisory_leaves,

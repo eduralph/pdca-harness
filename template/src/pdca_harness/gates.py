@@ -93,7 +93,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, do_safety, lane, merged, progress, rubric, state, worktree
+from . import brief, do_safety, lane, merged, progress, rubric, signoff, state, worktree
 from .config import Config
 
 # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
@@ -155,10 +155,6 @@ def _gates_record(d: Path) -> dict | None:
         return None
 
 
-_SIGNOFF_SECTION = re.compile(r"^##[^\n]*Check sign-off[^\n]*\n(.*?)(?=^##\s|\Z)",
-                              re.MULTILINE | re.DOTALL)
-
-
 def _signoff_date(d: Path) -> str:
     """A recency key for ordering frozen cycles — the ISO date in the §9 (``Check
     sign-off``) section of SUMMARY.md, or "" when none. Scoped to §9 so an ISO date in an
@@ -167,8 +163,7 @@ def _signoff_date(d: Path) -> str:
     s = d / "SUMMARY.md"
     if not s.exists():
         return ""
-    block = _SIGNOFF_SECTION.search(s.read_text(encoding="utf-8"))
-    dm = _PROMO_DATE.search(block.group(1)) if block else None
+    dm = _PROMO_DATE.search(signoff.signoff_section(s.read_text(encoding="utf-8")))
     return dm.group(1) if dm else ""
 
 

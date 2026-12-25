@@ -17,9 +17,9 @@ tags:
 
 | # | Goal | Scenario | Expected response |
 |---|------|----------|-------------------|
-| Q1 | Integrity of the accept | A leaf writes `- Outcome: accepted` into §9 | Refused; the bundle stays AWAITING_SIGNOFF. A builder's or a sizer's write into the bundle is caught since 0.60, with the limits Q8 gives. **[OPEN]** not enforced for the sign-off session yet (#710). |
+| Q1 | Integrity of the accept | A leaf writes `- Outcome: accepted` into §9 | Refused; the bundle stays AWAITING_SIGNOFF. A builder's or a sizer's write into the bundle is caught since 0.60, with the limits Q8 gives. §9 is put back once the sign-off session ends, so what it writes there never decides state (ADR-0025, #710); a driver killed during the session is #854. |
 | Q2 | Integrity of the accept | The human records `accept` while one §6 row is open | Refused by C6 with the open rows listed. |
-| Q3 | Independent review | Builder and reviewer resolve to the same vendor | Refused by `doctor`, or a recorded exemption adds a §6 note. **[OPEN]** #710. |
+| Q3 | Independent review | Builder and reviewer resolve to the same vendor | Refused by `doctor`, or a recorded exemption (`[leaves.reviewer] same_family_reason`) makes it a warning; either way each such Check adds a §6 note (#710). |
 | Q4 | Resumability | `^C` during a wave; the command is re-run | Every bundle resumes from its files; nothing is redone that has an artifact. |
 | Q5 | Maintainer attention | A bundle reaches sign-off | Every §6 row needs a person; the ritual rate is reported. **[OPEN]** #712. |
 | Q6 | Cost awareness | Act reviews a window of bundles | Tokens per bundle and per round are reported. **[OPEN]** #711, #718. |
@@ -34,7 +34,7 @@ tags:
 
 | # | Risk or debt | Evidence | Addressed by |
 |---|---|---|---|
-| R1 | Accept-path holes on the interactive path | Sign-off session can edit §9; vendor rule unchecked. The third hole of the review, an unconfined claude builder, closed in 0.60 (#1054) | #710 (0.61) |
+| R1 | Accept-path holes on the interactive path | Closed: a §9 the sign-off session edits is put back (ADR-0025), and `doctor` and §6 check the vendor rule (#710). The third hole of the review, an unconfined claude builder, closed in 0.60 (#1054) | #710 (0.61) |
 | R2 | Check produces ritual | `Confidence: medium` hardcoded (`assemble.py:622`); ~30% of 1,263 §6 rows can never be cleared by a leaf (review) | #717, step 1 (#712) |
 | R3 | No cost or time bound on leaves | `_invoke` passes no timeout (`leaves.py:899`); a memory bound exists (#420) but no token record anywhere | step 2 (#711) |
 | R4 | Scope and weight | 43,718 driver lines, up from 28,046 at the review; `leaves.py` 11,470; `integrate.py` 3,408; cyclic imports; two drivers | steps 2–4, #1059 |

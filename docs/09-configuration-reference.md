@@ -168,6 +168,12 @@ sign-off and the publisher in Check; `act` in Act. Keys every leaf table takes:
 |---|---|---|
 | `sandbox` | `true` | A claude builder (and a variant or escalation rung of family `claude`) runs in its Do output directory under the seed the driver writes there, with Claude Code's sandbox on and fail-closed; Do refuses to launch it on a host where that sandbox cannot start ([04](04-do.md#where-the-claude-builder-runs-issue-1054)). `false` is the opt-out for such a host: no `sandbox` block is seeded, everything else stays, and every Do prints one line saying the builder ran unconfined. Such a Do is refused when anything else writes the bundle root while it runs, so run it serially (`[driver].lanes = 1`). It is also refused before launch while a symbolic link to a directory (a linked `completed/`) stands there. Only the boolean `false` turns it off; any other value keeps it on, with a note. |
 
+`[leaves.reviewer]` alone also takes:
+
+| Key | Default | What it does |
+|---|---|---|
+| `same_family_reason` | unset | Why you accept a reviewer of the builder's own vendor family. Without it, `pdca doctor`'s `reviewer vendor` row is a REQUIRED failure while a command-mode reviewer and builder share a family; with it, a warning quoting it. Either way every such Check adds a §6 row, quoting it too. Ignored while the families differ. A non-string or blank value counts as unset, with a note ([05](05-check.md#the-reviewers-vendor)). |
+
 Array tables that extend a leaf:
 
 | Table | Keys | What it does |

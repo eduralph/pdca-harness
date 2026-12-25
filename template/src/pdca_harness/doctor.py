@@ -310,6 +310,56 @@ def _posture(cfg: Config, gaps: list[str], fix: str, ok: str) -> tuple[str, str,
     return MISSING, f"{weaker} — {fix}, or record why in {_POSTURE_REASON}", True
 
 
+def _reviewer_vendor(cfg: Config) -> tuple[str, str, bool] | None:
+    """``(status, hint, required)`` for the "reviewer vendor" row (#710), or None — no row —
+    when the reviewer or the builder is a stub. ``families.same_vendor`` decides, as for a
+    Check's §6 row (``assemble.reviewer_vendor_item``).
+
+    Shaped as :func:`_posture`: the same family is a REQUIRED MISSING naming both remedies,
+    unless ``same_family_reason`` records why — then a WARN quoting it, NOT required, or the
+    reason could never unblock the row. Families that cannot be told apart are a WARN, never
+    required. So is a builder variant or escalation rung not known to be on another family than
+    the reviewer, while the base builder is: §6 goes by the builder that ran, so each rung is
+    read as Do builds it (``leaves._leaf_from_spec``). Otherwise OK, whatever reason is set."""
+    from . import families, leaves  # lazy: doctor stays import-light
+    rev, bld = cfg.reviewer, cfg.builder
+    if rev.mode != "command" or bld.mode != "command":
+        return None
+
+    def named(family: str) -> str:
+        return f"family '{str(family or '').strip() or 'unset'}'"
+    rev_fam = named(families.reviewer_family(rev.family))
+    same = families.same_vendor(rev.family, bld.family)
+    if same is None:
+        return (WARN, f"cannot tell whether the reviewer ({rev_fam}) and the builder "
+                      f"({named(bld.family)}) are different vendors — set a known `family` on "
+                      "[leaves.builder] and [leaves.reviewer]; until then each Check records a "
+                      "§6 row saying so", False)
+    if same:
+        both = f"reviewer and builder are both {rev_fam}, so Check's review is not independent"
+        key = "[leaves.reviewer] same_family_reason"
+        reason = cfg.reviewer_same_family_reason   # `Config.load` reads anything unusable as ""
+        if reason:
+            return (WARN, f"{both} — accepted by {key} {json.dumps(reason, ensure_ascii=False)}; "
+                          "each Check records a §6 row saying so", False)
+        return (MISSING, f"{both} (ADR-0005) — give [leaves.reviewer] a different `family` and "
+                         f"argv, or record why in {key}", True)
+    rungs = []
+    for kind, specs in (("builder_variant", cfg.builder_variants),
+                        ("builder_escalation", cfg.builder_escalation)):
+        for i, spec in enumerate(specs):
+            rung = leaves._leaf_from_spec(spec, bld)
+            other = families.same_vendor(rev.family, rung.family) is False
+            if rung.mode == "command" and not other:
+                rungs.append(f"[[leaves.{kind}]] {spec.get('id') or spec.get('model') or i} "
+                             f"({named(rung.family)})")
+    if rungs:
+        return (WARN, f"not every builder Do may run is known to be another vendor than the "
+                      f"reviewer ({rev_fam}): {', '.join(rungs)} — a bundle built there gets a "
+                      "§6 row saying so", False)
+    return OK, f"reviewer {rev_fam}, builder {named(bld.family)}", False
+
+
 def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]:
     """The posture row of one Check reviewer or advisory, from its spawn's reading (#917)."""
     if reading.confinement is None:
@@ -1126,6 +1176,10 @@ def run(cfg: Config, *, strict: bool = False) -> int:
             r.row(auth[0], label, auth[1])
         else:
             r.row(OK, label)
+
+    vendor = _reviewer_vendor(cfg)
+    if vendor is not None:
+        r.row(vendor[0], "reviewer vendor", vendor[1], required=vendor[2])
 
     print()
     print("== contribution (gh) ==")

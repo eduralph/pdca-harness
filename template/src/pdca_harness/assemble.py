@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, doctor, size_signal, state
+from . import brief, doctor, signoff, size_signal, state
 from .config import Config
 from .gates import PENDING, canonical_elements, pending_item
 
@@ -386,6 +386,70 @@ def _items_from_artifact(text: str, *, allow_standing: bool = False,
             for it in items]
 
 
+# How a check-review.md opens that the harness wrote in the reviewer's place: no reviewer ran (a
+# close disposition, `driver._close_review_note`; a confirmed missing dependency,
+# `dependency_halt.blocked_review_note`), or one filed nothing (`leaves._review_unavailable`).
+# They write it from here, so `reviewer_vendor_item` can tell such a file by its text (#710).
+REVIEW_SKIPPED = "# Advisory review — SKIPPED"
+REVIEW_NOT_COMPLETED = "# Advisory review — NOT COMPLETED"
+
+#: What every §6 row of :func:`reviewer_vendor_item` says something about, and is told by.
+_INDEPENDENT = "independent of the builder"
+
+
+def reviewer_vendor_item(d: Path, cfg: Config) -> str:
+    """The §6 row saying this Check's review was not independent of the builder (#710), or
+    ``""`` for none.
+
+    Both sides are the leaves of THIS round, as Check recorded them with the review
+    (``leaves.review_leaves``), whatever is configured when the summary is assembled again.
+    ``families.same_vendor`` decides, as for doctor's "reviewer vendor" row. The row for the same
+    family quotes the ``same_family_reason`` then in force, if any.
+
+    No row without a reviewer's own review: a close or halted bundle ran no reviewer, a failed
+    one filed nothing (§6 says each already), and a stub is no reviewer. Nor for a stub builder.
+    A review no record goes with gets a row naming that as the cause: no ``family`` set now would
+    change it. Only there does the configuration say whether a leaf is a stub, and never against
+    a row this bundle's SUMMARY.md, or one set aside, already has: only a new review takes that
+    one away.
+    """
+    from . import families, leaves  # local: leaves imports this module at load
+    review = d / "check-review.md"
+    if not review.exists():
+        return ""
+    ran = leaves.review_leaves(d)
+    if ran is None:
+        if review.read_text(encoding="utf-8").startswith((REVIEW_SKIPPED, REVIEW_NOT_COMPLETED)):
+            return ""
+        asked = any(_INDEPENDENT in row for old in d.glob("SUMMARY*.md")
+                    for row in signoff.needs_human_rows(
+                        old.read_text(encoding="utf-8", errors="replace")))
+        if not asked and (cfg.reviewer.mode != "command" or leaves.stub_builder(d, cfg)):
+            return ""
+        return (f"no reviewer record goes with this review ({state.REVIEWER_RECORD}: an older "
+                "harness filed the review, or its record was not written), so whether it was "
+                f"{_INDEPENDENT} is not known (ADR-0005) — confirm by hand which vendors ran, "
+                "then tick this; no configuration change clears it")
+    if ran["reviewer"] is None or ran["builder"] is None:
+        return ""
+    rev, bld = families.reviewer_family(ran["reviewer"]), ran["builder"].strip()
+    same = families.same_vendor(rev, bld)
+    if same is None:
+        built = f"family '{bld}'" if bld else "family not recorded"
+        return (f"Check's reviewer (family '{rev}') and the builder that ran ({built}) cannot be "
+                f"told apart as vendors, so whether this review was {_INDEPENDENT} is not known "
+                "(ADR-0005) — confirm its independence by hand, and for the next Check set a "
+                "known `family` on [leaves.builder] and [leaves.reviewer]")
+    if not same:
+        return ""
+    reason = ran.get("same_family_reason")
+    why = (f"; accepted by [leaves.reviewer] same_family_reason "
+           f"{json.dumps(reason, ensure_ascii=False)}" if reason else "")
+    return (f"Check's reviewer ran on family '{rev}', the same vendor as the builder that ran, "
+            f"so this review was not {_INDEPENDENT} (ADR-0005){why} — weigh it as such, or "
+            "re-run Check with a reviewer of another family")
+
+
 def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     """Every §6 item for this bundle, tagged IMPL / HUMAN, in the order §6 renders them.
 
@@ -418,6 +482,12 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
             # so the `no_verdict` callback above is never called for it.
             found = [it._replace(no_verdict=True) for it in found]
         items += found
+    # A reviewer on the vendor of the builder that ran is never silent (#710, ADR-0005). Like
+    # the advisory note above, the row is about this Check's own leaves, not the patch, and
+    # every Check decides it again — so no verdict: never deferred, never stops a rebuild.
+    vendor = reviewer_vendor_item(d, cfg)
+    if vendor:
+        items.append(NeedsHumanItem(vendor, HUMAN, no_verdict=True))
     # A gate that COULD NOT RUN is not builder-fixable — a rebuild cannot supply the missing
     # mechanic — so it is HUMAN regardless of its (gate-kind) element: it never causes an
     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check
@@ -614,7 +684,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
     # every wrapped field at its first line (#336). `fields` stays for everything that
     # genuinely wants one line.
     spec = functools.partial(brief.whole_field, d / "brief.md")
-    out = "\n".join(
+    above = "\n".join(
         [
             f"# Result — issue {issue} / {_one_line(spec('slug') or fields.get('defect', '')[:40])}",
             "",
@@ -642,26 +712,37 @@ def assemble_summary(d: Path, cfg: Config) -> None:
             review_text.strip(),
             advisory_block,
             *_settled_review_note(gates),
+        ]
+    )
+    # §5 pastes what leaves wrote. A `## 6. NEEDS-HUMAN` or `## 9. Check sign-off` line in it,
+    # quoted or not, goes down a level, so the two sections the driver reads back are the only
+    # ones of their name (#710).
+    own = (signoff.NEEDS_HUMAN_HEADING, signoff.SIGNOFF_HEADING)
+    seven, eight, nine, ten = signoff.END_HEADINGS
+    out = "\n".join(
+        [
+            "".join("#" + line if any(signoff.names(line, name) for name in own) else line
+                    for line in above.splitlines(keepends=True)),
             "",
             "## 6. NEEDS-HUMAN — items the human must clear before sign-off",
             _needs_human_block(needs_human),
             "",
-            "## 7. Proven / not proven",
+            seven,
             f"- Proven by which oracle: gates overall = {gates['overall']} (stub oracles).",
             "- Unproven / needs manual run: anything flagged in §6.",
             "",
-            "## 8. Ready-to-ship attachments",
+            eight,
             "- patch.diff",
             "- tracker-comment.md     (ALWAYS, every tracker item)",
             "- build-notes.md         (builder rationale — for the human, not the reviewer)",
             "",
-            "## 9. Check sign-off                     ← human completes Check here",
+            nine,
             "- Disposition confirmed / overridden:",
             "- Outcome:",
             "- Iteration delta (if iterating):",
             "- By / date:",
             "",
-            "## 10. Act candidates (hints for the next Act review)",
+            ten,
             *_plan_advisory_act_lines(d),
             "- (empty is the common case)",
             "",

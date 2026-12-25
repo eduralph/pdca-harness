@@ -106,6 +106,19 @@ them as pre-releases and skips them, so an instance moves onto a candidate only
 when asked: `copier update --vcs-ref vX.Y.0-rcN`. Updating from a candidate to
 the final `vX.Y.0` is an ordinary `copier update`.
 
+**A same-family reviewer fails `pdca doctor` (issue #710).** A reviewer of the
+builder's own vendor family, which the template allowed as a fallback, is now a
+REQUIRED failure of the `reviewer vendor` row, so step 4's `pdca doctor` exits 1 on
+it. Either give `[leaves.reviewer]` a different `family` and `argv`, or record why
+you accept it with `same_family_reason = "<why>"` in that table; the row is then a
+warning, and every Check adds a §6 row saying the review was not independent
+([05](05-check.md#the-reviewers-vendor)).
+
+A review an older harness filed has no `check-reviewer.json`, so a bundle in flight
+across the upgrade gets one §6 row that blocks accept, whatever the families, the next
+time its summary is assembled: "no reviewer record goes with this review". Setting
+`family` does not clear it. Confirm by hand which vendors ran, then tick it.
+
 **Merge mode refuses fork PRs (issue #806).** An operator who used
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on
 is now refused, and merges those PRs by hand.
