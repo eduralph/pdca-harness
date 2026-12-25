@@ -294,7 +294,7 @@ below is altered. Read it as a checklist of what a good spec contains for
 - **Citations expected:** Do must cite `path:line` on the base for every change. Peer
   callsites Do MAY open and should mirror: ... the `x-amz-request-id` stamp at the end of
   `handle` ... Stamp the `Server` header there, the same way, for the same reason. ...
-- **Prior-art check (triage cycles):** searched by affected path on `origin/main` at
+- **Prior-art check:** searched by affected path on `origin/main` at
   `a801997`. ... `gh pr list --state all --search "Server header"` → no PR, open or closed,
   has attempted one. The only prior attempt is #736's own four rounds
   (`results/issue_736/iteration-v{1,2,3,4}/`), whose header half was never refuted; this
@@ -472,7 +472,7 @@ is *why* the harness can automate Do and Check at all:
 | **External dependencies** | the [dependency guard](#entry-and-exit-the-guards-around-plan) at Plan exit (blocking, by default) + Check §6 as a backstop, reconciled against registered `[[doctor.checks]]` rows ([step 01](01-render-and-integrate.md)) | A missing build tool or service surfaces mid-cycle instead of preflighted — or worse, Do silently works around it |
 | **Test file** | Do (ship it here), C4 gate (run it) | The C4 red→green proof has nothing to run |
 | **Citations expected** | reviewer + human sign-off (traceability) | An unreviewable "trust me" diff with no `path:line` anchor |
-| **Prior-art check (triage cycles)** | Plan itself, sign-off | A duplicate or already-attempted fix reaches Do before anyone checks history |
+| **Prior-art check** | Plan itself and its reviewer; Check's reviewer compares the paths with the patch; sign-off | A duplicate or already-rejected fix reaches Do. Check cannot catch it: it has neither the history nor a `gh` login, so it raises only what this field leaves open |
 | **Disposition hint** | sets expectations for sign-off | — |
 
 Notice how the brief **grounds itself in the project's own rules**: the target

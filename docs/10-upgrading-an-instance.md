@@ -123,6 +123,13 @@ time its summary is assembled: "no reviewer record goes with this review". Setti
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on
 is now refused, and merges those PRs by hand.
 
+**Every brief needs a `Prior-art check` (issue #575).** Plan now settles prior art and
+Check no longer searches for it. A brief written before the upgrade that lacks the field
+gets one `T5` row in §6 at its next Check: look the paths up yourself and tick it, or
+add the field at a re-plan. If you allowed `github.com` and `api.github.com` only for
+the reviewer's search, take them out of `allowedDomains`. Put your search commands in
+`docs/INTEGRATION.md` §5.
+
 ## Carrying a local change to a template-owned file
 
 Sometimes an instance cannot wait: a gate script the template ships has a hole,

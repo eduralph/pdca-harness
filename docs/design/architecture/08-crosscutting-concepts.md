@@ -77,6 +77,11 @@ for all eleven rows, and a `NEEDS-HUMAN` one becomes a §6 item ([§8.4](#84-the
 The spec has the full account:
 [the 5/5/1 by leaf](../../../template/PCDA/quality-cycle/04-validation-tooling.md#the-551-by-leaf).
 
+Prior art (was this fixed, tried or rejected before?) is settled at Plan, the one beat that has
+the target's history and the tracker login. The planner records the search in the brief; the
+reviewer compares that record with the patch and does not search again. It is never build work:
+the driver keeps such a finding for the human on whichever row it is raised (#575).
+
 ## 8.4 The sign-off and C6
 
 §6 NEEDS-HUMAN lists what only a person can clear; §9 records the decision. `accept` is refused

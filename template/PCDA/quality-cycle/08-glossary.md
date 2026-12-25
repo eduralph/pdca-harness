@@ -409,7 +409,8 @@ status: active
   Plan (P4), never deferred to Do. Symptom-location ≠ fix-location — resolve by reproducing.
 - **Upstream-isn't-ahead** — the P8 pre-flight: is the defect already fixed, or being
   addressed? Search by **affected file path**, check merged history, and assess open *and
-  closed* PRs (a closed PR is signal, not noise).
+  closed* PRs (a closed PR is signal, not noise). Plan runs it on every brief and records
+  it; Check reads the record.
 - **Success criterion** — the load-bearing brief field: the observable, mechanically
   testable condition that means it's fixed.
 - **Scope / out-of-scope** — the brief's explicit boundary (one logical fix); how Check

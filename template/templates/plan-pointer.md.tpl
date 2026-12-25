@@ -39,6 +39,8 @@
   silently work around it. See `brief.md.tpl`.>
 - **Test file:** <path where the regression test ships — must fail pre-change, pass post-change>
 - **Citations expected:** Do must cite path:line on the target branch AND the Planning artifact for every change.
+- **Prior-art check:** <required: the paths searched, the base commit and date, and what merged
+  history, open PRs and closed / rejected PRs hold for them. See `brief.md.tpl`.>
 - **Disposition hint:** <likely-fix | likely-close | … see brief.md.tpl for the full set>
 
 ## STOP discipline

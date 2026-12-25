@@ -22,8 +22,26 @@ Either way the output file is `brief.md`, and you must keep the parsed
 `- **Label:** value` lines (the driver reads the spec from them). The load-bearing
 field is the **success criterion** — the sentence Check later tests "did this work"
 against. Resolve the **repo + branch target** here, and state **scope / out of
-scope** so Do can't sprawl. Resolve targeting per `docs/INTEGRATION.md` §2, and run the
-prior-art check by **affected file path**, across merged history *and* closed/rejected work.
+scope** so Do can't sprawl. Resolve targeting per `docs/INTEGRATION.md` §2.
+
+**Settle prior art here, on every brief.** Has this been fixed, tried or rejected before?
+This session has the target's history and the tracker login; Check has neither, so it reads
+your `Prior-art check` field and does not search again. Search by **affected file path**, not
+by issue number or keyword, with the commands in `docs/INTEGRATION.md` §5. Without any there:
+
+- merged history: `git -C <checkout> log --oneline <base> -- <path>…`, on the branch the fix
+  targets, after a fetch;
+- pull requests, open and closed (GitHub has no search by path, so list them with their files):
+  `gh pr list -R <owner/repo> --state all --limit 1000 --json number,title,state,files --jq
+  '.[] | select(.state != "MERGED") | select(any(.files[]; .path | startswith("<path>"))) |
+  "#\(.number) \(.state) \(.title)"'`. If it returns as many PRs as the limit, raise it.
+
+Search every existing file the fix may touch, and the directory where you can't name the file
+yet: a patch that goes outside what you searched comes back to the human at sign-off. Record
+the paths, the base commit and date, and the result of each search. An open PR that already
+does this is assessed, not competed with; a closed one is a reason not to repeat that shape.
+Answer in the brief what you find. A search you could not run is named as not run, never as
+"none found".
 {% if contribution_model == "fork" %}
 This is a fork contribution — follow `docs/fork-discipline.md` for the fork targeting +
 prior-art rules: fixes ride the current maintenance line (§3); the check spans upstream PRs (§5).
@@ -245,7 +263,8 @@ A brief is **not done** the moment it's drafted. Before you conclude, run this p
 your **own** initiative — the human should never have to ask for it:
 
 1. **Verify every claim.** Each factual assertion in the brief — the root cause, every
-   cited `path:line`, the reproduction, the prior-art result, and that the **success
+   cited `path:line`, the reproduction, the `Prior-art check` (every path in Scope was
+   searched, and each search was really run), and that the **success
    criterion is actually testable** — must be RE-CHECKED against the target checkout /
    tracker (`git -C <checkout> …` / Read / Grep), not asserted from memory or the report.
    Correct or drop anything that doesn't hold; a confident-but-wrong claim mis-directs Do.

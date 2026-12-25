@@ -31,6 +31,8 @@
 - **Scope (one logical fix) / out of scope:** <what this child touches, and what it does not>
 - **External dependencies:** <backticked tokens matching [[doctor.checks]] ids, or `none`>
 - **Test file:** <path the regression ships at>
+- **Prior-art check:** <the parent's result for the paths this child touches, with its base
+  commit and date; name any path the parent did not search as `not searched`>
 - **Difficulty:** <low | medium | high>
 - **Depends on:** <child-N[, child-N…] — omit if independent>
 - **Conflicts with:** <child-N[, child-N…] — omit if none>
@@ -45,6 +47,8 @@
 - **Scope (one logical fix) / out of scope:** <what this child touches, and what it does not>
 - **External dependencies:** <backticked tokens matching [[doctor.checks]] ids, or `none`>
 - **Test file:** <path the regression ships at>
+- **Prior-art check:** <the parent's result for the paths this child touches, with its base
+  commit and date; name any path the parent did not search as `not searched`>
 - **Difficulty:** <low | medium | high>
 - **Depends on:** <child-N[, child-N…] — omit if independent>
 - **Conflicts with:** <child-N[, child-N…] — omit if none>

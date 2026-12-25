@@ -72,6 +72,13 @@ _GATE_ELEMENTS = frozenset(e for e, _label, kind, _oracle in canonical_elements(
 _PROMOTABLE_ELEMENTS = frozenset(e for e, _label, kind, _oracle in canonical_elements()
                                  if kind == "judgment" and e != "V")
 
+# A reviewer's prior-art question: was this fixed, tried or rejected before? Plan settles it
+# (the brief's `Prior-art check`), and no rebuild can: on a gate cell, T4 mostly, it would buy a
+# whole Do round that changes nothing (#575). A phrase match on the reviewer's own prose, so it
+# only ever moves a finding to the human.
+_PRIOR_ART_RE = re.compile(r"\bprior[\s-]+art\b|\bclosed\s*(?:/|and|or)\s*rejected\b",
+                           re.IGNORECASE)
+
 # A §6 item's leading 5/5/1 element id, when the reviewer's table row carries one.
 _ELEMENT_RE = re.compile(r"^(C[1-5]|T[1-5]|V)\b")
 
@@ -331,6 +338,8 @@ def _classify_finding(text: str, *, standing: bool = False, verdict_impl: bool =
     (PASS / FAIL / N/A) while another of its cells mentions NEEDS-HUMAN, decided by the
     caller. The row contradicts itself, so it is HUMAN whatever its element: it still reaches
     the human, and never buys a rebuild — not even on a gate cell (#408 sign-off).
+
+    A gate-cell row that asks about prior art is HUMAN too (`_PRIOR_ART_RE`, #575).
     """
     if standing:
         return NeedsHumanItem(text, STANDING)   # emitted every cycle ⇒ carries no signal (#293)
@@ -347,7 +356,7 @@ def _classify_finding(text: str, *, standing: bool = False, verdict_impl: bool =
         return NeedsHumanItem(text, IMPL)
     if tag == "impl" and (tags == TAGS_FREE or element in _PROMOTABLE_ELEMENTS):
         return NeedsHumanItem(text, IMPL)
-    if element in _GATE_ELEMENTS:
+    if element in _GATE_ELEMENTS and not _PRIOR_ART_RE.search(text):
         return NeedsHumanItem(text, IMPL)
     return NeedsHumanItem(text, HUMAN)
 

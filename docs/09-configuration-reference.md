@@ -128,8 +128,8 @@ the fix and none of your fork's tooling commits, pushes to `origin`, and opens
 the PR with `--head OWNER:BRANCH` against the upstream repo. The fork-discipline
 file carries the rest of that contract: validate against the clean upstream
 base in a pinned worktree, treat a cherry-pick as a correctness check rather
-than a conflict check, search prior art by affected path across merged history
-and closed PRs, and keep `wave_mode = "stack"`, since a fork has no merge rights
+than a conflict check, search prior art at Plan, by affected path, across merged
+history and closed PRs, and keep `wave_mode = "stack"`, since a fork has no merge rights
 upstream. The per-project answers (which branches, which remotes, which
 runners) go in INTEGRATION §2, §5 and §8, not in that file.
 

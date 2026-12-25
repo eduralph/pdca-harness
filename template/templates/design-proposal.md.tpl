@@ -35,6 +35,8 @@
   silently work around it. See `brief.md.tpl`.>
 - **Test file:** <path where the feature's test ships — red before, green after>
 - **Citations expected:** Do must cite path:line on the target branch for every change.
+- **Prior-art check:** <required: the paths searched, the base commit and date, and what merged
+  history, open PRs and closed / rejected PRs hold for them. See `brief.md.tpl`.>
 - **Disposition hint:** new-feature
 
 ## Motivation

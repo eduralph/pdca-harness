@@ -143,12 +143,14 @@ Before contributing, confirm the fix isn't already upstream or already rejected:
 - **Check merged history *and* closed/rejected PRs** on the upstream repo(s) for that
   path before opening a contribution. *(instance: the exact branches + search commands —
   INTEGRATION.md §5.)*
+- **Plan settles it, once.** The planner records the paths, the base commit and date, and the
+  results in the brief's `Prior-art check`. Check reads that field and does not search again.
 
 ---
 
 **Who consults this.** Plan resolves the branch target and runs the prior-art check
 (§3, §5); Do writes the patch against the target branch, honoring cherry-pick
 correctness and test placement (§1, §3, §4); Check (reviewer) judges cherry-pick
-correctness, validation-against-upstream, and prior-art (§3–§5) and routes the
-unmechanizable ones to NEEDS-HUMAN; Publish performs the fork push under §1–§2. The
+correctness and validation-against-upstream (§3–§4), and that the brief's prior-art check
+covers what the patch touches (§5), and routes the unmechanizable ones to NEEDS-HUMAN; Publish performs the fork push under §1–§2. The
 deterministic git/PR mechanics are in `pdca_harness.publish`; this file is the *why*.

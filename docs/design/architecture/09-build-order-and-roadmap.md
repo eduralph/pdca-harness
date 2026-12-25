@@ -64,7 +64,7 @@ flowchart LR
 | Milestone | Theme | What it delivers | Why it is where it is |
 |---|---|---|---|
 | 0.60 | Release blockers | The fixes the candidate needs, tagged as further candidates, then the final tag | Closes the release |
-| 0.61 | Security and evidence provenance | Provenance for bundle evidence (#854); the publisher loses its remaining credentials; codex and other non-claude Check leaves are confined (#981, #982); the reviewer's prior-art fetch moves to the driver; the sign-off model cannot write §9 (#710) | Quality goal 1; risks R1, R10, R11 |
+| 0.61 | Security and evidence provenance | Provenance for bundle evidence (#854); the publisher loses its remaining credentials; codex and other non-claude Check leaves are confined (#981, #982); the prior-art check moves from Check to Plan (#575); the sign-off model cannot write §9 (#710) | Quality goal 1; risks R1, R10, R11 |
 | 0.61.1 | Upstream what wyrd-pdca proved | Settled-round gates, the round delta for gate rows, concurrent Check leaves, leaf prompts in configurable files, logic-based size advice | Risk R9 |
 | 0.61.2 – 0.61.6 | Follow-ups | Lane, worktree and family follow-ups; put-back and advisory-leaf hygiene; integrate-refresh follow-ups; §6/§9 record correctness (#607, #606); hand-off, Act frontier and archive hygiene | Each follows a 0.60 fix |
 | 0.62 | Orchestration | The base policy for a moving `main` (#1049, ADR-0023: pin per bundle, catch up at publish and fold); merge-mode remark rounds (#547); flow, merge and integrate bugs | Risks R12, R13 |

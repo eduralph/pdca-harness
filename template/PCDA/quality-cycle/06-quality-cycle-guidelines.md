@@ -93,9 +93,9 @@ The brief MUST instruct Do that pushing to feature/draft branches and opening dr
 
 *Rationale.* Sign-off is the human's, irreducibly. STOP discipline is what makes Check sign-off the only path from draft to merged. Pushing and draft-PR-open during the cycle are useful — they let CI gates run against the actual artifact and surface work-in-progress for review — without bypassing the sign-off gate, because neither transitions the PR out of draft state. The ready-mark is the one action only the human (or the driver's accept transition) may perform.
 
-### P8. SHOULD verify upstream isn't ahead
+### P8. MUST verify upstream isn't ahead
 
-For triage cycles (bug reports against an upstream project), the brief SHOULD include a check that the defect isn't already resolved or already being addressed. Search by affected file path, not just the bug number or keyword substring. The check has three parts, all of them signal:
+Every brief MUST record a check that the work isn't already done, already being addressed, or already rejected. Plan settles this, once: Check has neither the target's history nor a tracker login, so it reads the record and does not search again. Search by affected file path, not just the bug number or keyword substring, and record the paths searched, the base commit and date, and what each part found. The check has three parts, all of them signal:
 
 - **Merged history** — is it already fixed on the target branch? Mind the branch split: a fix merged to one maintenance branch may not be present on another, so verify the fixing commit is an ancestor of the *correct* target branch.
 - **Open PRs** — if a PR already addresses this, **assess it; do not write a competing one.** Review it for correctness and branch, record the finding in the brief, and defer the push-forward decision to the human.

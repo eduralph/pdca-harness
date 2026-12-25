@@ -1000,7 +1000,7 @@ argv = []
 # codex's sandbox has no per-command escape, and its refusal of the docker
 # socket is NOT a filesystem denial: a relayed socket in a directory codex can write is refused
 # just the same. It is the seccomp/network layer. So no path grant fixes it — only opening that
-# layer does. It also reaches api.github.com, settling the reviewer's prior-art check (#277).
+# layer does.
 #
 # THE TWO GRANTS HAVE DIFFERENT SHAPES, and neither is strictly tighter — which is exactly why
 # this is a SEPARATE key. Naming a command never implies the network grant:
