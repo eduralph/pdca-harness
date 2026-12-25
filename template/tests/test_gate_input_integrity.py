@@ -1971,7 +1971,7 @@ class NoLaneStateIsHonoured(_Lane):
         # Check of the bundle Do #1 built: its gate read is refused (a failing C4), and its
         # reviewer, which runs all the same, is handed no lane, so the driver runs no `git
         # archive` there (only the reviewer model is faked, as in test_reviewer_target_git).
-        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex", argv=["codex", "exec"])
         handed: list[tuple] = []
 
         def reviewer(leaf, cwd, prompt, **kw):

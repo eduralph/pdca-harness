@@ -692,6 +692,9 @@ agent = "reviewer"
 # `codex exec --sandbox workspace-write` — the reviewer re-runs red/green evidence
 # (git stash/unstash) and re-checks path:line on $PDCA_TARGET, which the driver grants as a
 # writable root via the family's --add-dir grounding. The role prompt forbids writing the FIX.
+# The harness runs it under a permission profile that allows the same writes and denies its
+# commands your credentials, tried with `codex sandbox` before each run. An argv that turns the
+# sandbox off or could replace that policy is not run (docs 05, "The codex leaf's own policy").
 # --skip-git-repo-check: the reviewer's cwd is a temp SANDBOX (not a git repo), which codex
 # exec otherwise refuses to run in ("Not inside a trusted directory").
 argv = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
@@ -978,8 +981,8 @@ argv = []
 # there (`apiKeyHelper`, or `env.ANTHROPIC_API_KEY`), move it into the environment or the leaf
 # will fail to start. It fails loudly, and the error lands in the bundle's `*.error.log`.
 #
-# Claude-family leaves only: codex does not read the settings the harness seeds, so it can be
-# given neither a per-command exemption nor the confinement that bounds one. The harness REFUSES
+# Claude-family leaves only: codex does not read the settings the harness seeds, and has no
+# per-command exemption the policy it runs under could hold. The harness REFUSES
 # this key there rather than hand out an unbounded grant — use `network_access` below instead.
 #
 # HARDENING: a rootless daemon (podman, or rootless dockerd) makes socket access user-level
@@ -994,7 +997,7 @@ argv = []
 
 # `network_access` — the CODEX-shaped grant, and the only way a codex leaf reaches Docker.
 #
-# codex's `--sandbox workspace-write` has no per-command escape, and its refusal of the docker
+# codex's sandbox has no per-command escape, and its refusal of the docker
 # socket is NOT a filesystem denial: a relayed socket in a directory codex can write is refused
 # just the same. It is the seccomp/network layer. So no path grant fixes it — only opening that
 # layer does. It also reaches api.github.com, settling the reviewer's prior-art check (#277).
@@ -1006,7 +1009,7 @@ argv = []
 #                                 every other command stays confined.
 #   codex   network_access        the SOCKET/NETWORK layer opens for EVERY command in the leaf
 #                                 (no per-domain scoping); the FILESYSTEM stays confined for
-#                                 every command.
+#                                 every command, your credentials denied.
 #
 # `unsandboxed_commands` promises "ONLY THEY run outside the sandbox" — a promise this grant
 # would not keep, since it frees the network for every command the leaf writes. So opt into each
@@ -1020,7 +1023,7 @@ argv = []
 # `posture_reason` — WHY you accept a reviewer sandbox weaker than the harness's own (#917).
 # `{{ cli_name }} doctor` gives each command-mode reviewer, advisory and plan advisory a
 # "reviewer sandbox posture" row, judged as the run spawns it. A leaf the harness does not
-# confine (codex, gemini, an argv shape docs 05 does not list), or one either key above widens,
+# confine (gemini, an argv shape docs 05 does not list), or one either key above widens,
 # is a REQUIRED failure there until this records why; the row is then a WARN quoting it, which
 # `doctor --strict` still fails on. One reason for the whole instance. A leaf the harness will
 # not spawn stays required whatever it says, and so does a claude plan advisory while the flow's

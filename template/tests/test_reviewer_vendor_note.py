@@ -72,13 +72,15 @@ class _Case(unittest.TestCase):
     def _cfg(self, *, reviewer: str = "claude", base_builder: str = "claude",
              reviewer_mode: str = "command", builder_mode: str = "command",
              reason: str = "", escalation: tuple[dict, ...] = ()) -> Config:
+        # A codex reviewer is refused in an argv the harness cannot put its policy under (#981).
+        argv = ["codex", "exec"] if reviewer == "codex" else ["claude", "-p"]
         cfg = Config(
             root=self.tmp, bundle_root=self.tmp / "results", process_dir=self.tmp / "process",
             templates_dir=self.tmp / "templates", default_branch="main",
             tracker_system="github", tracker_url="", issue_id_example="#1",
             builder=LeafConfig(mode=builder_mode, family=base_builder, argv=["builder-cli"]),
             builder_escalation=[dict(rung) for rung in escalation],
-            reviewer=LeafConfig(mode=reviewer_mode, family=reviewer, argv=["claude", "-p"]),
+            reviewer=LeafConfig(mode=reviewer_mode, family=reviewer, argv=argv),
             auto_iterate=self.auto_iterate, gates_checks=[dict(r) for r in self.gate_rows])
         cfg.defer_settled_rows = bool(self.gate_rows)
         cfg.reviewer_same_family_reason = reason

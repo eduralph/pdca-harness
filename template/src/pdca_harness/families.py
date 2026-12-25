@@ -27,6 +27,7 @@ import posixpath
 import re
 import sys
 from dataclasses import dataclass, fields, replace
+from typing import NamedTuple
 
 
 @dataclass(frozen=True)
@@ -76,11 +77,11 @@ class FamilyProfile:
     # none of this: it gets the literal `--setting-sources project` (#936).
     settings_scope_argv: tuple[str, ...] = ()
     # Flags opening the leaf's SOCKET/NETWORK layer, for a family whose sandbox denies it
-    # wholesale rather than by name (codex `--sandbox workspace-write`). Its refusal of the
-    # docker socket is NOT a filesystem denial — a relayed socket in a granted writable dir is
-    # still refused — so no path grant can fix it; the network layer itself must open. Doing so
-    # keeps the FILESYSTEM confined for every command (verified), but frees the socket/network
-    # layer for every command: it cannot be scoped to one command the way claude's
+    # wholesale rather than by name (codex, under the policy a Check leaf of it runs with, #981).
+    # Its refusal of the docker socket is NOT a filesystem denial — a relayed socket in a granted
+    # writable dir is still refused — so no path grant can fix it; the network layer itself must
+    # open. Doing so keeps the FILESYSTEM confined for every command (verified), but frees the
+    # socket/network layer for every command: it cannot be scoped to one command the way claude's
     # `excludedCommands` can, which is why it rides on its own opt-in (#291). Empty ⇒ the family
     # has no such flag (claude scopes network by DOMAIN instead — `allowedDomains`, #277).
     network_argv: tuple[str, ...] = ()
@@ -104,6 +105,12 @@ class FamilyProfile:
 #: must be a list of strings. A bare string would otherwise be split into its characters. The
 #: keys that were there before are passed through as they always were.
 _STRING_LISTS = frozenset({"temp_roots_off_argv"})
+
+
+#: The codex permission profile a Check leaf runs under (:func:`codex_policy_argv`, #981). One of
+#: the same name in the operator's own ``config.toml`` would be merged with it, so the name is
+#: one no operator would pick.
+CODEX_CHECK_PROFILE = "pdca-harness-check-leaf"
 
 
 BUILTIN: dict[str, FamilyProfile] = {
@@ -134,10 +141,11 @@ BUILTIN: dict[str, FamilyProfile] = {
                                             # $PDCA_TARGET (git stash/unstash, re-run tests)
         model_flag="-m",
         effort_argv=("-c", "model_reasoning_effort={effort}"),
-        # Opens workspace-write's socket/network layer — the ONLY way a codex leaf reaches the
-        # docker socket (its denial is seccomp, not filesystem) or api.github.com. The
-        # filesystem stays confined. Verified on codex-cli 0.172.0 (#291, #1031).
-        network_argv=("-c", "sandbox_workspace_write.network_access=true"),
+        # Opens the socket/network layer of a Check leaf's permission profile: the ONLY way a
+        # codex leaf reaches the docker socket (its denial is seccomp, not filesystem) or
+        # api.github.com. The filesystem policy is not touched (#291). Under a profile the older
+        # `sandbox_workspace_write.network_access` has no effect (codex-cli 0.179.0, #981).
+        network_argv=("-c", f"permissions.{CODEX_CHECK_PROFILE}.network={{enabled=true}}"),
         # Without these, a `workspace-write` command could write under `/tmp` outside its
         # cwd; with them it is refused (codex-cli 0.172.0, `codex sandbox`, #1031).
         temp_roots_off_argv=("-c", "sandbox_workspace_write.exclude_slash_tmp=true",
@@ -441,6 +449,149 @@ def codex_dirs(argv: list[str] | tuple[str, ...]) -> list[tuple[str, str]]:
     """Every ``(option, directory)`` that ``argv`` gives :data:`CODEX_DIR_OPTIONS`, as
     written; an option given no value is not returned (codex refuses to start then)."""
     return [(n, v) for n, v in codex_options(argv) if n in CODEX_DIR_OPTIONS and v]
+
+
+# ----------------------------------------------------------------------------
+# The codex CHECK leaf (#981): the argv the harness can put its policy under, and that policy.
+# The builder's screen above asks whether an argv confines by itself. This one asks whether the
+# harness's own policy, added after the argv, is what codex then runs under: an ALLOW-LIST, so
+# what is not on it is refused, not guessed at. Seen on codex-cli 0.179.0.
+# ----------------------------------------------------------------------------
+#: Options of a Check leaf's configured argv that leave the policy as it is, taking no value…
+_CODEX_CHECK_FLAGS = frozenset({"--skip-git-repo-check", "--json", "--ephemeral",
+                                "--ignore-rules", "--strict-config", "--oss"})
+#: …and those that take one. ``--sandbox`` is read and dropped; the key of a ``--config`` and
+#: the feature of an ``--enable`` / ``--disable`` are screened (:func:`_codex_sets_policy`).
+_CODEX_CHECK_VALUED = frozenset({"--sandbox", "--model", "--config", "--enable", "--disable",
+                                 "--color", "--local-provider"})
+#: Those of them that ``codex sandbox`` takes too and that can change what a sandbox does: the
+#: harness's proof of the policy runs with them (``leaf_confine._CodexPolicy.prove``).
+_CODEX_CONFIG_OPTIONS = frozenset({"--config", "--enable", "--disable"})
+#: What marks a config key, or a feature, as one that can replace a part of the policy.
+_CODEX_POLICY_WORDS = (*_CODEX_SANDBOX_WORDS, "approval", "shell_environment_policy",
+                       "allow_login_shell")
+#: What the name of a flow variable that can send a codex leaf's commands to an executor elsewhere
+#: opens with, and the file under ``$CODEX_HOME`` that declares such executors to the model.
+#: codex-cli 0.179.0 reads ``CODEX_EXEC_SERVER_URL``, which names an executor, and
+#: ``CODEX_EXEC_SERVER_NOISE_*``, which find one through a registry. A prefix, not a list, so that
+#: one a later codex adds counts too. ``codex sandbox`` runs here whatever any of them says, so no
+#: proof of the policy taken with it holds for those commands.
+CODEX_EXECUTOR_ENV_PREFIX = "CODEX_EXEC_SERVER_"
+CODEX_EXECUTOR_FILE = "environments.toml"
+
+
+class CodexCheckArgv(NamedTuple):
+    """A codex Check leaf's configured argv as :func:`codex_check_argv` reads it."""
+    why: str                          # why the harness cannot confine it, or "" when it can
+    argv: tuple[str, ...] = ()        # …the argv, less its sandbox mode
+    config: tuple[str, ...] = ()      # …the words in it that set codex's configuration
+    write: bool = True                # …whether it may write: not under `read-only`
+
+
+def _codex_sets_policy(key: str) -> bool:
+    """Whether a config key (or a feature's name) can replace a part of a Check leaf's policy:
+    one on the sandbox, permissions, approvals, the commands' environment or their login shell,
+    or one that picks a config profile, which can hold any of them."""
+    folded = key.casefold()
+    return (folded.split(".")[0] in ("profile", "profiles")
+            or any(word in folded for word in _CODEX_POLICY_WORDS))
+
+
+def codex_check_argv(argv: list[str] | tuple[str, ...]) -> CodexCheckArgv:
+    """``argv``, a codex Check leaf's CONFIGURED argv, read word by word for launch under the
+    harness's policy (#981).
+
+    Confinable: ``codex``, a bare name or an absolute path (a relative one runs what the tree
+    under review holds), then ``exec``, then only :data:`_CODEX_CHECK_FLAGS` and
+    :data:`_CODEX_CHECK_VALUED`, in every spelling :func:`codex_options` reads, with at most one
+    sandbox mode, ``workspace-write`` or ``read-only``. That mode is dropped from the argv
+    returned: ``--sandbox`` silently wins over a permission profile. Anything else is refused,
+    named with its place in the argv: a value is never shown, since one can hold a token."""
+    words = [str(w) for w in argv]
+
+    def refuse(i: int, what: str, shown: str | None = None) -> CodexCheckArgv:
+        word = json.dumps(words[i] if shown is None else shown, ensure_ascii=False)
+        return CodexCheckArgv(f"argv[{i}] {word} {what}")
+
+    if not words:
+        return CodexCheckArgv("its configured argv is empty, so it names no command the harness "
+                              "can confine")
+    if posixpath.basename(words[0]) != "codex" or (
+            "/" in words[0] and not words[0].startswith("/")):
+        return refuse(0, "is not `codex` (a bare name or an absolute path), the one command the "
+                         "harness confines under `family = \"codex\"`")
+    if words[1:2] != ["exec"]:
+        return refuse(min(1, len(words) - 1), "is not followed by `exec`" if len(words) == 1
+                      else "is not `exec`, the one codex command the harness confines")
+    kept, config, mode = words[:2], [], None
+    i = 2
+    while i < len(words):
+        read = codex_options(words[i:i + 1])      # this word alone: its value may be the next
+        name, value = read[0] if len(read) == 1 else ("", None)
+        if name in _CODEX_CHECK_FLAGS and value is None:
+            kept.append(words[i])
+            i += 1
+            continue
+        if name not in _CODEX_CHECK_VALUED:
+            off = _CODEX_OFF.get(name)
+            return refuse(i, f"cannot stand beside the harness's policy: it {off}" if off else
+                          "is not part of a codex command the harness can confine: after `codex "
+                          "exec` it takes only the options docs 05 lists",
+                          name if value is not None and name != "--" else None)
+        span = 1
+        if value is None and i + 1 < len(words) and not words[i + 1].startswith("-"):
+            value, span = words[i + 1], 2
+        if not value:
+            return refuse(i, "is missing its value", name)
+        if name == "--sandbox":
+            if mode is not None:
+                return refuse(i, "sets a second sandbox mode", name)
+            if value not in _CODEX_CONFINED_MODES:
+                return refuse(i, f"sets the sandbox mode {json.dumps(value)}, and the harness "
+                                 "confines only workspace-write and read-only", name)
+            mode = value
+        else:
+            if name in _CODEX_CONFIG_OPTIONS:
+                key = codex_config_pair(value)[0] if name == "--config" else value
+                if _codex_sets_policy(key):
+                    return refuse(i, f"sets {json.dumps(key, ensure_ascii=False)}, which could "
+                                     "replace the policy the harness runs the leaf under", name)
+                config += words[i:i + span]
+            kept += words[i:i + span]
+        i += span
+    return CodexCheckArgv("", tuple(kept), tuple(config), mode != "read-only")
+
+
+def _toml_string(text: str) -> str:
+    """``text`` as a TOML basic string: JSON's escapes are TOML's too, but for DEL, which TOML
+    wants escaped and JSON leaves as it is."""
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007F")
+
+
+def codex_policy_argv(*, write: bool, denied: collections.abc.Iterable[str],
+                      unset: collections.abc.Iterable[str]) -> list[str]:
+    """The ``-c`` overrides that put a codex leaf under the harness's Check policy (#981):
+    :data:`CODEX_CHECK_PROFILE`, which reads everything but ``denied`` and, with ``write``,
+    writes what ``--sandbox workspace-write`` does (its cwd, a directory ``--add-dir`` grants,
+    ``$TMPDIR`` and ``/tmp``); each variable in ``unset`` taken from its commands, and no login
+    shell for them, whose profile could set one again (codex starts one by default, or, with its
+    ``shell_snapshot`` feature on, a shell that reads what one set); and no approval asked for, so
+    a command that asks to leave the sandbox is refused. An organisation's managed settings can
+    forbid that ``never``, and codex then asks after all. So no model answers in the user's place
+    either, though the operator's own ``approvals_reviewer`` may name one.
+
+    ``denied`` are paths as codex takes them: absolute, and one holding ``*``, ``?`` or ``[`` a
+    pattern (``leaf_confine._codex_denies``)."""
+    table = ['":root"="read"']
+    if write:
+        table += ['":workspace_roots"={"."="write"}', '":tmpdir"="write"', '":slash_tmp"="write"']
+    table += [f'{_toml_string(path)}="deny"' for path in dict.fromkeys(denied)]
+    names = ", ".join(_toml_string(name) for name in unset)
+    return [word for override in (
+        f"default_permissions={_toml_string(CODEX_CHECK_PROFILE)}",
+        f"permissions.{CODEX_CHECK_PROFILE}.filesystem={{{', '.join(table)}}}",
+        f"shell_environment_policy.exclude=[{names}]", "allow_login_shell=false",
+        'approval_policy="never"', 'approvals_reviewer="user"') for word in ("-c", override)]
 
 
 # ----------------------------------------------------------------------------

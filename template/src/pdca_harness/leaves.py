@@ -107,16 +107,19 @@ from .do_safety import (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, DO_OUTPUT_ENV, DO_OUT
 # calls is patched there (`pdca_harness.leaf_confine.<name>`), not on this module.
 from .leaf_confine import (_CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS,
                            _CLAUDE_LIST_OPTIONS, _CLAUDE_PROJECTS, _CLAUDE_PROJECT_DENIES,
-                           _CLAUDE_SCOPE_ARGV, _CLAUDE_VALUE_OPTIONS, _CONTAINERS_UID_AUTH,
-                           _CREDENTIAL_ENV_PATHS, _CREDENTIAL_HOME_PATHS, _Confinement,
+                           _CLAUDE_SCOPE_ARGV, _CLAUDE_VALUE_OPTIONS, _CODEX_PROOF,
+                           _CODEX_PROOF_SECONDS, _CONTAINERS_UID_AUTH,
+                           _CREDENTIAL_ENV_PATHS, _CREDENTIAL_HOME_PATHS, _CodexPolicy,
+                           _Confinement,
                            _DENIED_ENV_VARS, _KUBECONFIG_VAR, _Kept, _LEAF_VALUE_KEYS,
                            _LeafNotSpawned, _NAME_UNSAFE, _NOT_CLAUDE_FAMILIES, _PATH_GLOB,
                            _PROC_READ_DENY, _REFUSED_ENV, _SEEDED_NETWORK_KEYS,
                            _allow_spellings, _as_named, _at_or_under, _carry_operator_denies,
                            _check_leaf_confinement, _claude_config_dirs, _claude_config_entries,
                            _claude_config_read_rules, _claude_project_entries,
-                           _claude_projects_read_rules, _credential_homes,
-                           _credential_locations, _deny_credentials, _entries,
+                           _claude_projects_read_rules, _codex_confinement, _codex_denies,
+                           _codex_elsewhere, _codex_shell, _credential_homes,
+                           _credential_locations, _cut_where_closed, _deny_credentials, _entries,
                            _entry_read_rules, _harness_read_denies, _holds, _linked_out,
                            _meets, _missing_value,
                            _names_claude_code, _not_allowed, _note_ignored_overrides,
@@ -879,6 +882,7 @@ def _invoke(
     profile: families.FamilyProfile | None = None,
     drop_env: collections.abc.Iterable[str] = (),
     on_spawn: collections.abc.Callable[[], None] | None = None,
+    preflight: collections.abc.Callable[[Path, dict[str, str] | None], None] | None = None,
 ) -> None:
     """Run the leaf's configured command in ``workdir``, feeding it ``prompt``.
 
@@ -933,6 +937,10 @@ def _invoke(
     that exits before it runs the probe raises :class:`LeafError` with its exit, an
     interactive leaf's too: no leaf started, so that exit is no human leaving a session. Not
     given ⇒ both spawns are as before.
+
+    ``preflight``, when given, is called right before the spawn, on every attempt, with the cwd
+    and the environment the leaf is about to get (None: this process's). It raises to refuse the
+    spawn: a codex Check leaf's shows there that codex puts its policy in force (#981).
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     prompt_prefix = _role_injection(cfg, leaf, profile)[1]
@@ -962,6 +970,8 @@ def _invoke(
             raise FileNotFoundError(
                 errno.ENOENT, f"{os.strerror(errno.ENOENT)} (named by the `#!/usr/bin/env` "
                 f"line of {leaf.argv[0]}, looked for on the leaf's PATH)", missing)
+    if preflight is not None:
+        preflight(workdir, run_env)
     if leaf.interactive:
         # The seed may be spilled to a file when it would blow the OS single-argument
         # limit (#313). `finally` so a non-zero exit or a raising spawn still cleans up;
@@ -1413,6 +1423,9 @@ class _LeafHarvest:
         self._error_log = error_log
         err = _invoke_leaf_resilient(leaf, workdir, prompt, error_log=error_log,
                                      harvest=self, **kw)
+        if isinstance(err, _LeafNotSpawned):   # refused by its preflight (#981)
+            self._unavailable(_not_spawned_reason(err), _FAIL_STARTUP)
+            return False
         if err is not None:
             self._unavailable(*(self._explained(err)
                                 or (f"{self._failed_reason}: {err}", _failure_class(err))))
@@ -1691,6 +1704,8 @@ def _format_leaf_attempt(exc: Exception, attempt: int) -> str:
     leaf's own text landing in the harness's account of the leaf's own run, so a
     marker-shaped line out of the leaf's mouth must not be able to say "this leaf spent
     its attempts" on the harness's behalf."""
+    if isinstance(exc, _LeafNotSpawned):
+        return _not_spawned_record(_not_spawned_reason(exc))
     tail = (getattr(exc, "output", "") or "").strip()
     rc = getattr(exc, "returncode", "?")
     body = (state.neutralize_leaf_text(tail) if tail
@@ -6310,33 +6325,47 @@ def review_never_ran(d: Path) -> bool:
             and not state.leaf_ran_and_failed(d / state.REVIEW_ERROR_LOG))
 
 
+def _not_spawned_reason(exc: _LeafNotSpawned) -> str:
+    """Why the harness did not spawn a Check leaf, as its placeholder and error log say it."""
+    return (f"{exc}; so the harness did NOT spawn the leaf: it would have re-run the "
+            "bundle's code outside the sandbox policy that keeps your credentials from it"
+            ).replace("<!--", "<! --")
+
+
+def _not_spawned_record(reason: str) -> str:
+    """The error log's record of a leaf not spawned for ``reason``, before it is settled."""
+    return ("----- not spawned: the harness could not confine the leaf to the sandbox policy "
+            f"it must run under -----\n{state.neutralize_leaf_text(reason)}\n\n")
+
+
 def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: Path,
                       unavailable: Callable[[str, str], None]):
-    """Both Check sites' one reading of ``leaf`` (#936): seed ``sandbox`` and return the
-    profile the leaf spawns with and its sandbox flags; or ``None`` when it is NOT spawned.
+    """Both Check sites' one reading of ``leaf`` (#936): seed ``sandbox`` and return the leaf to
+    spawn, the profile it spawns with, its sandbox flags and its ``preflight`` (:func:`_invoke`;
+    None but for codex); or ``None`` when it is NOT spawned.
     That is filed as a leaf that never ran: ``_FAIL_STARTUP`` through the site's own
     ``unavailable``, as a spawn's ``OSError`` is (:func:`_failure_class`), never
     ``_FAIL_SANDBOX`` (only the vendor's evidence sets it), the error log written FIRST and
     SETTLED, so ``review_never_ran``, the CHECKED-resume skip and the §6 placeholder take
-    their existing routes; a stale memory log is cleared, as the retry loop does."""
+    their existing routes; a stale memory log is cleared, as the retry loop does. A codex leaf
+    whose preflight refuses it (#981) is filed the same way, by that loop and
+    :meth:`_LeafHarvest.run`: in the same words, settled, ``_FAIL_STARTUP``."""
     try:
         confine = _check_leaf_confinement(cfg, leaf)
         seeded = _seed_sandbox_settings(cfg, sandbox, confine.profile, confined=confine.confined,
                                         deny_always=confine.deny_always)
-        return confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
-                                              confined=confine.confined)
+        if confine.codex is not None:
+            return confine.leaf, confine.profile, confine.codex.argv(), confine.codex.prove
+        return leaf, confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
+                                                    confined=confine.confined), None
     except _LeafNotSpawned as exc:
-        reason = (f"{exc}; so the harness did NOT spawn the leaf: it would have re-run the "
-                  "bundle's code outside the sandbox policy that keeps your credentials from it"
-                  ).replace("<!--", "<! --")
+        reason = _not_spawned_reason(exc)
     memory_log = _memory_log_for(error_log)
     if memory_log is not None:
         with contextlib.suppress(OSError):
             memory_log.unlink(missing_ok=True)
     try:
-        _replace_record(error_log, state.settled_record(
-            "----- not spawned: the harness could not confine the leaf to the sandbox policy "
-            f"it must run under -----\n{state.neutralize_leaf_text(reason)}\n\n"))
+        _replace_record(error_log, state.settled_record(_not_spawned_record(reason)))
     except OSError as log_exc:
         print(f"leaves: could not write {error_log.name} ({log_exc})", file=sys.stderr)
     unavailable(reason, _FAIL_STARTUP)
@@ -6375,7 +6404,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
 
         if (got := _confine_and_seed(cfg, cfg.reviewer, sandbox, error_log, unavailable)) is None:
             return False
-        profile, flags = got
+        reviewer, profile, flags, preflight = got
         # Ground citations on the brief's target checkout (#75): name it via $PDCA_TARGET
         # so the reviewer doesn't wander into unrelated checkouts. For a bundle WITH a
         # patch, what is handed is a disposable git-self-contained copy INSIDE the
@@ -6396,7 +6425,8 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
         extra_argv = ([profile.grounding_flag, str(target)]
                       if repo is None and target and profile.grounding_flag else [])
         # The confinement flag rides on `seeded` (a file that is not there must not cost
-        # the leaf its ambient sandbox, #290); the codex network grant does not (#291).
+        # the leaf its ambient sandbox, #290); a codex leaf's policy and network grant do not
+        # (#291, #981).
         extra_argv += flags
         # A transient reviewer death (before emitting any work, or on its own report of a
         # transient API error) is retried with backoff before it degrades to a §6
@@ -6416,7 +6446,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
         ).run(
             # The closing instruction goes AFTER the project rubric (#541), so it is the
             # last thing the reviewer reads, rubric or not.
-            cfg.reviewer, sandbox,
+            reviewer, sandbox,
             _REVIEW_PROMPT + rubric_mod.for_reviewer(d, cfg)
             + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"),
             error_log=error_log,
@@ -6425,6 +6455,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             stream_json=True,  # Tier 3 (no-op unless the reviewer family has a stream)
             env=env, extra_argv=extra_argv, cfg=cfg, on_event=bash,
             profile=profile,   # the pinned built-in one for a confined leaf (#936)
+            preflight=preflight,   # a codex leaf's: its policy is in force, or it is refused
         )
 
 
@@ -6471,7 +6502,8 @@ def _failure_class(exc: Exception | None) -> str:
     *plain* re-run fails the same way, so it is not the same action as a transient blip."""
     if isinstance(exc, LeafError):
         return _FAIL_TRANSIENT if exc.transient else _FAIL_SUBSTANTIVE
-    if isinstance(exc, OSError):  # FileNotFoundError / PermissionError from the spawn
+    # FileNotFoundError / PermissionError from the spawn, or the harness's own refusal of it
+    if isinstance(exc, (OSError, _LeafNotSpawned)):
         return _FAIL_STARTUP
     return _FAIL_SUBSTANTIVE
 
@@ -6543,7 +6575,8 @@ def _unavailable_classification(failure: str, error_log: Path | None) -> str:
         kind = ("**startup infra — the leaf never ran.** Its configured command could not be "
                 "launched at all (the binary is absent, or not executable), or the harness did "
                 "not launch it: the harness could not write the sandbox policy the leaf must "
-                "run under, or the leaf's command is not one the harness can confine (the error "
+                "run under, or the leaf's command is not one the harness can confine, or codex "
+                "did not keep to that policy when the harness tried it (the error "
                 "log names which). Either way nothing reviewed the diff — this is NOT an empty "
                 "verdict. A plain re-run will fail the same way: fix the leaf's `argv` / PATH, "
                 "or what the error log names, first (`pdca doctor` checks each command leaf's "
@@ -7089,7 +7122,7 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
 
         if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable)) is None:
             return
-        profile, flags = got
+        leaf, profile, flags, preflight = got
         # Same #419 shape as _run_review_sandboxed: a bundle with a patch gets a
         # disposable git-self-contained copy inside the sandbox (the lane worktree's git
         # metadata is read-only to the leaf, so stash/unstash could never run there);
@@ -7120,7 +7153,8 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
             label=f"Advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
             stream_json=True, env=env, extra_argv=extra, cfg=cfg, on_event=bash,
-            profile=profile)   # the pinned built-in one for a confined leaf (#936)
+            profile=profile,   # the pinned built-in one for a confined leaf (#936)
+            preflight=preflight)   # see _run_review_sandboxed
 
 
 def _stub_advisory(d: Path, spec: dict, leaf_id: str) -> None:

@@ -45,9 +45,9 @@ def _cfg(root: Path) -> Config:
         tracker_url="",
         issue_id_example="1",
         builder=LeafConfig(mode="stub"),
-        # codex, taken at its word: a Check leaf with NO family is a claude one, refused in
-        # an argv the harness cannot confine (#936); this suite pins the target, not that.
-        reviewer=LeafConfig(mode="command", family="codex"),
+        # An argv the harness can confine, or the leaf is refused before it has a target (#936,
+        # #981); this suite pins the target, not that.
+        reviewer=LeafConfig(mode="command", family="codex", argv=["codex", "exec"]),
         base_remote="origin",  # own-repo: branch the worktree off origin/<base>
     )
 

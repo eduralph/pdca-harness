@@ -155,7 +155,7 @@ sign-off and the publisher in Check; `act` in Act. Keys every leaf table takes:
 | Key | What it does |
 |---|---|
 | `mode` | `"stub"` (offline placeholder) or `"command"` (run `argv`). `PDCA_LEAVES_MODE` forces one value everywhere. |
-| `family` | `claude`, `codex`, `gemini`, `other`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. A Check reviewer or advisory differs: with no family it is `claude`; under `claude` an `argv` the harness cannot confine is not run; under any other name except `codex` and `gemini`, an `argv` it can confine is confined on the generic profile ([05](05-check.md#the-leaf-sandbox)). |
+| `family` | `claude`, `codex`, `gemini`, `other`, or any name with a `[families.<name>]` profile; unknown names get the generic profile. Drives grounding flags, role injection and the STOP guard. A Check reviewer or advisory differs: with no family it is `claude`; under `claude` or `codex` an `argv` the harness cannot confine is not run ([05](05-check.md#the-codex-leafs-own-policy) for codex); under any other name except `gemini`, an `argv` in one of the claude shapes is confined on the generic profile ([05](05-check.md#the-leaf-sandbox)). |
 | `interactive` | `true` hands the terminal to the human (a seeded REPL); `false` runs headless and writes its artifact. |
 | `agent` | The role prompt: the canonical body is `agents/<name>.md`; Claude leaves resolve it through `--agent <name>` and the generated `.claude/agents/<name>.md` wrapper, other families have it inlined into the prompt. |
 | `argv` | The whole command. A flag with an optional value (`--remote-control`) must not sit last: the driver appends the seed prompt after it ([01](01-render-and-integrate.md#the-leaves--one-command-per-model-step)). |
@@ -185,7 +185,7 @@ Array tables that extend a leaf:
 | `[leaves.advisory_selection]` | `mode = "vendor-complement"` | Run the one advisory leaf whose family differs from the builder that ran; no such leaf ⇒ first applicable one plus a §6 note. |
 | `[[leaves.plan_advisory]]` | `id`, `role`, `when` + any leaf key | Antagonists of the brief, run right after Plan; one bounded planner revision follows ([03](03-plan.md#a-second-opinion-on-the-brief--plan-advisory-leaves-issue-301)). |
 | `[leaves.plan_advisory_selection]` | `mode = "vendor-complement"` | As above, anchored on the planner's family. |
-| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex), `posture_reason` | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf. `posture_reason` records why you accept a reviewer sandbox weaker than the harness's own; `pdca doctor` then shows that leaf's required posture row as a warning ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)). One table, all keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
+| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex), `posture_reason` | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf (its credential deny stays). `posture_reason` records why you accept a reviewer sandbox weaker than the harness's own; `pdca doctor` then shows that leaf's required posture row as a warning ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)). One table, all keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
 
 ## `[families.<name>]`
 

@@ -374,8 +374,8 @@ status: active
   the driver also reads the file back before the launch and refuses a Do whose settings
   differ. A command the instance exempts from the sandbox is outside the policy.
 - **Reviewer sandbox posture** — the `pdca doctor` row for each Check leaf: pass under the
-  seeded policy, fail for a leaf that rests on a weaker sandbox until the instance records
-  why that is accepted.
+  seeded policy, or for a Codex leaf under the same deny in Codex's own sandbox; fail for a
+  leaf that rests on a weaker sandbox until the instance records why that is accepted.
 - **Auto-fixable vs decision-level FAIL** — a mechanical FAIL (lint/format/genuinely-red) is
   auto-fixed and re-run; a FAIL needing a human call goes to §6 NEEDS-HUMAN.
 

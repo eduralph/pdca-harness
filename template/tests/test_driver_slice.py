@@ -47,6 +47,8 @@ _CLAUDE_REVIEWER_ARGV = ["claude", "-p", "--agent", "reviewer", "--permission-mo
                          "acceptEdits", "--allowedTools", "Read,Bash,Grep,Glob"]
 _CODEX_REVIEWER_ARGV = ["codex", "exec", "--sandbox", "workspace-write",
                         "--skip-git-repo-check"]
+# What `[leaves.sandbox] network_access` adds to a codex Check leaf's argv (#291, #981).
+_CODEX_NETWORK = "permissions.pdca-harness-check-leaf.network={enabled=true}"
 
 
 def _claude_stand_in(where: Path, script: str, *args: str) -> list[str]:
@@ -80,7 +82,7 @@ def _stub_config(root: Path) -> Config:
         tracker_url="",
         issue_id_example="#1",
         builder=LeafConfig(mode="stub", family="claude"),
-        reviewer=LeafConfig(mode="stub", family="codex"),
+        reviewer=LeafConfig(mode="stub", family="codex", argv=list(_CODEX_REVIEWER_ARGV)),
     )
 
 
@@ -518,7 +520,8 @@ class AdvisoryReviewResilience(unittest.TestCase):
         leaves._invoke = self._sandbox_probe(seen, out_name="check-advisory-lens.md")
         try:
             leaves._run_advisory_sandboxed(
-                self.d, self.cfg, LeafConfig(mode="command", family="codex"),
+                self.d, self.cfg,
+                LeafConfig(mode="command", family="codex", argv=list(_CODEX_REVIEWER_ARGV)),
                 {"id": "lens"}, "lens")
         finally:
             leaves._invoke = orig
@@ -747,6 +750,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
                            "daemon")
     _DENIED_VARS = (
         "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
+        "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
         "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "NPM_TOKEN",
         "CARGO_REGISTRY_TOKEN", "DOCKER_AUTH_CONFIG", "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN",
@@ -1828,7 +1832,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertIn("did NOT take effect", buf.getvalue())
 
     def _not_spawned(self, seen: dict) -> str:
-        """The bundle's account of a claude reviewer the harness did NOT spawn (#936): no
+        """The bundle's account of a reviewer the harness did NOT spawn (#936): no
         spawn, a `startup-empty` placeholder, and a SETTLED error log, whose text is returned."""
         self.assertEqual(seen, {}, "the reviewer was spawned")
         review = (self.d / "check-review.md").read_text(encoding="utf-8")
@@ -1842,9 +1846,9 @@ class AdvisoryReviewResilience(unittest.TestCase):
         # (f) Building the credential deny (#935) walks the operator's home and config dirs,
         # so more than the write can fail, and not only with an OSError: a RecursionError
         # from a deep walk, say. That is a failed seed like a failed write, and the Check goes
-        # on: a claude leaf is not spawned (#936), its log naming the error; a codex leaf takes
-        # the fallback — nothing on disk, no flag, its own sandbox kept. Red on round 5's code,
-        # which caught only OSError, so the error ended the Check.
+        # on: a claude leaf is not spawned (#936), its log naming the error, and neither is a
+        # codex one, whose own policy holds the same deny (#981). Red on round 5's code, which
+        # caught only OSError, so the error ended the Check.
         self._fake_host()
         self._exempt("cargo xtask fdb-conformance")
         # Patched where its callers live (leaf_confine, #1196); no `create=True`: a typo raises.
@@ -1859,14 +1863,10 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self.assertIn("RecursionError: maximum recursion depth exceeded", log)
         self.cfg.reviewer = LeafConfig(mode="command", family="codex",
                                        argv=list(_CODEX_REVIEWER_ARGV))
-        self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
-        buf = io.StringIO()
-        with deep, redirect_stderr(buf):
+        (self.d / state.REVIEW_ERROR_LOG).unlink()
+        with deep, redirect_stderr(io.StringIO()):
             seen = self._capture_sandbox_settings()
-        self.assertFalse(seen["exists"])
-        self.assertNotIn("--setting-sources", seen["extra_argv"])
-        self.assertIn("RecursionError", buf.getvalue())
-        self.assertIn("did NOT take effect", buf.getvalue())
+        self.assertIn("RecursionError: maximum recursion depth exceeded", self._not_spawned(seen))
 
     def test_an_exempted_leaf_actually_has_a_sandbox_to_be_bounded_by(self) -> None:
         """PR #290 review (codex). Without this key the whole feature was worse than useless.
@@ -1927,34 +1927,36 @@ class AdvisoryReviewResilience(unittest.TestCase):
         harness scope". Both were wrong: it is one config flag.
 
         Verified on codex-cli 0.142.3, on a Docker-capable host: `--sandbox workspace-write`
-        alone denies `docker ps`; adding `sandbox_workspace_write.network_access=true` yields
-        `server=29.6.1`. The denial is codex's seccomp/network layer, NOT the filesystem — a
-        relayed socket in a granted writable dir is refused too — so no path grant can fix it.
-        The filesystem stays confined either way (a write outside the workspace is denied).
+        alone denies `docker ps`; opening its network yields `server=29.6.1`. The denial is
+        codex's seccomp/network layer, NOT the filesystem — a relayed socket in a granted
+        writable dir is refused too — so no path grant can fix it. The filesystem stays confined
+        either way (a write outside the workspace is denied). Under the permission profile a
+        codex Check leaf runs with since #981, the profile's own `network` opens it, and
+        `sandbox_workspace_write.network_access=true`, pinned here before, no longer does.
         """
-        self.cfg.reviewer = LeafConfig(mode="stub", family="codex")
+        self.cfg.reviewer = LeafConfig(mode="stub", family="codex", argv=list(_CODEX_REVIEWER_ARGV))
         self.cfg.leaf_network_access = True
         argv = self._capture_sandbox_settings()["extra_argv"]
         self.assertIn("-c", argv)
-        self.assertIn("sandbox_workspace_write.network_access=true", argv)
+        self.assertIn(_CODEX_NETWORK, argv)
 
     def test_no_network_grant_by_default(self) -> None:
         # Opt-in: it opens the socket/network layer for EVERY command in the leaf, so it never
         # rides along with anything else.
-        self.cfg.reviewer = LeafConfig(mode="stub", family="codex")
+        self.cfg.reviewer = LeafConfig(mode="stub", family="codex", argv=list(_CODEX_REVIEWER_ARGV))
         argv = self._capture_sandbox_settings()["extra_argv"]
-        self.assertNotIn("sandbox_workspace_write.network_access=true", argv)
+        self.assertNotIn(_CODEX_NETWORK, argv)
 
     def test_the_network_grant_does_not_ride_on_the_command_exemption(self) -> None:
         # THE distinction (#291). `unsandboxed_commands` promises "only these commands leave the
         # sandbox". codex's grant frees the network for EVERY command, so honouring that key
         # with this flag would silently break the promise. Separate keys, separate opt-ins.
-        self.cfg.reviewer = LeafConfig(mode="stub", family="codex")
+        self.cfg.reviewer = LeafConfig(mode="stub", family="codex", argv=list(_CODEX_REVIEWER_ARGV))
         self.cfg.leaf_unsandboxed_commands = ["cargo xtask fdb-conformance"]  # NOT network
         buf = io.StringIO()
         with redirect_stderr(buf):
             argv = self._capture_sandbox_settings()["extra_argv"]
-        self.assertNotIn("sandbox_workspace_write.network_access=true", argv)
+        self.assertNotIn(_CODEX_NETWORK, argv)
         self.assertIn("network_access", buf.getvalue())   # …but the refusal names the fix
 
     def test_the_refusal_warning_states_the_posture_the_leaf_actually_gets(self) -> None:
@@ -1962,13 +1964,13 @@ class AdvisoryReviewResilience(unittest.TestCase):
         exemption is correctly refused — but the same run then appends the network grant. The
         warning still said "The leaf stays fully sandboxed", which was simply false; a warning
         that misstates the active security posture is worse than no warning at all."""
-        self.cfg.reviewer = LeafConfig(mode="stub", family="codex")
+        self.cfg.reviewer = LeafConfig(mode="stub", family="codex", argv=list(_CODEX_REVIEWER_ARGV))
         self.cfg.leaf_unsandboxed_commands = ["cargo xtask fdb-conformance"]   # refused…
         self.cfg.leaf_network_access = True                                    # …but this IS on
         buf = io.StringIO()
         with redirect_stderr(buf):
             argv = self._capture_sandbox_settings()["extra_argv"]
-        self.assertIn("sandbox_workspace_write.network_access=true", argv)   # the grant is live
+        self.assertIn(_CODEX_NETWORK, argv)                    # the grant is live
         warning = buf.getvalue()
         self.assertNotIn("stays fully sandboxed", warning)     # …so it must not claim otherwise
         self.assertIn("socket/network layer IS open", warning)
@@ -1979,11 +1981,12 @@ class AdvisoryReviewResilience(unittest.TestCase):
         self._claude_reviewer()
         self.cfg.leaf_network_access = True
         argv = self._capture_sandbox_settings()["extra_argv"]
-        self.assertNotIn("sandbox_workspace_write.network_access=true", argv)
+        self.assertNotIn(_CODEX_NETWORK, argv)
 
     def test_a_leaf_with_no_exemption_is_confined_all_the_same(self) -> None:
         # The confinement used to ride WITH the exemption; now a claude leaf loads the seed
-        # alone, exemption or not (#936). A codex leaf, taken at its word, is as before.
+        # alone, exemption or not (#936). A codex leaf gets its policy on its argv instead (#981),
+        # and no claude flag.
         self.cfg.leaf_unsandboxed_commands = []
         self._claude_reviewer()
         self._assert_seeds_the_deny_and_no_grant(self._capture_sandbox_settings())
@@ -1995,7 +1998,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
         # Fail closed. codex has no way to be confined to the harness's settings (it does not
         # read them at all), so an exemption there could only ever be unbounded. Refuse it and
         # say why, rather than grant a boundary that does not hold.
-        self.cfg.reviewer = LeafConfig(mode="stub", family="codex")
+        self.cfg.reviewer = LeafConfig(mode="stub", family="codex", argv=list(_CODEX_REVIEWER_ARGV))
         self.cfg.leaf_unsandboxed_commands = ["cargo xtask fdb-conformance"]
         buf = io.StringIO()
         with redirect_stderr(buf):
@@ -2289,14 +2292,12 @@ class AdvisoryReviewResilience(unittest.TestCase):
 
     def _unchanged_rows(self) -> dict:
         """(leaf, its final argv on the base, whether a piece of its argv names Claude Code).
-        Spawned exactly as before: no seed, no refusal."""
-        leaf, codex = self._leaf, _CODEX_REVIEWER_ARGV
+        Spawned exactly as before: no seed, no refusal. codex leaves were here until #981; they
+        run under a policy of their own now, or are refused (test_codex_check_leaf_confine.py)."""
+        leaf = self._leaf
         return {
-            "family codex, the template argv (g)": (
-                leaf(codex, "codex"), [*codex, "--json"], False),
+            "family gemini, gemini -p": (leaf(["gemini", "-p"], "gemini"), ["gemini", "-p"], False),
             # Mislabelled: taken at its word as its family says, but warned about (round 7).
-            "family codex, claude -p": (leaf(["claude", "-p"], "codex"),
-                                        ["claude", "-p", "--json"], True),
             "family gemini, claude -p": (leaf(["claude", "-p"], "gemini"), ["claude", "-p"], True),
         }
 
@@ -2413,17 +2414,16 @@ class AdvisoryReviewResilience(unittest.TestCase):
         # Not claude's family, no allowed shape. A family of the instance's own with a scope flag
         # and nothing granted is seeded #935's deny alone (round 10). With a network grant and an
         # exemption set, one with no scope flag gets the deny alone too, no grant, nothing on, no
-        # flag (round 9), while codex keeps its seed ((g)) and the scoped family the base's
+        # flag (round 9), while gemini keeps its seed ((g)) and the scoped family the base's
         # fail-closed one and its flag (round 8). Red on the base for the first two rows, and
-        # for the write failure below.
+        # for the write failure below. (codex was the (g) row until #981 confined it.)
         self._fake_host()
         npx, scope = ["npx", "@anthropic-ai/claude-code", "-p"], ["--setting-sources", "project"]
         mine = self._leaf(npx, "mine"), {"mine": {"settings_scope_argv": scope}}
         net, plain = {"network": {"allowLocalBinding": True}}, ["my-reviewer", "--flag"]
         for (leaf, tables), granted, argv, grants in (
                 (mine, False, npx, {}), ((self._leaf(plain, "other"), {}), True, plain, {}),
-                ((self._leaf(_CODEX_REVIEWER_ARGV, "codex"), {}), True,
-                 [*_CODEX_REVIEWER_ARGV, "--json"], net),
+                ((self._leaf(["gemini", "-p"], "gemini"), {}), True, ["gemini", "-p"], net),
                 (mine, True, [*npx, *scope], {**net, "enabled": True, "excludedCommands": [
                     "docker *"], "allowUnsandboxedCommands": False, "failIfUnavailable": True})):
             if granted:

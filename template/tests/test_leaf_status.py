@@ -176,12 +176,13 @@ class Section6Labelling(unittest.TestCase):
         invocation rather than a hand-passed class. The spawn raises FileNotFoundError before
         any LeafError exists, so the old `getattr(err, "transient", False)` read False and §6
         told the operator to adjudicate an *empty verdict* — for a leaf that never started.
-        This is the `[Errno 2] 'codex'` case the issue itself cites."""
+        The issue cites `[Errno 2] 'codex'`; a missing codex is now met one step earlier, by the
+        harness's own proof of its policy (#981), so the spawn that fails here is gemini's."""
         d = self._bundle("NOBIN")
-        leaf = LeafConfig(mode="command", family="codex", argv=["codex"])
+        leaf = LeafConfig(mode="command", family="gemini", argv=["gemini"])
         with mock.patch.object(
                 leaves.progress, "run_with_heartbeat",
-                side_effect=FileNotFoundError(2, "No such file or directory", "codex")), \
+                side_effect=FileNotFoundError(2, "No such file or directory", "gemini")), \
                 redirect_stderr(io.StringIO()):
             leaves._run_advisory_sandboxed(
                 d, self.cfg, leaf, {"id": "adversary", "role": "refute"}, "adversary")

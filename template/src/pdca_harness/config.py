@@ -258,7 +258,7 @@ class Config:
     #
     #   claude  a NAMED COMMAND leaves the sandbox entirely (filesystem too); every other
     #           command stays confined.
-    #   codex   `--sandbox workspace-write` has no per-command escape. Its denial of the docker
+    #   codex   its sandbox has no per-command escape. Its denial of the docker
     #           socket is not a filesystem denial at all (a relayed socket in a granted writable
     #           dir is still refused) — it is the seccomp/network layer. Opening it frees the
     #           socket/network layer for EVERY command in the leaf, while the FILESYSTEM stays

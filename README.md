@@ -203,8 +203,9 @@ isolated bundle root.
   The publisher is not sandboxed: it keeps its model login and your home directory
   ([walkthrough 03](docs/03-plan.md#stop-discipline)). A Claude Check leaf always runs under
   a seeded policy whose sandbox denies the credential locations it names; a command you
-  exempt from the sandbox is outside that. `pdca doctor` reports a reviewer whose sandbox
-  is weaker ([walkthrough 05](docs/05-check.md#the-leaf-sandbox)).
+  exempt from the sandbox is outside that. A Codex one runs under the same deny in Codex's
+  own sandbox, or not at all. `pdca doctor` reports a reviewer whose sandbox is weaker
+  ([walkthrough 05](docs/05-check.md#the-leaf-sandbox)).
 - **Mechanical STOP discipline** — `.claude/agents/builder.md` + a PreToolUse hook
   block the builder from marking a PR ready/merging; `reviewer.md` has execute-only
   scope; the decorrelated reviewer path is cross-vendor Codex via `AGENTS.md`. The

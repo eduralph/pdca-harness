@@ -215,7 +215,8 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 | any builder | The output directory is where a builder is told to write; it is a barrier only where the sandbox withholds the bundle (claude, codex). A gemini builder is granted the bundle, so there the comparison after the build is what refuses a planted file. A builder that runs unconfined says so on every Do, and such a build is refused when another bundle changed under it (#1038); a `pdca flow` run then holds that bundle, and what it scheduled on it, to its end (#1127). Lane git state a builder could have written is never trusted (#1052, #1089). |
 | sizer | May leave only `sizing.json`; anything else is removed and the build refused (#918). |
 | reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, the named credential locations and environment tokens denied to sandboxed commands (#935, #936). A command named in `[leaves.sandbox].unsandboxed_commands` runs outside it; `pdca doctor` flags that. |
-| reviewer, advisory (codex, gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
+| reviewer, advisory (codex) | Codex's own sandbox, under a permission profile the harness puts on the argv: the same credential locations and tokens denied to its commands, no approval asked for. `codex sandbox` must show before each spawn that the profile holds, or the leaf does not run (#981). `[leaves.sandbox].network_access` opens its network; `pdca doctor` flags that. |
+| reviewer, advisory (gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
 | publisher | The forge and git variables the driver knows of are removed and their config lookups redirected; a copy of the target with no remote (#931, #932). Not sandboxed: it keeps its model login, other credentials under other names, and the home directory, and it can reach the real checkout by its path. Publish therefore refuses a checkout whose git configuration or hooks changed while a publisher session was open (#933). The driver's other git in that checkout does not check this. |
 
 What a leaf writes into an artifact is bounded by a written rule only: "No private
@@ -227,7 +228,9 @@ The sign-off session can edit §9, but what it leaves there is never believed: t
 §9 back once the session ends, and only `signoff.record`, after C6, records an outcome
 (ADR-0025, #710).
 
-**[OPEN]** known gaps: the interactive leaves have no OS sandbox (#551); non-claude Check
-leaves are not confined by the harness (#981, #982); bundle files carry no provenance, and a
-driver killed outright during a sign-off session cannot put §9 back (#854). All but #551 are
-on 0.61; proposal 0006 (draft) gives each agent its own least-privilege identity.
+**[OPEN]** known gaps: the interactive leaves have no OS sandbox (#551); a gemini, antigravity
+or custom-family Check leaf is not confined by the harness (#982); bundle files carry no
+provenance, and a driver killed outright during a sign-off session cannot put §9 back (#854).
+All but #551 are on 0.61; proposal 0006 (draft) gives each agent its own least-privilege
+identity. A codex Check leaf is not given the read denies the operator wrote into their own
+codex or Claude Code configuration (docs 05).

@@ -891,13 +891,14 @@ traffic, which is the thing this exists to stop.
 |---|---|---|
 | plan reviewer (claude) | always, sandbox on, `--setting-sources project` | enforced |
 | claude or no-family Check leaf ([below](#the-leaf-sandbox)) | always, sandbox on, `--setting-sources project` | enforced |
-| codex or gemini Check leaf with a network grant (`allowLocalBinding`, `allowedDomains`) | yes | none: neither CLI reads the file |
+| codex Check leaf ([below](#the-codex-leafs-own-policy)) | with a network grant (`allowLocalBinding`, `allowedDomains`); codex does not read it | enforced by codex's own sandbox: the same locations and variables go on its `argv` |
+| gemini Check leaf with a network grant | yes | none: the CLI does not read the file |
 | other Check leaf the harness does not confine ([below](#the-leaf-sandbox)) | always; a grant only for a family with a `settings_scope_argv` | the `Read(...)` rules bind the Read tool; the `sandbox` blocks bind only when the sandbox is on |
 
 A claude Check leaf whose policy cannot be put in place is not run at all
-([below](#the-leaf-sandbox)). A codex leaf reads none of this file
-([the two grants](#the-codex-leaf-reaches-docker-a-different-way)). The plan
-reviewer runs no bundle code, so there the deny is defence in depth.
+([below](#the-leaf-sandbox)), and neither is a codex one, which gets the
+policy another way ([below](#the-codex-leafs-own-policy)). The plan reviewer
+runs no bundle code, so there the deny is defence in depth.
 
 **The locations denied.** A named minimum, not the whole rule: a credential
 location missing here is a gap in "the re-run holds none of your
@@ -1024,8 +1025,8 @@ such gap.
 
 **The variables unset** (a named minimum too): `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
-`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+`CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`,
 `DOCKER_AUTH_CONFIG`, `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
@@ -1052,12 +1053,12 @@ the policy in place, or cannot tell that the leaf will load it, the leaf
 does not run.
 
 **Which leaves this covers.** Only Claude Code Check leaves; a Check leaf
-with no `family` is one. A **codex** Check leaf keeps
-`--sandbox workspace-write`, with no harness credential-read deny (follow-up
-#981), and a **gemini** one gets no harness confinement (#982); both are
-taken at their word, their `argv` not read. **antigravity**, `generic` and
-custom-family Check leaves get none either (#982), unless their `argv` is
-one of the shapes below.
+with no `family` is one. A **codex** Check leaf runs under a policy of its
+own, with the same deny, or it does not run
+([below](#the-codex-leafs-own-policy)). A **gemini** one gets no harness
+confinement (#982): it is taken at its word, its `argv` not read.
+**antigravity**, `generic` and custom-family Check leaves get none either
+(#982), unless their `argv` is one of the shapes below.
 
 **The shapes the harness confines.** It reads the leaf's configured `argv`
 word by word, with no shell parsing:
@@ -1102,8 +1103,8 @@ grant, the sandbox not turned on and no `--setting-sources`. A family whose
 flag as before. When a piece of its `argv` names Claude Code (a word whose
 last part is `claude`, or one holding `@anthropic-ai/claude-code`), a stderr
 warning says the leaf is not confined and should set `family = "claude"`, as
-it does for a codex or gemini leaf whose `argv` names it. The warning
-changes nothing about the run.
+it does for a gemini leaf whose `argv` names it. The warning changes nothing
+about the run.
 
 A confined leaf spawns with a **built-in** profile, claude's under
 `family = "claude"` or no family, the generic one otherwise (the role prompt
@@ -1248,6 +1249,117 @@ The alternative, `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`,
 lifts the restriction for every program on the host. Both are your decision,
 not the harness's.
 
+#### The codex leaf's own policy
+
+A **codex** Check leaf, the reviewer or an advisory, re-runs the same
+untrusted tests, and reads none of the seeded file. So the harness puts the
+same deny on its `argv` (issue #981): a codex permission profile under which
+its commands read everything but the credential locations
+[above](#the-seeded-policy-denies-credential-reads). The same variables are
+unset for them, and no login shell is started, whose profile could set one
+again. What they may write follows the sandbox mode in the leaf's configured
+`argv`:
+
+- `workspace-write`, the template's, or none: what that mode lets them write,
+  which is the cwd (the target's copy is in it), a target handed over with
+  `--add-dir`, `$TMPDIR` and `/tmp`;
+- `read-only`: nothing.
+
+The harness then takes `--sandbox` off the `argv` it spawns. codex lets a
+sandbox mode there win over a permission profile without a word, and the
+credentials would be readable again. The template's `argv` needs no edit.
+
+**What its `argv` may hold.** `codex`, or an absolute path whose last part is
+`codex`, then `exec`, then only these options, in any spelling codex reads:
+`--sandbox` once, with one of the two modes above; `--skip-git-repo-check`,
+`--json`, `--ephemeral`, `--ignore-rules`, `--strict-config`, `--oss`;
+`--model V`, `--color V`, `--local-provider V`; and `--config KEY=V`,
+`--enable V`, `--disable V`, unless the key or the feature is about the
+sandbox, permissions, approvals, `shell_environment_policy`,
+`allow_login_shell` or a config profile. Anything else is **refused, by
+design**: `danger-full-access`,
+`--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--profile`,
+`--ask-for-approval`, `--remote`, `--cloud`, `--add-dir`, `--`, a prompt, an
+option the harness does not know, and a command that is not codex under
+`family = "codex"`. The leaf is not run, and its error log names the word and
+its position in `argv`, never a value. A `[families.codex]` table is ignored,
+with the stderr line a claude leaf's gets.
+
+**The policy is tried before each spawn.** Neither the `argv` nor a version
+number shows that codex keeps to a policy: one too old to know permission
+profiles may ignore them and say nothing. So before every spawn, a retry
+included, the harness has `codex sandbox` run one command under the same
+policy, with the leaf's own codex, configuration, environment, shell and cwd,
+and no model call. That command must not be able to read a file of the
+harness's own that the policy denies beside the credentials, must be able to
+read one in the cwd, and must find none of the variables set. Otherwise, or
+when it has not ended after 60 seconds, the leaf is not run. The error log
+says what was seen, and quotes codex when its sandbox failed: the cause can be
+a codex too old for permission profiles, a host where its sandbox cannot start
+(on Linux it needs a `bwrap` that can create a user namespace), or a location
+it cannot deny ([11](11-troubleshooting.md#a-gate-or-review-did-not-say-pass-or-fail)).
+
+**What else refuses the leaf.**
+
+- A variable in the flow's environment whose name starts with
+  `CODEX_EXEC_SERVER_` and whose value is not empty, or an `environments.toml`
+  in codex's home (`$CODEX_HOME`, else `~/.codex`). Either can have the leaf's
+  commands run somewhere else, while `codex sandbox` still runs here and finds
+  the policy in force. codex 0.179.0 reads `CODEX_EXEC_SERVER_URL`, which names
+  an executor, and `CODEX_EXEC_SERVER_NOISE_REGISTRY_URL`,
+  `CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID` and
+  `CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN`, which find one through a registry. The
+  harness goes by the start of the name, so one that a later codex adds is
+  refused too. The error log names the variables, never their values.
+- A denied location that holds the leaf's cwd or its target.
+- A denied variable that is set again by your codex config
+  (`shell_environment_policy.set`) or by a file your shell reads whenever it
+  starts (`$BASH_ENV`, `~/.bashrc`, `~/.zshenv`). The error log names the
+  variable.
+
+The two variables that refuse a claude leaf do not refuse a codex one: the
+harness tries the policy in the environment the leaf gets.
+
+**A command that asks to leave the sandbox is refused**, also when your codex
+config names an `approvals_reviewer` that would let it out. Commands inside
+the policy run without asking. So a confined codex reviewer cannot do what
+needed an escalation before; the one grant it can be given is
+[`network_access`](#the-codex-leaf-reaches-docker-a-different-way).
+
+**Known gaps.** Beside those of [the locations](#the-seeded-policy-denies-credential-reads):
+
+- **Your own codex denies do not apply to the leaf.** The harness's
+  permission profile replaces the one your codex `config.toml` picks, its
+  denies with it, and nothing is carried over. Nor are the denies in Claude
+  Code's `settings.json`, which a claude leaf does get. A
+  `[sandbox_workspace_write]` table and a `shell_environment_policy.exclude`
+  of your own have no effect on it either.
+- The MCP servers and hooks in your codex config run as they did, outside
+  this policy.
+- Managed codex settings, your organisation's, can overrule the policy. If they
+  replace its permission profile, or set a denied variable again, the leaf is
+  refused. If they forbid `approval_policy = "never"` and also require a
+  reviewing model, that model can let a command out of the sandbox, and nothing
+  shows it beforehand. Such a command can write wherever you can; codex 0.179.0
+  still denies it the credential locations.
+- A location is denied to a command as it stands when that command starts: a
+  credential file that appears during a command is not denied to it, only to
+  the next one. Under a path written as a pattern (one holding `*`, `?`, `[`
+  and the like), codex denies the files it finds, so their names stay visible.
+- A location that is not there is denied by its first missing part: with no
+  `~/.cargo`, all of `~/.cargo`. In a home the leaf may write in (one below
+  `/tmp` or `$TMPDIR`), codex puts an empty file there while a command runs and
+  removes it afterwards. A codex that is killed leaves such files in that home
+  (an empty `~/.cargo`, `~/.config` or `~/.ssh`): delete them.
+- A home that is itself `/tmp` or `$TMPDIR` must hold a `~/.aws` and a
+  `~/.codex`, empty or not. codex guards both names there in a way that
+  collides with the deny of a missing one, and the leaf is refused.
+- A codex installed inside a denied location cannot start its own sandbox, so
+  the leaf is refused. Its standalone installer does that: it installs into
+  `~/.codex`. Install it elsewhere, with npm for example.
+- On native Windows every codex Check leaf is refused: the command that tries
+  the policy needs a POSIX shell. Run the flow under WSL2.
+
 #### Letting the reviewer settle prior art mechanically (opt-in)
 
 The reviewer's prior-art check (`T4` contribution / `T5` judgment) spans
@@ -1286,7 +1398,7 @@ the prior-art check stays NEEDS-HUMAN. Having the driver fetch that corpus
 outside the sandbox is tracked in #913.
 
 Domain scoping is **claude** only. A `codex` leaf has no `allowedDomains`
-equivalent — its `--sandbox workspace-write` denies the network wholesale — so
+equivalent — its sandbox denies the network wholesale — so
 it takes the all-or-nothing `network_access` grant described under
 [Docker gates](#docker-backed-conformance-gates-opt-in) below, which reaches
 `api.github.com` too and settles its prior-art check the same way. Wyrd's
@@ -1402,10 +1514,10 @@ exempted for CI. A leaf's exemption is declared once, deliberately, in
 
 #### The codex leaf reaches Docker a different way
 
-Everything above is the **claude** shape. A `codex` leaf's
-`--sandbox workspace-write` denies the Docker socket too, but it cannot take
-*any* of it: it does not read the settings the harness seeds, so it can
-neither be given a per-command exemption nor be confined to one. The harness
+Everything above is the **claude** shape. A `codex` leaf's sandbox
+([its own policy](#the-codex-leafs-own-policy)) denies the Docker socket too,
+but it cannot take *any* of it: it does not read the settings the harness
+seeds, and codex has no per-command exemption to give it. The harness
 therefore **refuses** `unsandboxed_commands` on codex rather than hand out an
 unbounded grant, and points you here.
 
@@ -1418,9 +1530,10 @@ So no path grant fixes it, and only one thing does:
 network_access = true       # codex: open the leaf's socket/network layer
 ```
 
-The driver then passes `-c sandbox_workspace_write.network_access=true` to
-codex leaves. That reaches the Docker socket **and** `api.github.com`, so it
-settles the prior-art check
+The driver then opens the network in the permission profile a codex leaf runs
+under (`-c permissions.pdca-harness-check-leaf.network={enabled=true}`); the
+credential deny stays as it is. That reaches the Docker socket **and**
+`api.github.com`, so it settles the prior-art check
 ([above](#letting-the-reviewer-settle-prior-art-mechanically-opt-in)) at the
 same time. This is the one line Wyrd's `pdca.toml` carries under
 `[leaves.sandbox]`.
@@ -1431,7 +1544,7 @@ Read them together:
 | | what escapes | what stays confined | reads | env |
 |---|---|---|---|---|
 | **claude** — `unsandboxed_commands` | a **named command**, fully (filesystem too) | every *other* command | credential locations **denied** to every other command ([the seeded policy](#the-seeded-policy-denies-credential-reads)); the named command can read them | credential variables **unset** for every other command; the named command inherits them |
-| **codex** — `network_access` | the **socket/network layer**, for *every* command (no per-domain scoping) | the **filesystem** (writes), for every command | **not confined**: codex reads none of the seeded policy, so a re-run can read your credentials | inherited by every command |
+| **codex** — `network_access` | the **socket/network layer**, for *every* command (no per-domain scoping) | the **filesystem**, for every command | credential locations **denied** to every command ([its own policy](#the-codex-leafs-own-policy)) | credential variables **unset** for every command |
 
 So they are deliberately **separate keys**. `unsandboxed_commands` promises
 *"only these commands leave the sandbox"* — a promise codex's grant would not
@@ -1443,15 +1556,17 @@ explicitly.
 `== reviewer sandbox posture ==` it prints one
 `reviewer sandbox posture (<role>)` row per command-mode reviewer,
 `[[leaves.advisory]]` and `[[leaves.plan_advisory]]` leaf, judged the way the
-run will spawn it. `OK` means the leaf is confined to
-[the seeded policy](#the-seeded-policy-denies-credential-reads), with its
-named-minimum deny and its credential variables unset, and nothing widens it:
-a claude Check leaf with no `unsandboxed_commands`, or a claude plan reviewer.
-Your domain grants (`allowedDomains`, `allowLocalBinding`) do not count
-against it. Anything weaker is a REQUIRED `MISSING` that names what is weaker:
-either row of the table above, or a codex, gemini or other leaf the harness
-does not confine, which has no read deny at all. If you accept that, record
-why, once for the instance:
+run will spawn it. `OK` means the leaf is confined, with the
+[named-minimum deny](#the-seeded-policy-denies-credential-reads) and its
+credential variables unset, and nothing widens it: a claude Check leaf with
+no `unsandboxed_commands`, a codex one with no `network_access` (doctor
+[tries its policy](#the-codex-leafs-own-policy) as the run does), or a claude
+plan reviewer. Your domain grants (`allowedDomains`, `allowLocalBinding`) do
+not count against it, nor does an `unsandboxed_commands` a codex leaf never
+gets. Anything weaker is a REQUIRED `MISSING` that names what is weaker:
+either row of the table above, or a gemini or other leaf the harness does not
+confine, which has no read deny at all. If you accept that, record why, once
+for the instance:
 
 ```toml
 [leaves.sandbox]
