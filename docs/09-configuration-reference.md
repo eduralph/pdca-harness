@@ -35,7 +35,7 @@ Two rules of TOML that have bitten instances, worth stating up front:
 | Key | Default | What it does |
 |---|---|---|
 | `bundle_root` | `results` | Where `issue_<id>/` bundles live. `PDCA_BUNDLE_ROOT` redirects it for one run; `--rehearse` points it at `.rehearse/`. |
-| `process_dir` | `process` | Cross-cycle artifacts: `act-log.md`, `act-ledger.json`, `.act-reviewed`, `.drive-claims/`. |
+| `process_dir` | `process` | Cross-cycle artifacts: `act-log.md`, `act-ledger.json`, `.act-reviewed`, `.drive-claims/`, `.publish-baselines/`. |
 | `templates_dir` | `templates` | The artifact templates ([10](10-upgrading-an-instance.md#the-templates-folder)). |
 
 ## `[driver]`

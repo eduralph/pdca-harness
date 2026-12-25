@@ -33,6 +33,8 @@ bundle in these ways, each asking here once:
   it visits); publish's base guards, which read no record at all while the run holds a
   bundle, and refuse (``publish.held_base_refusal``); the end-of-run sweep, which leaves a
   lane a held or stopped bundle owns to ``pdca sweep`` (``sweep``);
+* the checkouts a publisher session can reach, by the briefs of the scheduled bundles
+  (:func:`scheduled`, ``checkout_baseline``);
 * an edge to another bundle, by id: a ``Conflicts with`` edge (``waves.conflict_map``) or a
   prerequisite edge (``waves.declared_deps``) of a held bundle is the one the run scheduled
   with, never the held brief as re-read (:func:`scheduled_conflicts`,
@@ -524,6 +526,17 @@ def holding() -> list[str]:
     """What the current run holds, sorted; ``[]`` outside a run or while it holds none."""
     run = _RUN.get()
     return [] if run is None else run.holding()
+
+
+def scheduled() -> list[Path]:
+    """Every bundle on the current run's schedule that it neither holds nor stopped; ``[]``
+    outside a run. No side effect."""
+    run = _RUN.get()
+    if run is None:
+        return []
+    with run._lock:
+        members = run._members()
+    return unheld(members)
 
 
 def scheduled_conflicts(d: Path) -> list[str] | tuple[str, ...] | None:
