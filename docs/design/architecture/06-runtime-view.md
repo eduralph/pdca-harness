@@ -63,7 +63,13 @@ opens a **draft** PR. Act runs when its cadence is due, over frozen bundles.
 **One publish.** The publisher leaf works on a copy of the target that has no remote, with
 the forge and git logins the driver knows of removed from its environment (#931, #932). It writes
 `commit-msg.txt` and `pr-description.md`; the T4 contribution check judges them; the driver
-then cuts the branch, pushes it and opens the draft PR.
+then cuts the branch, pushes it and opens the draft PR. The leaf can still reach the checkout
+itself by its path. So the driver reads the git configuration and hooks there before the
+session starts, and compares when it ends and again before publish's first git command in the
+checkout (`checkout_baseline.py`, #933). If they changed, or it cannot tell, publish refuses
+that checkout. A record outside every bundle has later processes refuse too, until the change
+is undone or the human deletes the record. Publish also refuses while a file is staged there
+that is not in the work tree: restoring its stash would write that file out.
 
 **A batch (`pdca flow <id> …`).** Unplanned ids share one planner session. The driver levels
 the bundles into waves by their `Depends on` / `Conflicts with` edges (`waves.py`), runs each

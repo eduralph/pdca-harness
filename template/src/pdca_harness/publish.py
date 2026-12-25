@@ -35,6 +35,7 @@ from . import brief, gates, hold, leaves, merged, progress, signoff, state, wave
 # Aliased: `publish()` builds a local `record = {...}` (its publish.json payload,
 # below) that would shadow the module name at the #317 call-in.
 from . import record as record_mod
+from . import checkout_baseline
 from .config import Config
 # A bundle's target and its checkout are resolved in a module of their own (#1076), so the
 # footprint sweep and the doctor resolve them without loading this module and `leaves`.
@@ -58,14 +59,34 @@ STACK_BASE_TIP_FILE = "stack-base-tip"
 HOST_CI_JSON = "host-ci.json"
 
 
-def _ensure_texts(cfg: Config, d: Path) -> bool:
+def _has_texts(d: Path) -> bool:
+    return (d / COMMIT_MSG).is_file() and (d / PR_BODY).is_file()
+
+
+def _ensure_texts(cfg: Config, d: Path, *, dry_run: bool = False) -> bool:
     """Draft the two contribution artifacts with the publisher leaf if absent (only-if-
-    missing, so re-runs never clobber an edited text); False when still missing after."""
-    if not ((d / COMMIT_MSG).is_file() and (d / PR_BODY).is_file()):
+    missing, so re-runs never clobber an edited text); False when still missing after.
+
+    The leaf can write git config or hooks into any checkout by its path, and publish's own
+    git there would run them (#933). So what git reads in each goes on record before the
+    session, and is compared when it ends, however it ends. If it cannot go on record, the
+    leaf is not started; a ``dry_run`` then goes on without the texts (True)."""
+    if not _has_texts(d):
         print("publish: drafting contribution artifacts "
               f"({COMMIT_MSG} / {PR_BODY})…", file=sys.stderr)
-        leaves.run_publish(d, cfg)
-    if not ((d / COMMIT_MSG).is_file() and (d / PR_BODY).is_file()):
+        unrecorded = checkout_baseline.before_session(cfg, d)
+        if unrecorded:
+            print(f"publish: the publisher leaf is not started: {unrecorded}. Make it writable, "
+                  f"or write {d / COMMIT_MSG} and {d / PR_BODY} yourself, and publish again.",
+                  file=sys.stderr)
+            if dry_run:
+                return True
+        else:
+            try:
+                leaves.run_publish(d, cfg)
+            finally:
+                checkout_baseline.after_session(cfg, d, dry_run=dry_run)
+    if not _has_texts(d):
         print(f"publish: {COMMIT_MSG} / {PR_BODY} still missing — aborting", file=sys.stderr)
         return False
     return True
@@ -201,7 +222,7 @@ def publish(
     # pre-pass exists to prevent. The lazy path keeps direct `pdca publish`
     # self-contained, and is idempotent — only-if-missing.
     if not texts_prevalidated:
-        if not _ensure_texts(cfg, d):
+        if not _ensure_texts(cfg, d, dry_run=dry_run):
             return 1
 
         # T4 contribution gate — the artifacts MUST pass before anything is pushed, in
@@ -212,8 +233,9 @@ def publish(
         # whole failed gate through as a printed flag, which also amnestied a broken PR
         # body / commit message. Whatever still fails here is a real defect that blocks
         # the push. The bundle is still recorded id_pending so the human adds the id
-        # and re-gates T4 before ready.
-        if not _t4_passes(cfg, d, pending_id=pending_id):
+        # and re-gates T4 before ready. A dry run whose session could not start has no texts
+        # to gate (:func:`_ensure_texts`).
+        if (_has_texts(d) or not dry_run) and not _t4_passes(cfg, d, pending_id=pending_id):
             print(f"publish: T4 contribution gate FAILED on {COMMIT_MSG} / {PR_BODY} — "
                   "fix them and retry", file=sys.stderr)
             return 1
@@ -273,7 +295,9 @@ def publish(
         return 1
 
     branch = _branch_name(cfg, d, slug)
-    summary_line = (d / COMMIT_MSG).read_text(encoding="utf-8").splitlines()[0]
+    summary_line = (f"<the first line of {COMMIT_MSG}>"
+                    if dry_run and not (d / COMMIT_MSG).is_file() else
+                    (d / COMMIT_MSG).read_text(encoding="utf-8").splitlines()[0])
     repo = _checkout_path(cfg, repo_spec)
 
     git = lambda *a: ["git", "-C", str(repo), *a]
@@ -359,6 +383,16 @@ def publish(
         # on a first publish.
         git("push", "--force-with-lease", "-u", "origin", branch),
     ]
+    # Real run: the checkout must exist with the base + push remotes. Do/Check edit the
+    # target in place, so the tree is normally dirty — stash it (publish re-applies the
+    # fix from patch.diff onto a fresh branch, it doesn't use the working tree) and
+    # restore it afterward, so edit-in-place and a clean publish checkout coexist (#83).
+    # Before the owner below is looked up: no git command here comes before the #933 guard.
+    if not dry_run:
+        rc = _check_repo(repo, repo_spec, required_remotes={base_remote, "origin"}, cfg=cfg,
+                         base="" if cut_from_tip else checkout_base)
+        if rc != 0:
+            return rc
     # A fork-based PR's --head must be OWNER:BRANCH — `gh` resolves a bare branch name
     # against the *base* repo (where the fork branch doesn't exist) and fails with
     # "Head ref must be a branch". The branch lives on origin (the fork).
@@ -394,13 +428,6 @@ def publish(
             print("  " + " ".join(shlex.quote(x) for x in c))
         return 0
 
-    # Real run: the checkout must exist with the base + push remotes. Do/Check edit the
-    # target in place, so the tree is normally dirty — stash it (publish re-applies the
-    # fix from patch.diff onto a fresh branch, it doesn't use the working tree) and
-    # restore it afterward, so edit-in-place and a clean publish checkout coexist (#83).
-    rc = _check_repo(repo, repo_spec, required_remotes={base_remote, "origin"})
-    if rc != 0:
-        return rc
     if cut_from_tip:
         # Never cut from an orphaned tip (#593): once a later run's first fold has replaced
         # the line, the recorded commit is on no line, and a PR cut from it would carry work
@@ -426,8 +453,8 @@ def publish(
                                      checkout_base)
     if not ci_ok:
         return 1
-    if ci_base:
-        steps = _pin_checkout(steps, git, branch, ci_base)
+    if ci_base or cut_from_tip:
+        steps = _pin_checkout(steps, git, branch, ci_base or wave_tip)
 
     # The patch `git apply` below pushes, as a digest on the record (#865): the record outlives
     # an iterate, so a rebuild that never reaches this PR has another digest, and a merge of
@@ -558,7 +585,6 @@ def _publish_stacked(
     repo = _checkout_path(cfg, repo_spec)
     patch = str((d / "patch.diff").resolve())
     git = lambda *a: ["git", "-C", str(repo), *a]
-    owner = _fork_owner(repo, remote) or repo_spec.split("/")[0]
     # `gh pr list --head` filters on the bare headRefName only — the `owner:branch` form
     # (correct for `gh pr create --head`, #23b) is "not supported" here and never matches
     # (#58). Filter by bare branch; the fork owner is re-checked in code (_existing_pr).
@@ -590,11 +616,13 @@ def _publish_stacked(
               + "   # resolve the existing open PR (no new PR is created)")
         return 0
 
-    rc = _check_repo(repo, repo_spec, required_remotes={remote})
+    rc = _check_repo(repo, repo_spec, required_remotes={remote}, cfg=cfg, base=base_ref)
     if rc != 0:
         return rc
 
     # Resolve the existing PR BEFORE pushing — never push a commit to a branch with no PR.
+    # Its owner is asked of the checkout, so only once `_check_repo` has cleared that (#933).
+    owner = _fork_owner(repo, remote) or repo_spec.split("/")[0]
     pr_url = _existing_pr(pr_list, branch, owner)
     if not pr_url:
         print(f"publish: no open PR with head {owner}:{branch} on {repo_spec} — refusing "
@@ -1513,8 +1541,9 @@ def _pin_checkout(steps: list[list[str]], git, branch: str, base_commit: str) ->
     ``fetch`` step would re-resolve at push time — re-opening the certified-vs-pushed
     gap on a base that advances mid-publish (#311, iteration-1 C5). Matched on the
     step's verbs, not a list index, so a plan reordering can't silently pin the wrong
-    step."""
-    return [git("checkout", "-B", branch, base_commit) if c[3:5] == ["checkout", "-B"]
+    step. ``^0`` is that commit alone: given a bare id, ``checkout`` goes to a branch of that
+    name, which a publisher session can have made (#933)."""
+    return [git("checkout", "-B", branch, f"{base_commit}^0") if c[3:5] == ["checkout", "-B"]
             else c for c in steps]
 
 
@@ -1585,18 +1614,42 @@ def _host_ci_passes(cfg: Config, d: Path, repo: Path, fetch_remote: str,
     return True, sha
 
 
-def _check_repo(repo: Path, repo_spec: str, required_remotes=("upstream", "origin")) -> int:
+def _check_repo(repo: Path, repo_spec: str, required_remotes=("upstream", "origin"), *,
+                cfg: Config | None = None, base: str = "") -> int:
     """The local checkout must exist and have the remotes this publish path needs.
 
     A dirty tree is NOT a failure (issue #83): Do/Check edit the target in place, so the
     tree is normally dirty at publish time — :func:`_stash_worktree` cleans it for the
     checkout and :func:`_restore_worktree` puts it back. ``required_remotes`` is the set
     this path actually uses (base + push), so own-repo (no ``upstream``) is accepted.
+
+    With ``cfg`` (both publish paths), a checkout whose git configuration or hooks may have
+    changed during a publisher session is refused too, before the first git command here that
+    would run what the session left (#933, :func:`checkout_baseline.refusal`). So is one where
+    ``base``, the ``<remote>/<branch>`` to cut from, names another ref too: ``checkout -B``
+    fails there, but only after it wrote out that ref's files, and ran a hook among them. And
+    so is one with a file staged that is not in the work tree (:func:`_only_staged_refusal`).
     """
     hint = (f"create/clone the checkout for '{repo_spec}' at {repo} "
             "(or set [publisher.checkouts] in pdca.toml if it lives elsewhere)")
     if not (repo / ".git").exists():
         print(f"publish: checkout not found: {repo} — {hint}", file=sys.stderr)
+        return 1
+    refusal = checkout_baseline.refusal(cfg, repo_spec) if cfg is not None else ""
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 1
+    if base:
+        named = subprocess.run(["git", "-C", str(repo), "rev-parse", "--symbolic-full-name",
+                                base], capture_output=True, text=True)
+        if named.returncode == 0 and not named.stdout.startswith("refs/remotes/"):
+            print(f"publish: in {repo}, {base} names another ref too, not only the remote's "
+                  "branch, so git cannot tell which to cut from. Delete that one and publish "
+                  "again.", file=sys.stderr)
+            return 1
+    refusal = _only_staged_refusal(repo) if cfg is not None else ""
+    if refusal:
+        print(refusal, file=sys.stderr)
         return 1
     remotes = subprocess.run(["git", "-C", str(repo), "remote"],
                              capture_output=True, text=True).stdout.split()
@@ -1608,26 +1661,74 @@ def _check_repo(repo: Path, repo_spec: str, required_remotes=("upstream", "origi
 
 
 def _current_ref(repo: Path) -> str:
-    """The checkout's current branch (or commit SHA if detached) — to return to after publish."""
-    r = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "--short", "HEAD"],
+    """The checkout's current branch (or commit SHA if detached) — to return to after publish.
+    As ``checkout`` can take for no other branch (#933): not ``--short``, which is
+    ``heads/<name>`` beside a tag of that name, and ``^0`` as in :func:`_pin_checkout`."""
+    r = subprocess.run(["git", "-C", str(repo), "symbolic-ref", "--quiet", "HEAD"],
                        capture_output=True, text=True)
     ref = r.stdout.strip()
     if ref:
-        return ref
+        return ref.removeprefix("refs/heads/")
     return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, text=True).stdout.strip() + "^0"
+
+
+def _only_staged_refusal(repo: Path) -> str:
+    """Why publish must not stash ``repo``'s changes now, or "": files are staged there that the
+    work tree does not have (#933). Git's stash keeps what is staged, so restoring it writes
+    them out, and runs one that is a hook: a publisher session can hide it there from the
+    comparison, which never asks about the index. Nor does publish take them out: they can be
+    the operator's, with no other copy.
+
+    These are the new files, and the changed ones that git takes for unmodified because they are
+    marked ``skip-worktree``, as those a sparse checkout leaves out are. So whether a file is
+    there is asked of the work tree. As git has it, a directory in the file's place is not the
+    file, nor is what a link above it leads to. One that is there is not compared with what is
+    staged: docs/03-plan.md (STOP discipline, residual 6) says what that leaves open.
+
+    ``status`` runs ``core.fsmonitor``, so :func:`_check_repo` asks this after the comparison.
+    It writes nothing."""
+    git = f"git -C {shlex.quote(str(repo))}"
+    r = subprocess.run(["git", "-C", str(repo), "--no-optional-locks", "status", "--porcelain",
+                        "-z", "--no-renames", "--untracked-files=no", "--ignore-submodules=all"],
+                       capture_output=True)
+    if r.returncode != 0:
+        return (f"publish: refusing to publish into {repo}: `{git} status` fails (exit "
+                f"{r.returncode}), so what is staged there is not known. Nothing was pushed.")
+    top = repo.resolve()
+
+    def there(name: str) -> bool:
+        at = top / name
+        return at.parent.resolve() == at.parent and (os.path.isfile(at) or os.path.islink(at))
+
+    only = [entry[3:] for entry in os.fsdecode(r.stdout).split("\0")[:-1]
+            if (entry[0] == "A" or entry[0] in "MT" and entry[1] == " ") and not there(entry[3:])]
+    return "" if not only else checkout_baseline.listed(
+        f"publish: refusing to publish into {repo}: staged there, but not in its work tree:", only,
+        "Publish stashes your changes and restores them afterwards. Git would then write these "
+        "files out, and run one that is a hook: a publisher session can hide it there. "
+        f"`{git} show :<file>` shows you one. Commit those that are yours, take any other out "
+        f"with `{git} reset -- <file>`, and publish again. Nothing was changed or pushed.")
 
 
 def _stash_worktree(repo: Path) -> bool:
     """Stash the target's dirty tree (incl. untracked) so ``checkout -B`` + ``apply`` run on
     a clean base; return True iff something was stashed (the caller restores it). Publish
-    re-applies the fix from ``patch.diff``, so the working-tree edits are not needed here."""
-    dirty = bool(subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
-                                capture_output=True, text=True).stdout.strip())
-    if dirty:
-        subprocess.run(["git", "-C", str(repo), "stash", "push", "--include-untracked",
-                        "-m", "pdca-publish"], capture_output=True, text=True)
-    return dirty
+    re-applies the fix from ``patch.diff``, so the working-tree edits are not needed here.
+
+    A push that saves nothing (only a submodule is dirty) is no stash: the pop would take an
+    older entry, and with it a hook that a publisher session left there (#933). What is staged
+    and not in the work tree is stashed too, and written out by the restore: publish has refused
+    by then (:func:`_only_staged_refusal`), ``pdca revert`` does not."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                              errors="surrogateescape").stdout
+
+    if not git("status", "--porcelain").strip():
+        return False
+    newest = git("rev-parse", "--verify", "--quiet", "refs/stash")
+    git("stash", "push", "--include-untracked", "-m", "pdca-publish")
+    return git("rev-parse", "--verify", "--quiet", "refs/stash") != newest
 
 
 def _restore_worktree(repo: Path, orig_ref: str, stashed: bool) -> None:

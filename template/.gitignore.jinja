@@ -43,6 +43,11 @@ results/issue_selftest/
 # artifact; keep the pattern in step with `drive_claim.CLAIMS_DIR`.
 .drive-claims/
 
+# What git read in each target checkout before a publisher session (issue #933), which
+# publish compares with ({{ process_dir }}/.publish-baselines/). Runtime-only; keep the
+# pattern in step with `checkout_baseline.RECORD_DIR` (a test asserts it).
+.publish-baselines/
+
 # Per-cycle Do/Check worktrees (issue #94) — created next to the target checkout;
 # ignored in case a checkout lives inside the project tree.
 *.pdca-wt/

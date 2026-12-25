@@ -4,7 +4,7 @@ that repository's checkout on this disk (issue #1076, #505 §1).
 ``publish`` resolves both for every step it takes, and so do the footprint sweep and the
 doctor, which need nothing else from it. They live in a module of their own so that those
 two can resolve a target without loading ``publish``, which imports ``leaves`` when it
-loads. ``publish`` imports every name back, so each ``publish.<name>`` that a caller reads,
+loads. ``publish`` imports its own names back, so each ``publish.<name>`` that a caller reads,
 or a test patches, still resolves. This module loads nothing of the harness but ``brief``
 and ``config``.
 """
@@ -39,11 +39,17 @@ def _slugify(s: str) -> str:
 
 
 def _checkout_path(cfg: Config, repo_spec: str) -> Path:
-    """Local checkout for an upstream ``repo_spec``. A configured ``[publisher.checkouts]``
-    entry wins (relative paths resolve against the project root); otherwise the sibling
-    convention ``<root>/../<last-segment>`` (e.g. 'org/foo' → ../foo)."""
+    """Local checkout for an upstream ``repo_spec``: :func:`_checkout_place`, resolved."""
+    return _checkout_place(cfg, repo_spec).resolve()
+
+
+def _checkout_place(cfg: Config, repo_spec: str) -> Path:
+    """Where ``repo_spec``'s checkout is looked for, before any symlink on the way is
+    followed. A configured ``[publisher.checkouts]`` entry wins (relative paths resolve
+    against the project root); otherwise the sibling convention ``<root>/../<last-segment>``
+    (e.g. 'org/foo' → ../foo)."""
     mapped = cfg.repo_checkouts.get(repo_spec)
     if mapped:
         p = Path(mapped)
-        return (p if p.is_absolute() else cfg.root / p).resolve()
-    return (cfg.root.parent / repo_spec.split("/")[-1]).resolve()
+        return p if p.is_absolute() else cfg.root / p
+    return cfg.root.parent / repo_spec.split("/")[-1]

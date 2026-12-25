@@ -169,7 +169,9 @@ Check's closing step: branch from the bundle's target (or the run's integration
 line for a dependent), apply the patch, run the `host_ci` rows and the
 contribution check against the drafted commit message and PR body, push, open a
 **draft** PR, write `publish.json`. A failing host-CI row or contribution check
-refuses the push.
+refuses the push. So does a checkout whose git configuration or hooks changed while
+a publisher session was open, and one with a file staged that is not in its work
+tree; the message says what to do ([03](03-plan.md#stop-discipline), 6).
 
 | Option | What it does |
 |---|---|

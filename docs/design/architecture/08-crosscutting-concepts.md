@@ -216,7 +216,7 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 | sizer | May leave only `sizing.json`; anything else is removed and the build refused (#918). |
 | reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, the named credential locations and environment tokens denied to sandboxed commands (#935, #936). A command named in `[leaves.sandbox].unsandboxed_commands` runs outside it; `pdca doctor` flags that. |
 | reviewer, advisory (codex, gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
-| publisher | The forge and git variables the driver knows of are removed and their config lookups redirected; a copy of the target with no remote (#931, #932). Not sandboxed: it keeps its model login, other credentials under other names, and the home directory. |
+| publisher | The forge and git variables the driver knows of are removed and their config lookups redirected; a copy of the target with no remote (#931, #932). Not sandboxed: it keeps its model login, other credentials under other names, and the home directory, and it can reach the real checkout by its path. Publish therefore refuses a checkout whose git configuration or hooks changed while a publisher session was open (#933). The driver's other git in that checkout does not check this. |
 
 What a leaf writes into an artifact is bounded by a written rule only: "No private
 context", in the instance's `AGENTS.md` and `CLAUDE.md` and in every role prompt
