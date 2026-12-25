@@ -322,6 +322,22 @@ harness-repo maintenance in a separate worktree
 at the sibling default `../<repo-last-segment>`. Map it in
 `[publisher.checkouts]` ([09](09-configuration-reference.md#publisher-and-the-contribution-model)).
 
+**`publish: refusing to publish into <checkout>: the driver cannot tell that its
+git configuration and hooks are as they were before the publisher session.`**
+Something changed them while a publisher session was open: the leaf, or you in
+another terminal. The lines below name each file and, for configuration, the
+key. Undo the change and publish again. If it is yours, delete the record the
+message names instead ([03](03-plan.md#stop-discipline), 6). Look it over first:
+after that, publish's own git runs what is there with your forge credential.
+
+**`publish: refusing to publish into <checkout>: staged there, but not in its work
+tree:`** The files listed are in the index only: deleted again after `git add`, or a
+change to one that a sparse checkout leaves out. You may have staged them, or a
+publisher session. Publish stashes your changes and restores them afterwards, so git
+would write these out, and run one that is a hook. `git show :<file>` shows you one.
+Commit those that are yours, take any other out with `git reset -- <file>`, and
+publish again ([03](03-plan.md#stop-discipline), 6).
+
 **Publish refused the push on a host-CI row or the contribution check.** A
 `[gates].host_ci` command failed against the exact base to be pushed, or the PR
 body lacks a `**User impact:**` opener, or the commit message or PR body lacks

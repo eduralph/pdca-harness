@@ -37,8 +37,9 @@ from .config import Config
 # (`unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS`, a config path under HOME) still reaches
 # the operator's login. Nor does it protect the target checkout: the leaf keeps Bash, so it
 # can still reach the real checkout by its path, and local git needs no transport, so it
-# can still write config or hooks there, which publish's own later git calls would run
-# (#933). docs/03-plan.md, STOP discipline.
+# can still write config or hooks there. Publish's own later git calls would run those, so
+# publish refuses a checkout where they changed while a publisher session was open (#933,
+# ``checkout_baseline``). docs/03-plan.md, STOP discipline.
 # ----------------------------------------------------------------------------
 #: Inherited keys the publisher leaf never holds: the SSH agent's; the D-Bus starter's,
 #: whose address can name the session bus :func:`_publisher_scrub_env` cuts off; the forge
@@ -149,7 +150,7 @@ def _publisher_scrub_env(scratch: Path) -> dict[str, str]:
         # `file` allowed before the leaf starts (:func:`_publisher_copy`). Local writes
         # need no transport either, so this does NOT protect the real checkout, which the
         # leaf can still reach by its path, from `git -C <checkout> config …` or a
-        # planted hook (#933).
+        # planted hook. Publish refuses one where that happened (#933).
         "GIT_ALLOW_PROTOCOL": "",
     }
 

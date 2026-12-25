@@ -608,10 +608,98 @@ stays in reach:
    missing. For the publisher, keep the model CLI's login in its file.
 6. Planted config. The leaf is granted the copy, not the checkout, but it keeps Bash, so
    it can still reach the real checkout by its path (the copy is named after it). Local
-   git needs no transport, so neither "no transport" nor the copy protects the target
-   checkout: the leaf can still write `core.fsmonitor`, `core.hooksPath` or a hook into it
-   (`git -C <checkout> config …`), and publish's own git calls afterwards run that code
-   with the driver's credential. Hardening those calls is a separate change.
+   git needs no transport, so neither "no transport" nor the copy keeps it out: it can set
+   `core.fsmonitor`, `core.hooksPath` or a `filter.<name>.clean` command there, or leave a
+   hook (`git -C <checkout> config …`), and publish's own git would run that code with your
+   forge credential. So publish refuses a checkout whose git configuration or hooks changed
+   while a publisher session was open (#933). The ones you had before still run, as always.
+
+   **What counts.** Every key of the configuration git reads in that checkout, at every
+   scope (your `~/.gitconfig` too) and in every file an `include` or `includeIf` names,
+   whether or not its condition holds just then. Everything in each hooks directory git can
+   use there: contents, whether you can run it, what a symlink leads to. (Of one that holds
+   the checkout, as `core.hooksPath = ..` does, only the programs directly in it count, and
+   of a git directory only the programs.) `info/attributes` and your own attributes file.
+   And what can have publish's git write a hook or leave one out: `git replace`,
+   `info/sparse-checkout`, an autostash, a link in the git directory and, for hooks or
+   configuration in the work tree, what HEAD has there. The same in every repository inside
+   the checkout, submodule or not. `branch.<name>.remote`, `.merge` and `.rebase` don't
+   count, since publish's own git writes them. Nor does `branch.<name>.vscode-merge-base`:
+   VS Code writes it when that git switches branch, and git does nothing with it. Nor does
+   another worktree of the checkout, unless it lies inside and has a `config.worktree` or,
+   by a relative `core.hooksPath`, hooks of its own.
+
+   **When.** Before the first publisher session of a run, the driver reads all of that in
+   every checkout a bundle of the run targets and every one `[publisher.checkouts]` lists.
+   It compares when a session ends, however it ends, and again in publish, before any other
+   git command in the checkout. Comparing runs nothing a session left. What it can't read
+   counts as changed.
+
+   **What you see.** `pdca publish` pushes nothing and exits non-zero. In `pdca flow` the
+   bundle stays `COMPLETE` with no PR, so the run exits 3, and bundles for other checkouts
+   are published. The message names the checkout, each file that changed and, for
+   configuration, the key, never a value.
+
+   **What to do.** Undo the change and publish again. Or, if it is yours, delete the record
+   the message names (`process/.publish-baselines/<checkout>-<digest>.json`): that accepts
+   the checkout as it is, and no re-run does it for you. The driver writes the record before
+   a session starts (if it can't, none starts) and removes it once a comparison made after
+   the session finds nothing changed. So a refusal holds in every later process, also when
+   the driver was killed during the session. A record holds keys, digests and paths (those
+   your configuration names too), and no other value.
+
+   A change of your own counts like any other while a session is open: a
+   `git config --global` in another terminal, a hook, a repository you clone into the
+   checkout, any other key your editor writes to `.git/config`. Made after the session, it
+   doesn't stop a later process. The run that is still going does refuse it, since it
+   compares with what it read before its first session. `pdca publish --dry-run` compares
+   nothing, even when it has the texts drafted, but what that session changed still counts
+   for the publish that follows.
+
+   **What is only staged.** The index is not part of the comparison. Publish asks about it
+   next, whether or not there was a session, and refuses while a file is staged that is not
+   in the work tree: a new one, deleted again after `git add`, or a change to one that a
+   sparse checkout leaves out. Publish stashes your changes and restores them afterwards, so
+   git would write such a file out, and run it if it is a hook. The message names the files.
+   The index and the work tree stay as they were: commit what is yours, take the rest out
+   with `git reset -- <file>`, and publish again.
+
+   Not covered:
+
+   1. The leaf can forge the record, or delete it and kill the driver, and a later process
+      then knows of nothing. The run itself compares with its own memory, and puts back a
+      record that is gone. No place on this host is out of the leaf's reach, and a leaf
+      that does this could plant a shell profile just as well.
+   2. Anything planted before the first publisher session, by Do or Check, counts as
+      yours. A claude builder is denied a checkout's git config and hooks; no such rule is
+      shown for every other leaf.
+   3. A hook that comes with a commit, in a hooks directory inside the tree. One that
+      `patch.diff` changes you reviewed and accepted, and one in the base is the remote's.
+      Publish doesn't see one that the leaf forged in the checkout's own object store (git
+      doesn't check what it reads there), one for a submodule that only the base has, or,
+      where the file system ignores case, one committed under another spelling.
+   4. A hooks directory of yours in the work tree, by way of the index. If it is untracked
+      and a session stages it, or drops the rule that ignores it, publish's own stash takes
+      it away for the time being, and the commit is made without those hooks. And a session
+      can stage another version of a hook there, then put the file back with its size and
+      times. Git sees no difference then, and restoring the stash writes out what was
+      staged. Where `core.fileMode` is false, the executable bit alone will do.
+   5. A script outside the hooks directory that a hook of yours calls, such as husky's
+      `.husky/pre-commit` or the secret guard's `.git/secret-guard-run`, or a program your
+      configuration names, such as a filter or a credential helper.
+   6. A checkout that no bundle of the run targets and `[publisher.checkouts]` doesn't
+      list. (A bundle the run holds is one it doesn't read.) And another instance that
+      publishes into the same checkout has records of its own: it knows nothing of this.
+   7. The driver's other git in that checkout. A refusal is publish's alone: the fold, a
+      later wave's per-bundle base, merge mode and `pdca revert` can still read a planted
+      setting there, and revert still writes out what is only staged, so look it over before
+      you run them. Guarding those is a follow-up issue.
+   8. Code planted outside the checkout and its configuration: `PATH`, a shell profile,
+      `~/.ssh/config`, the harness's own files, the instance's git repository, or the hooks
+      of an `origin` that is a directory on this host.
+   9. What is written after publish has compared: by a process the leaf left running, by
+      another run's session, by a `[gates] host_ci` command. And a T4 check of yours runs
+      before publish compares, so git that it runs in the checkout isn't guarded either.
 7. `safe.directory` is lost. The empty `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` file
    drops your global git config, `safe.directory` included. The driver builds the copy
    with that same config, so where the checkout is owned by another user (a container
