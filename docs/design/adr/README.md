@@ -78,3 +78,4 @@ frontmatter, and both sides of every supersession agree. Run
 | [0022](0022-flight-claims.md) | A bundle in flight is claimed by a leased ref in the instance repository; its progress is read from that claim | — | Proposed |
 | [0023](0023-pinned-base-per-bundle.md) | The base is a pinned commit per bundle; the current main is met only at publish and fold, by merge | — | Proposed |
 | [0024](0024-one-pinned-shell-reader.md) | The driver stays stdlib-only, with one exactly pinned exception: bashwalker, the STOP guard's shell reader | 2026-11-14 | Accepted |
+| [0025](0025-a-session-outcome-is-never-believed.md) | An outcome a sign-off session leaves in §9 is never believed; only `signoff.record`, after C6, changes a bundle's state | — | Proposed |

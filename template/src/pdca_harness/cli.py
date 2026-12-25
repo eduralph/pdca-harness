@@ -752,8 +752,10 @@ _UNBUILT_HOLDS = frozenset({_BASE_HOLD, flow.UNMERGED_HOLD})
 
 #: ``holds`` reasons that FAIL the run (exit 1) rather than hold a bundle (#695): a branch a
 #: fold of the run carried, rewritten after the run's last fold read it — or one the run
-#: could not check for that at its end (``flow._report_late_rewrites``).
-_FAILED_REASONS = frozenset({"rewritten", "unchecked"})
+#: could not check for that at its end (``flow._report_late_rewrites``) — or a bundle whose
+#: SUMMARY.md §9 the run could not put back after a sign-off session, nor move aside (#710,
+#: ``hold.UNRESTORED``): its files may read COMPLETE, so the run must not report success.
+_FAILED_REASONS = frozenset({"rewritten", "unchecked", hold.UNRESTORED})
 
 
 def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,

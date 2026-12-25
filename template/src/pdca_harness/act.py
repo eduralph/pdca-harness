@@ -782,9 +782,9 @@ def _extract(summary: Path, bundle: Path, cfg: Config | None = None) -> ActEntry
     # the entry's hash must attest the content the review/scaffold actually read,
     # not whatever a concurrent redo leaves on disk by the time the frontier writes.
     fingerprint = _fingerprint(bundle)
-    secs = _sections(summary.read_text(encoding="utf-8"))
-    s9 = _find(secs, "9. Check sign-off")
-    s6 = _find(secs, "6. NEEDS-HUMAN")
+    text = summary.read_text(encoding="utf-8")
+    secs = _sections(text)
+    s9 = signoff.signoff_section(text)
     s7 = _find(secs, "7. Proven")
     s10 = _find(secs, "10. Act candidates")
     date_m = _DATE_RE.search(s9)
@@ -797,7 +797,7 @@ def _extract(summary: Path, bundle: Path, cfg: Config | None = None) -> ActEntry
         bundle=bundle,
         date=date_m.group(1) if date_m else "",
         outcome=(out_m.group(1).strip() if out_m else ""),
-        needs_human=_checkitems(s6),
+        needs_human=[row[5:].strip() for row in signoff.needs_human_rows(text)],
         unproven=_unproven(s7),
         act_candidates=_candidates(s10),
         reval_deltas=revalidate.deltas(bundle),  # frozen-gate staleness surfaced (#11)
@@ -808,9 +808,18 @@ def _extract(summary: Path, bundle: Path, cfg: Config | None = None) -> ActEntry
 
 
 def _sections(text: str) -> dict[str, str]:
+    """Each ``## `` section's body, by heading. One quoted in a fence or an HTML comment is no
+    heading (``signoff.quoted_lines``), and what follows it in that block is its example, not an
+    entry: a §9 quoted in a §10 note does not end §10 (#710). Any other quoted line is read like
+    the rest."""
     out: dict[str, str] = {}
     cur, buf = None, []
-    for line in text.splitlines():
+    lines = text.splitlines()
+    example = False
+    for line, quoted in zip(lines, signoff.quoted_lines(lines)):
+        example = quoted and (example or line.startswith("## "))
+        if example:
+            continue
         if line.startswith("## "):
             if cur is not None:
                 out[cur] = "\n".join(buf)
@@ -835,15 +844,6 @@ def _find(secs: dict[str, str], substr: str) -> str:
         if signoff.heading_is(k, substr):
             return v
     return ""
-
-
-def _checkitems(body: str) -> list[str]:
-    items = []
-    for line in body.splitlines():
-        s = line.strip()
-        if s.startswith("- [ ]") or s.startswith("- [x]"):
-            items.append(s[5:].strip())
-    return items
 
 
 def _unproven(body: str) -> list[str]:

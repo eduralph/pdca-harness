@@ -31,7 +31,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import brief, gates, hold, leaves, merged, progress, state, waves, worktree
+from . import brief, gates, hold, leaves, merged, progress, signoff, state, waves, worktree
 # Aliased: `publish()` builds a local `record = {...}` (its publish.json payload,
 # below) that would shadow the module name at the #317 call-in.
 from . import record as record_mod
@@ -1647,7 +1647,7 @@ def _signoff_by(d: Path) -> str:
     summary = d / "SUMMARY.md"
     if not summary.exists():
         return ""
-    m = _BY_RE.search(summary.read_text(encoding="utf-8"))
+    m = _BY_RE.search(signoff.signoff_section(summary.read_text(encoding="utf-8")))
     return m.group(1).strip() if m else ""
 
 

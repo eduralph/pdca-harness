@@ -321,7 +321,7 @@ def _close_review_note(d: Path, close_class: str) -> None:
     or overriding it via iterate-to-Do.
     """
     lines = [
-        "# Advisory review — SKIPPED (close disposition)\n",
+        f"{assemble.REVIEW_SKIPPED} (close disposition)\n",
         f"The reviewer leaf was skipped: this bundle's Plan concluded a close / no-fix "
         f"disposition ({close_class}), so there is no patch to review.\n",
         f"- NEEDS-HUMAN — Confirm the close disposition '{close_class}' (no patch was "

@@ -148,6 +148,12 @@ GATE_LOGS_DIR = "gate-logs"
 SETTLE_PATCH = "check-settle.patch"
 SETTLE_MARKER = "check-settle.inprogress"
 
+# Who filed this round's check-review.md, and who built what it reviewed (issue #710): the
+# family each leaf ran on (null for a stub), the `same_family_reason` in force then, and the
+# sha256 of the one review it goes with. ``leaves.run_review`` writes it; §6 says from it, never
+# from a later configuration, whether the review was independent of the builder.
+REVIEWER_RECORD = "check-reviewer.json"
+
 # Everything Do and Check write, i.e. everything downstream of brief.md. Includes the
 # close marker (issue #60) so an iterate archives it too — reopening a close bundle to a
 # fix path then clears the marker and runs the real Do+Check band.
@@ -163,6 +169,7 @@ DOWNSTREAM_OF_BRIEF = [
     "check-gates.json",
     "check-gates.md",
     "check-review.md",
+    REVIEWER_RECORD,   # who reviewed THIS attempt (#710)
     "SUMMARY.md",
     # The rubric snapshot (#314): a Do/Check-era artifact, so an iterate archives it and
     # the rebuild takes a fresh one — a rubric that changed between attempts SHOULD apply
@@ -282,6 +289,7 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "check-gates.md": OWNER_CHECK,
     GATE_LOGS_DIR: OWNER_CHECK,
     "check-review.md": OWNER_CHECK,
+    REVIEWER_RECORD: OWNER_CHECK,
     "check-advisory-*.md": OWNER_CHECK,
     "check-*.error.log": OWNER_CHECK,
     "check-*.memory.jsonl": OWNER_CHECK,

@@ -69,6 +69,10 @@ NAMED_BY = "named by "
 #: The ``holds`` value of a bundle held because the run scheduled it to build on, or
 #: beside, a held bundle: ``held with issue_<B>``.
 HELD_WITH = "held with "
+#: The ``holds`` value of a bundle whose ``SUMMARY.md`` §9 the run could not put back after a
+#: sign-off session, nor move the file aside (#710, ``flow._put_back_signoff``): on disk it may
+#: read an outcome no ``signoff.record`` wrote.
+UNRESTORED = "§9 not put back"
 #: What :func:`held` answers for a bundle the run stopped but does not hold: its own Do named
 #: another bundle, or the root, and was refused. Never a ``holds`` value.
 STOPPED = "stopped: its own Do named another bundle, or the bundle root"
@@ -124,7 +128,7 @@ def _keys(dep: str) -> tuple[str, ...]:
 def is_cause(why: object) -> bool:
     """Whether ``why``, a ``holds`` value, is one this module gives: the bundle's files were
     no evidence for the run that held it, so nothing reads them to report it."""
-    return isinstance(why, str) and (why == NOT_CHECKED
+    return isinstance(why, str) and (why in (NOT_CHECKED, UNRESTORED)
                                      or why.startswith((NAMED_BY, HELD_WITH)))
 
 
@@ -142,6 +146,7 @@ class Run:
         self._named: dict[str, str] = {}      # key → the Do that named it ("issue_A")
         self._everyone: set[str] = set()      # Dos that named the root (_ROOT: this record)
         self._stopped: dict[str, set[str]] = {}   # key → what its own Do named (_ROOT: root)
+        self._unrestored: dict[str, str] = {}   # key → its SUMMARY.md, §9 not put back (#710)
         # Each bundle the run scheduled → its edges as the run scheduled it: (its prerequisite
         # ids, its `Conflicts with` ids), or None where its brief did not read then. A key not
         # here was never on the run's schedule.
@@ -172,6 +177,8 @@ class Run:
         as it stands each time it is asked; no answer is kept."""
         if not key:
             return None   # not under the root, or the root itself: no bundle
+        if key in self._unrestored:
+            return UNRESTORED
         if key in self._named:
             return NAMED_BY + self._named[key]
         if self._everyone - {key}:
@@ -218,7 +225,7 @@ class Run:
         to such a bundle is one too, and so is one under where the root resolves now (a root
         swapped for a link while the run ran). Pure; what cannot be answered answers held."""
         with self._lock:
-            if not (self._named or self._everyone or self._stopped):
+            if not (self._named or self._everyone or self._stopped or self._unrestored):
                 return None
             try:
                 lex = _under(_lexical(p), self._root)
@@ -237,7 +244,8 @@ class Run:
         """Every bundle the run reached that it may hold, once each: on its schedule now or
         before, scheduled (its edges read), named, or listed under a root named as not
         checked."""
-        return list(dict.fromkeys([*self._seen, *self._edges, *self._named, *self._begun]))
+        return list(dict.fromkeys([*self._seen, *self._edges, *self._named, *self._begun,
+                                   *self._unrestored]))
 
     def holding(self) -> list[str]:
         """What the run holds, for a line: each held bundle it reached, sorted, and every
@@ -320,7 +328,7 @@ class Run:
         is read to do it."""
         lines: list[str] = []
         with self._lock:
-            if not (self._named or self._everyone or self._stopped):
+            if not (self._named or self._everyone or self._stopped or self._unrestored):
                 return
             try:
                 lines = self._begin()
@@ -386,6 +394,10 @@ class Run:
             on, how = (self._with(key, frozenset())
                        or (why[len(HELD_WITH):], "it may depend on or `Conflicts with`"))
             return _held_line(name, on.rsplit("/", 1)[-1], how, pushed=pushed)
+        if why == UNRESTORED:
+            return _line(key, f"its §9 could not be put back as it was before a sign-off "
+                              f"session, nor SUMMARY.md moved aside (#710), so "
+                              f"{self._unrestored[key]} is to be repaired", pushed=pushed)
         if why == NOT_CHECKED:
             by = sorted(k for k in self._everyone if k and k != key)
             text = (f"{NOT_CHECKED}: this run could not work out what it holds, so it holds "
@@ -585,6 +597,21 @@ def named(d: Path, paths: Iterable[object]) -> None:
         with contextlib.suppress(Exception), run._lock:
             run._everyone.add(d.name)
             run._stopped.setdefault(d.name, set()).add(_ROOT)
+
+
+def unrestored(d: Path, summary: Path) -> None:
+    """Hold bundle ``d`` for the rest of the current run, for :data:`UNRESTORED` (#710): its
+    line names ``summary``. Outside a run: nothing, the caller stops on its own. Never raises:
+    a bundle whose key cannot be worked out is held under its own name."""
+    run = _RUN.get()
+    if run is None:
+        return
+    key = d.name
+    with contextlib.suppress(Exception):
+        key = run._key(d) or key
+    with run._lock:
+        run._unrestored.setdefault(key, str(summary))
+    run.begin()
 
 
 def read(d: object, s: str) -> None:

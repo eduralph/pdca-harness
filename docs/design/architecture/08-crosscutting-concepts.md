@@ -92,8 +92,10 @@ clear (risk R2); the evidence contract in step 1 addresses it (#712).
 The reviewer and advisory leaves run on a different vendor than the builder that actually ran,
 without `build-notes.md`, against a disposable copy of base + patch (ADR-0005). Under the
 `vendor-complement` advisory selection, a bundle with no different-vendor advisory is still
-reviewed, and a §6 note says the review was not independent. **[OPEN]** nothing refuses a
-reviewer configured on the builder's vendor (#710).
+reviewed, and a §6 note says the review was not independent. `pdca doctor` fails while the
+reviewer and the builder share a family, unless `[leaves.reviewer] same_family_reason` records
+why, and a Check whose reviewer was not on another family than the builder that actually ran,
+or cannot be shown to be, leaves a §6 row saying so (#710).
 
 ## 8.6 STOP discipline
 
@@ -221,7 +223,11 @@ context", in the instance's `AGENTS.md` and `CLAUDE.md` and in every role prompt
 (#1142). A leaf can see more of the operator's machine than any
 repository holds, and nothing scans a brief, a review or a PR description for it.
 
-**[OPEN]** known gaps: the sign-off session can edit §9 and nothing checks reviewer ≠ builder
-vendor (#710); the interactive leaves have no OS sandbox (#551); non-claude Check leaves are
-not confined by the harness (#981, #982); bundle files carry no provenance (#854). All but
-#551 are on 0.61; proposal 0006 (draft) gives each agent its own least-privilege identity.
+The sign-off session can edit §9, but what it leaves there is never believed: the driver puts
+§9 back once the session ends, and only `signoff.record`, after C6, records an outcome
+(ADR-0025, #710).
+
+**[OPEN]** known gaps: the interactive leaves have no OS sandbox (#551); non-claude Check
+leaves are not confined by the harness (#981, #982); bundle files carry no provenance, and a
+driver killed outright during a sign-off session cannot put §9 back (#854). All but #551 are
+on 0.61; proposal 0006 (draft) gives each agent its own least-privilege identity.

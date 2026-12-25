@@ -426,6 +426,11 @@ config:
   harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
   naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
   records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
+- a `reviewer vendor` row when the reviewer and the builder are both command
+  leaves: `OK` for different families, REQUIRED `MISSING` for the same one, or
+  `WARN` once `[leaves.reviewer] same_family_reason` records why; `WARN` when
+  they, or the reviewer and a builder rung, cannot be told to be different
+  vendors ([05](05-check.md#the-reviewers-vendor));
 - the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
   a sandbox that must start (not on macOS, whose sandbox needs neither) —
   every claude Check leaf the harness confines, a claude plan reviewer, a

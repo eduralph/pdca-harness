@@ -250,9 +250,9 @@ def blocked_review_note(d: Path, verdicts: list[Verdict]) -> None:
     so the C6 accept-guard blocks accept until the human decides: provide the dependency
     and iterate-do (the iterate archives this attempt and reruns the full band), or
     discontinue — both at sign-off, which alone sets a terminal state."""
+    from . import assemble  # local: assemble imports this module (record → §6)
     lines = [
-        "# Advisory review — SKIPPED (builder-declared external dependency "
-        "confirmed, #341)\n",
+        f"{assemble.REVIEW_SKIPPED} (builder-declared external dependency confirmed, #341)\n",
         "The builder declared an unmet external dependency in build-notes.md and the "
         "claim was CONFIRMED deterministically (the named [[doctor.checks]] row's "
         "detect cmd exited non-zero), so the Check beat was not spent adjudicating a "
