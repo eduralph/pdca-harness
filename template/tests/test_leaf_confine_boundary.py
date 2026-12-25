@@ -158,7 +158,7 @@ class LeafConfineBoundary(unittest.TestCase):
         # (`_seed_builder_settings`, `_confine_and_seed`) stayed in leaves and call it there.
         self._module()
         cfg, leaf, sandbox = object(), object(), Path("sandbox")
-        confine = mock.Mock(profile="profile", confined=True, deny_always=False)
+        confine = mock.Mock(profile="profile", confined=True, deny_always=False, codex=None)
         with mock.patch.object(leaves, "_check_leaf_confinement", return_value=confine), \
                 mock.patch.object(leaves, "_seed_sandbox_settings", return_value=True) as seed, \
                 mock.patch.object(leaves, "_sandbox_argv", return_value=["--flag"]) as argv:
@@ -166,7 +166,7 @@ class LeafConfineBoundary(unittest.TestCase):
                                            mock.Mock(side_effect=AssertionError("refused")))
         seed.assert_called_once_with(cfg, sandbox, "profile", confined=True, deny_always=False)
         argv.assert_called_once_with(cfg, "profile", seeded=True, confined=True)
-        self.assertEqual(got, ("profile", ["--flag"]))
+        self.assertEqual(got, (leaf, "profile", ["--flag"], None))   # no codex policy to prove
 
 
 if __name__ == "__main__":

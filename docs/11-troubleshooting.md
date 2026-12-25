@@ -265,6 +265,40 @@ environment, a `model` or `effort` that starts with `-`, or a sandbox policy
 that could not be written. Fix that, then re-run
 ([05](05-check.md#the-leaf-sandbox)).
 
+**§6 says a codex Check leaf did not run, and its error log says "not
+spawned".** The harness could not put its policy on the leaf, or `codex
+sandbox` did not show that codex keeps to it. The log says which, and `pdca
+doctor` shows the same before a run
+([05](05-check.md#the-codex-leafs-own-policy)):
+
+- a word of its `argv` with its position
+  (`--dangerously-bypass-approvals-and-sandbox`,
+  `--sandbox danger-full-access`, `--profile`, a `-c` on the sandbox, on
+  approvals or on the login shell): take it out
+- `does not put the leaf's policy in force`: codex ran and ignored the policy.
+  Update it, or look for a managed configuration that overrides it
+- `could not run a command under the leaf's policy`: read what codex said, which
+  the log quotes. If it is about a configuration key, such as
+  `default_permissions`, codex is too old for the policy: update it. If it is
+  about a namespace, its sandbox cannot start on this host (see the AppArmor
+  entry below). If it is about a path (`Can't bind mount`, `Can't create file`,
+  `Symbolic link loop`), codex cannot deny one of the credential locations: look
+  for one that is a symlink to itself; and if your home is itself `/tmp` or
+  `$TMPDIR`, create `~/.aws` and `~/.codex`, or give the flow another home
+- `codex itself is installed in …`: codex lies in a location the policy
+  denies. Install it elsewhere, with npm for example
+- `leaves GH_TOKEN set`: take the variable out of `shell_environment_policy`
+  in your codex config, or out of the file your shell reads at every start
+- a variable whose name starts with `CODEX_EXEC_SERVER_` (such as
+  `CODEX_EXEC_SERVER_URL` or `CODEX_EXEC_SERVER_NOISE_REGISTRY_URL`), or an
+  `environments.toml`: the leaf's commands could run elsewhere. Unset the
+  variable, or move the file, for the flow
+
+**A codex reviewer's command is refused because it asked to leave the
+sandbox.** That is by design: a confined codex leaf is granted no escalation.
+For Docker or `api.github.com` set `[leaves.sandbox] network_access = true`
+([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)).
+
 **A Check leaf runs Claude Code but is not confined.** Under `generic`,
 `other` or a family name of your own, the harness detects only the shapes
 docs 05 lists. An unlisted wrapper around Claude Code is not detected: it

@@ -27,7 +27,7 @@ tags:
 | Q8 | Integrity of the accept | A builder writes `check-gates.json` and an accepted `SUMMARY.md` | In its output directory they are ignored: only Do's files are copied in, and the Do goes on. In the bundle itself the build is refused (#976), and the files are not cleaned up: they stay as a hold on every later Do until a human moves them out, and until then the state the bundle reads (it can be COMPLETE) is not to be trusted. |
 | Q9 | Integrity of the accept | A build rewrites `brief.md` or clears a finding in the bundle | The Do is refused and every bundle input is put back as it was (#920). |
 | Q10 | Fail closed | A required gate times out or declares it cannot run its check | `overall` is `unverifiable`, never `pass`, unless another gating row failed (#1060). A gate whose command cannot start is a `fail`. |
-| Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A sandboxed command of a claude Check leaf cannot read the forge, SSH, cloud or registry logins the seeded policy names (#935, #936). **[OPEN]** codex and gemini Check leaves (#981, #982). |
+| Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A sandboxed command of a claude or codex Check leaf cannot read the forge, SSH, cloud or registry logins its policy names; a leaf the policy cannot be put on does not run (#935, #936, #981). **[OPEN]** gemini Check leaves (#982). |
 | Q12 | Integrity of the accept | The maintainer merges one PR of a stacked batch | For a bundle on a base of its own, only that PR's own work and the work it declares lands on the base (#727). A PR at a seam carries the run's whole line and is merged after the PRs under it. |
 
 ## 11. Risks and technical debt
@@ -43,7 +43,7 @@ tags:
 | R7 | Contain-and-degrade hides failures | `flow._isolate` (`flow.py:54`) still swallows an exception into a log line; holds are named and exit 3 since 0.60, but outcomes are not typed | step 5 (#714) |
 | R8 | Narrow calibration base | Sizing weights from 86 bundles of one Rust project (review) | autobook and nl-shell data |
 | R9 | Instance patches drift from upstream | wyrd carries ~2,300 lines of local `src/` patches (review) | 0.61.1 upstreams the proven ones; step 5 `pdca_ext/` (#714) |
-| R10 | Confinement differs per vendor | The harness confines a claude builder and a claude Check leaf itself; codex and gemini rest on the vendor's sandbox; interactive leaves have none | #981, #982 (0.61), #551 (0.70) |
+| R10 | Confinement differs per vendor | The harness confines a claude builder and a claude Check leaf itself; a codex Check leaf runs in the vendor's sandbox under the harness's policy, tried before each spawn; a codex builder and gemini rest on the vendor's sandbox; interactive leaves have none | #982 (0.61), #551 (0.70) |
 | R11 | Evidence has no provenance | File ownership is enforced around Do and the sizer; a gate script or a later leaf can still write a file the driver reads as evidence | #854 (0.61) |
 | R12 | A moving `main` | A base is a fresh fetch, so a mid-run commit enters a dependent's base and holds depend on timing | proposal 0007, ADR-0023 (proposed), #765 (0.62) |
 | R13 | Stack mode is large and stated in prose | Its rules fill most of `docs/07` "Waves in execution"; each 0.60 fix added a case | step 6 (#715) |

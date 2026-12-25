@@ -8,10 +8,11 @@ tracker ``notes_cmd``'s tool must resolve. Every command-mode Check reviewer, ad
 and plan advisory gets a **sandbox posture** row, judged as the run will spawn it
 (#917): one weaker than the harness's own — not confined, or widened by a
 `[leaves.sandbox]` key — is a REQUIRED failure unless its `posture_reason` records
-why. When the harness will actually seed a **leaf sandbox** that must start — every
-Check leaf it confines (#936), a claude plan reviewer, a bounded `[leaves.sandbox]`
-exemption — its dependencies are checked too, because a sandbox that cannot start
-does not confine (#289). On Linux the leaf's
+why. A codex one is also put to the proof its spawn takes, `codex sandbox` under the
+policy the harness runs it with (#981). When the harness will actually seed a **leaf
+sandbox** that must start — every Check leaf it confines through one (#936), a claude
+plan reviewer, a bounded `[leaves.sandbox]` exemption — its dependencies are checked
+too, because a sandbox that cannot start does not confine (#289). On Linux the leaf's
 ``bwrap`` is also probed for the nested user namespace the sandbox needs (#950).
 Instance-specific prerequisites
 (a Docker engine image, sibling checkouts, a scraper browser, …) are declared
@@ -244,7 +245,12 @@ def _check_leaf_readings(cfg: Config) -> list[_Reading]:
     configuration Check does not use. That function prints operator warnings on stderr, so it
     runs exactly once per leaf per :func:`run`: the posture rows and :func:`_sandbox_expected`
     both read this result. A leaf the harness REFUSES (``leaves._LeafNotSpawned``) is kept with
-    its reason, never propagated: doctor reports it and does not crash."""
+    its reason, never propagated: doctor reports it and does not crash.
+
+    A codex leaf's reading does not end there (#981): whether codex keeps to the policy is shown
+    only by running it, which its spawn does first. So it is run here too, in a temporary
+    directory as the leaf's cwd is and with the environment the leaf would get, and one that
+    fails is a refused leaf: a row that says OK is never one for a leaf Check will refuse."""
     from . import leaves  # lazy: doctor stays import-light
     built = [("reviewer", cfg.reviewer)]
     for spec in cfg.advisory_leaves:
@@ -255,7 +261,12 @@ def _check_leaf_readings(cfg: Config) -> list[_Reading]:
         if leaf.mode != "command":
             continue  # a stub spawns nothing, so there is no sandbox to judge
         try:
-            readings.append(_Reading(role, leaves._check_leaf_confinement(cfg, leaf)))
+            confinement = leaves._check_leaf_confinement(cfg, leaf)
+            if confinement.codex is not None:
+                with tempfile.TemporaryDirectory(prefix="pdca-doctor-") as cwd:
+                    confinement.codex.prove(
+                        Path(cwd), leaves._spawn_env(None, (), confinement.profile))
+            readings.append(_Reading(role, confinement))
         except leaves._LeafNotSpawned as exc:
             readings.append(_Reading(role, None, str(exc)))
     return readings
@@ -307,16 +318,17 @@ def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]
                          f"that is fixed, and {_POSTURE_REASON} cannot accept a leaf with no "
                          "sandbox at all", True)
     c = reading.confinement
-    # The seed's own rule (`leaves._seed_sandbox_settings`): a confined leaf always takes the
-    # exemption, an unconfined one only on a family with a `settings_scope_argv`.
+    confined = c.confined or c.codex is not None   # by the seeded policy, or codex's own (#981)
+    # The seed's own rule (`leaves._seed_sandbox_settings`): a leaf confined by it always takes
+    # the exemption, another only on a family with a `settings_scope_argv`. codex never does.
     exempted = bool(cfg.leaf_unsandboxed_commands) and bool(
         c.confined or c.profile.settings_scope_argv)
-    # `leaves._sandbox_argv` appends the spawn profile's `network_argv` (codex); the built-in
-    # profiles a confined leaf spawns with have none. The seeded domain grants
-    # (`allowedDomains`, …) are domain-scoped, not a widening.
+    # `leaves._sandbox_argv` appends the spawn profile's `network_argv`: codex's opens its whole
+    # network layer, and the built-in profiles a leaf confined by the seed spawns with have none.
+    # The seeded domain grants (`allowedDomains`, …) are domain-scoped, not a widening.
     network = bool(cfg.leaf_network_access and c.profile.network_argv)
     gaps = []
-    if not c.confined:
+    if not confined:
         gaps.append("not confined, so no read deny the sandbox enforces ("
                     + ("its argv is not a shape the harness confines" if c.deny_always
                        else f"a {c.profile.name} leaf reads none of the seeded policy") + ")")
@@ -327,7 +339,7 @@ def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]
         gaps.append("`network_access` opens its socket/network layer for every command")
     widening = [key for key, on in (("unsandboxed_commands", exempted),
                                     ("network_access", network)) if on]
-    fix = ("run it as a confined claude leaf (docs 05, the leaf sandbox)" if not c.confined
+    fix = ("run it as a confined claude or codex leaf (docs 05, the leaf sandbox)" if not confined
            else "drop `" + "` and `".join(widening) + "`")
     return _posture(cfg, gaps, fix, ok=f"confined ({c.profile.name} profile): {_NAMED_MINIMUM}, "
                                        "nothing widened")
@@ -364,14 +376,16 @@ def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
 
     A Check reviewer or advisory is judged by ``readings``, its spawn's own reading
     (:func:`_check_leaf_readings`, taken once per :func:`run` and shared with the posture
-    rows). Since #936 every CONFINED one is seeded `enabled` + `failIfUnavailable`
+    rows). Since #936 every one CONFINED by the seed is seeded `enabled` + `failIfUnavailable`
     unconditionally (`leaves._seed_sandbox_settings`), exemption or not, so it refuses to start
     without these dependencies — this used to wait for an exemption, and said nothing for a
     reviewer that could not start (#917). An UNCONFINED one is seeded them only for a
     `[leaves.sandbox] unsandboxed_commands` exemption on a family with a `settings_scope_argv`,
-    the rule before #936; codex and gemini have none, so they never count. A leaf the harness
-    REFUSES (`leaves._LeafNotSpawned`) is never spawned and has no sandbox to start: it does
-    not count, and its own required posture row fails the run instead.
+    the rule before #936; gemini has none, so it never counts. Nor does codex, whose policy is
+    not the seed's (#981): the proof of it shows that codex's own sandbox starts
+    (:func:`_check_leaf_readings`). A leaf the harness REFUSES (`leaves._LeafNotSpawned`) is
+    never spawned and has no sandbox to start: it does not count, and its own required posture
+    row fails the run instead.
 
     Two earlier signals were WRONG, and both are gone (PR #290 review):
 

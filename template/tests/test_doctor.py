@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import os
 import shutil
@@ -16,6 +17,13 @@ from unittest import mock
 
 from pdca_harness import doctor
 from pdca_harness.config import Config
+
+# The fake `codex` of test_codex_check_leaf_confine.py: doctor runs `codex sandbox` for a codex
+# Check leaf (#981), and these cells must not answer for the codex, or the sandbox, of the host.
+_SPEC = importlib.util.spec_from_file_location(
+    "codex_check_leaf_cells", Path(__file__).with_name("test_codex_check_leaf_confine.py"))
+_codex_cells = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_codex_cells)
 
 
 def _load(tmp: Path, extra: str = "") -> Config:
@@ -297,6 +305,16 @@ class SandboxDeps(unittest.TestCase):
                                            if k not in self._REFUSED_ENV}, clear=True)
         env.start()
         self.addCleanup(env.stop)
+        # Every codex leaf here is tried on the fake `codex`, first on PATH, and neither the
+        # host's codex home nor a variable that refuses such a leaf is seen (#981).
+        fakes, codex_home = self.tmp / "bin", self.tmp / "codex-home"
+        fakes.mkdir()
+        codex_home.mkdir()
+        _codex_cells.fake_codex(fakes)
+        for name in [name for name in os.environ if name.startswith("CODEX_EXEC_SERVER_")]:
+            del os.environ[name]
+        os.environ.update(CODEX_HOME=str(codex_home),
+                          PATH=f"{fakes}{os.pathsep}{os.environ.get('PATH', os.defpath)}")
 
     def _run(self, cfg: Config, **kw) -> tuple[int, str]:
         out = io.StringIO()
@@ -447,10 +465,9 @@ class SandboxDeps(unittest.TestCase):
         self.assertNotIn("socat (", out)
         self.assertNotIn("reviewer sandbox posture (", out)
         self.assertEqual(rc, 0)
-        # A spawned codex reviewer (posture accepted): the settings still summon no claude deps.
+        # A spawned codex reviewer: the settings still summon no claude deps.
         with self._deps(False):
-            rc, out = self._run(self._cfg(self._CODEX_REVIEWER,
-                                          "[leaves.sandbox]\n" + self._WITH_REASON))
+            rc, out = self._run(self._cfg(self._CODEX_REVIEWER))
         self.assertNotIn("bwrap (", out)
         self.assertNotIn("socat (", out)
         self.assertEqual(rc, 0)
@@ -459,17 +476,16 @@ class SandboxDeps(unittest.TestCase):
         """PR #290 review (codex). A codex reviewer's exemption is REFUSED by
         `_seed_sandbox_settings` (it cannot be confined to the harness's settings) and its
         sandbox is its own — so demanding claude's bwrap/socat as a REQUIRED failure blocks a
-        run that never uses them. Its posture is another matter (#917): no read deny binds it, so
-        that row is a REQUIRED failure — and the refused exemption is no widening of it."""
+        run that never uses them. Its posture is its own policy's (#981), and the refused
+        exemption is no widening of it."""
         cfg = self._cfg(self._CODEX_REVIEWER, self._EXEMPTION)
         with self._deps(False):
             rc, out = self._run(cfg)
         self.assertNotIn("bwrap (", out)
         self.assertNotIn("socat (", out)
-        self.assertEqual(self._status(out), doctor.MISSING, out)
-        self.assertIn("no read deny", self._posture(out))
+        self.assertEqual(self._status(out), doctor.OK, out)
         self.assertNotIn("unsandboxed_commands", self._posture(out))
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
 
     def test_a_claude_plan_advisory_leaf_requires_the_sandbox_deps(self) -> None:
         """#301 review round 8. The plan-advisory runner seeds a MINIMAL fail-closed
@@ -569,32 +585,24 @@ class SandboxDeps(unittest.TestCase):
         self.assertIn("unsandboxed_commands", row)
         self.assertEqual(rc, 0, "a WARN must not be required, or the reason could never unblock it")
 
-    def test_posture_a_codex_reviewer_has_no_read_deny(self) -> None:
-        cfg = self._cfg(self._CODEX_REVIEWER)
-        with self._deps(False):
-            rc, out = self._run(cfg)
-        row = self._posture(out)
-        self.assertEqual(self._status(out), doctor.MISSING, out)
-        self.assertIn("no read deny", row)
-        self.assertIn("confined claude leaf", row)                   # the fix it names
-        self.assertNotIn("network_access", row)                      # not set, so not named
-        self.assertEqual(rc, 1)
-        with self._deps(False):
-            rc, out = self._run(self._cfg(self._CODEX_REVIEWER,
-                                          "[leaves.sandbox]\n" + self._WITH_REASON))
-        self.assertEqual(self._status(out), doctor.WARN, out)
-        self.assertIn(self._REASON, self._posture(out))
-        self.assertEqual(rc, 0)
+    def test_posture_a_codex_reviewer_is_confined_by_its_own_policy(self) -> None:
+        # It had no read deny, a REQUIRED failure, until #981 put one on its argv.
+        for extra in ("", "[leaves.sandbox]\n" + self._WITH_REASON):   # no reason is needed
+            with self.subTest(reason=bool(extra)), self._deps(False):
+                rc, out = self._run(self._cfg(self._CODEX_REVIEWER, extra))
+                self.assertEqual(self._status(out), doctor.OK, out)
+                self.assertIn("confined (codex profile): named-minimum deny", self._posture(out))
+                self.assertEqual(rc, 0)
 
-    def test_posture_a_codex_reviewer_with_network_access_names_both(self) -> None:
-        # This instance's own reviewer: codex with `network_access = true`.
+    def test_posture_a_codex_reviewer_with_network_access_names_that_alone(self) -> None:
         grant = "[leaves.sandbox]\nnetwork_access = true\n"
         with self._deps(False):
             rc, out = self._run(self._cfg(self._CODEX_REVIEWER, grant))
         row = self._posture(out)
         self.assertEqual(self._status(out), doctor.MISSING, out)
-        self.assertIn("no read deny", row)
-        self.assertIn("network_access", row)
+        self.assertIn("`network_access` opens its socket/network layer", row)
+        self.assertIn("drop `network_access`", row)                  # the fix it names
+        self.assertNotIn("no read deny", row)                        # it keeps it (#981)
         self.assertNotIn("bwrap (", out)
         self.assertNotIn("socat (", out)
         self.assertEqual(rc, 1)
@@ -605,13 +613,14 @@ class SandboxDeps(unittest.TestCase):
         self.assertEqual(rc, 0)
 
     def test_posture_a_gemini_reviewer_is_not_confined_either(self) -> None:
-        # `_seed_sandbox_settings` refuses the exemption for gemini too: no widening, no deps.
+        # `_seed_sandbox_settings` refuses it the exemption, as codex: no widening, no deps.
         cfg = self._cfg(self._GEMINI_REVIEWER, self._EXEMPTION)
         with self._deps(False):
             rc, out = self._run(cfg)
         row = self._posture(out)
         self.assertEqual(self._status(out), doctor.MISSING, out)
         self.assertIn("no read deny", row)
+        self.assertIn("confined claude or codex leaf", row)          # the fix it names
         self.assertNotIn("unsandboxed_commands", row)
         self.assertNotIn("bwrap (", out)
         self.assertNotIn("socat (", out)
@@ -723,8 +732,8 @@ class SandboxDeps(unittest.TestCase):
         cfg = self._cfg('mode = "stub"\n',
                         '[[leaves.advisory]]\nid = "lens"\nmode = "command"\nfamily = "claude"\n'
                         'argv = ["claude", "-p"]\n'
-                        '[[leaves.advisory]]\nid = "cross"\nmode = "command"\nfamily = "codex"\n'
-                        'argv = ["codex", "exec"]\n'
+                        '[[leaves.advisory]]\nid = "cross"\nmode = "command"\nfamily = "gemini"\n'
+                        'argv = ["gemini", "-p"]\n'
                         '[[leaves.advisory]]\nid = "idle"\nmode = "stub"\nfamily = "codex"\n'
                         'argv = ["codex", "exec"]\n')
         with self._ready():
@@ -857,7 +866,7 @@ class SandboxDeps(unittest.TestCase):
             with self.subTest(literal=literal):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
-                    cfg = self._cfg(self._CODEX_REVIEWER,
+                    cfg = self._cfg(self._GEMINI_REVIEWER,
                                     f"[leaves.sandbox]\nposture_reason = {literal}\n")
                 with self._deps(False):
                     rc, out = self._run(cfg)

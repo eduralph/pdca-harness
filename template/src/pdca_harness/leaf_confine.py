@@ -11,6 +11,8 @@ decides what that sandbox is seeded with and how the leaf is spawned into it:
 * whether the harness can confine the leaf at all (:func:`_check_leaf_confinement`,
   :func:`_unconfinable_argv`, :func:`_unconfinable_env`) and the argv it then runs with
   (:func:`_sandbox_argv`);
+* the policy a codex leaf runs under instead, on its argv, and the proof that codex puts it in
+  force, taken before each spawn (:class:`_CodexPolicy`, #981);
 * the seeded ``.claude/settings.json`` (:func:`_seed_sandbox_settings`,
   :func:`_seed_plan_sandbox_settings`).
 
@@ -30,12 +32,19 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
+import subprocess
 import sys
+import tempfile
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
 
 from . import families
+from . import progress
 from . import state
 from .config import Config, LeafConfig
 
@@ -216,6 +225,7 @@ _CONTAINERS_UID_AUTH = ("/run/user/{uid}/containers/auth.json",
 # A family of names (`CARGO_REGISTRIES_<NAME>_TOKEN`, `TF_TOKEN_<host>`) cannot be listed here.
 _DENIED_ENV_VARS = (
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
+    "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
     "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "NPM_TOKEN",
     "CARGO_REGISTRY_TOKEN", "DOCKER_AUTH_CONFIG", "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN",
@@ -900,9 +910,10 @@ def _carry_operator_denies(policy: dict) -> dict:
 # A confined leaf's flag is LITERAL, never a profile's `settings_scope_argv`, which an override
 # can empty or widen to `user,…` (the operator's settings would load beside the policy).
 _CLAUDE_SCOPE_ARGV = ("--setting-sources", "project")
-# Taken at their WORD, argv unread: codex keeps its own `--sandbox` (#981), gemini gets no
-# harness confinement (#982). A Check leaf with NO family is a claude one (round-9 sign-off).
-_NOT_CLAUDE_FAMILIES = frozenset({"codex", "gemini"})
+# Taken at its WORD, argv unread: gemini gets no harness confinement (#982). codex is read by
+# its own rules and runs under a policy of its own (:func:`_codex_confinement`, #981). A Check
+# leaf with NO family is a claude one (round-9 sign-off).
+_NOT_CLAUDE_FAMILIES = frozenset({"gemini"})
 # The ALLOW-LIST (docs 05, "The leaf sandbox"). A Check leaf's CONFIGURED argv is confined
 # only when it is, word by word, S1 `claude` or S2 `node` + Claude Code's `cli.js` (each a bare
 # name or an absolute path: a relative one runs what the tree under review holds), or S3
@@ -929,11 +940,209 @@ class _LeafNotSpawned(Exception):
     """A Check leaf the harness will not spawn (#936); the message says why."""
 
 
+# ---- #981: the policy a codex Check leaf runs under ------------------------------------------
+# How long the proof of it may take (:meth:`_CodexPolicy.prove`): one that has not ended by then
+# has not shown anything, and counts as failed.
+_CODEX_PROOF_SECONDS = 60
+# What the proof runs in codex's sandbox: `<shell> -c <this> sh <file> <file>… -- <variable>…`,
+# in the shell the leaf's commands get (:func:`_codex_shell`). It prints each file it can read, on
+# a line of its own, and the NAME of each variable that is set, never its value.
+_CODEX_PROOF = ('while [ "$1" != -- ]; do command cat "$1"; echo; shift; done; shift\n'
+                'for name; do eval "[ -z \\"\\${$name+set}\\" ]" || echo "still set: $name"; done')
+
+
+def _cut_where_closed(path: str) -> str:
+    """``path``, or the first part above it that is no directory this process can look into: one
+    that is missing, a file, or a directory it may not search. Nothing below such a part can be
+    read now, and a deny of it covers whatever appears there."""
+    parts = path.split("/")
+    for i in range(2, len(parts)):
+        above = "/".join(parts[:i])
+        if not (os.path.isdir(above) and os.access(above, os.X_OK)):
+            return above
+    return path
+
+
+def _codex_denies(paths) -> list[str]:
+    """``paths`` (``denyRead`` entries, :func:`_deny_credentials`) as codex's permission profile
+    takes them, so that each is denied there where it is denied to a claude leaf. codex-cli
+    0.179.0 has bubblewrap mount something unreadable over each one, in turn, and starts no
+    command when one of them cannot be mounted. So:
+
+    * a path through a symlink is mounted over as written. bubblewrap follows the link inside the
+      root it is still building, where an absolute one leads nowhere. So each goes in where it
+      resolves to (:func:`_physical_twin`), which denies it by either path;
+    * one that is not there, under a directory the leaf may write (a home below ``/tmp``), is
+      denied by an empty file mounted over its first missing part. Two that miss the same part
+      (``~/.cargo/credentials.toml`` and ``~/.cargo/credentials``) would be mounted there twice,
+      which bubblewrap refuses. And that file stands on the host until the command ends, or for
+      good if codex is killed: codex then refuses, in every other command, a path below it, as
+      it does one below any file or any directory it may not search. So each goes in as that
+      part (:func:`_cut_where_closed`): once, and with nothing but directories above it;
+    * one with a glob character is a pattern, matched against FILES only: a directory's own name
+      denies nothing in it. So its contents go in too (``/**``);
+    * one inside a directory that is itself denied has nowhere to be mounted: that directory is
+      an empty read-only one by then. It is denied with the directory, and left out."""
+    found: list[str] = []
+    for path in paths:
+        path = _physical_twin(path, path) or path
+        found += ([path, path.rstrip("/") + "/**"] if "?" in path else [_cut_where_closed(path)])
+    plain = [path.rstrip("/") + "/" for path in found if "?" not in path]
+    return [path for path in dict.fromkeys(found)
+            if not any(path != held and path.startswith(held) for held in plain)]
+
+
+def _codex_shell(path: str | None) -> str:
+    """The shell codex-cli 0.179.0 gives a leaf's commands to: this user's own, as the system
+    records it and whatever ``$SHELL`` says; in place of one codex does not know, the ``bash`` on
+    ``path`` (a ``$PATH``), else the ``zsh``."""
+    try:
+        import pwd
+        own = pwd.getpwuid(os.getuid()).pw_shell
+    except (ImportError, KeyError):   # not POSIX, or no entry for this uid
+        own = ""
+    for shell in (own, shutil.which("bash", path=path), shutil.which("zsh", path=path)):
+        if shell and os.path.basename(shell) in ("bash", "zsh", "sh") and os.access(shell, os.X_OK):
+            return shell
+    return "/bin/sh"
+
+
+class _CodexPolicy(NamedTuple):
+    """The policy a codex Check leaf runs under (#981), and the proof that codex keeps to it.
+
+    codex reads none of the seeded ``.claude/settings.json``, so the policy goes on its argv
+    (:meth:`argv`), as a permission profile holding the same deny. A codex too old to know such
+    a profile, or one that finds something in its config that overrides it, may run without it
+    and say nothing. So the harness reads neither a version nor the argv as proof: before each
+    spawn it has codex run a command under the policy, and sees what that command can read
+    (:meth:`prove`)."""
+    command: str                      # the codex the leaf's argv names
+    config: tuple[str, ...]           # the configured argv's own `-c` / `--enable` / `--disable`
+    write: bool                       # not under `read-only`
+    denied: tuple[str, ...]           # the `denyRead` paths, through :func:`_codex_denies`
+    network: tuple[str, ...] = ()     # `network_argv`, when `network_access` is set
+
+    def argv(self, also: tuple[str, ...] = ()) -> list[str]:
+        """The policy as codex's options; ``also`` are further paths to deny, for the proof."""
+        return [*families.codex_policy_argv(write=self.write, unset=_DENIED_ENV_VARS,
+                                            denied=[*self.denied, *also]), *self.network]
+
+    def prove(self, workdir: Path, env: dict[str, str] | None) -> None:
+        """Raise :class:`_LeafNotSpawned` unless codex, started as the leaf is (its command, its
+        configuration, its cwd ``workdir`` and its environment ``env``, None for this process's),
+        puts the policy in force: ``codex sandbox`` runs a command under it, with no model call,
+        that must be able to read a file in ``workdir`` and must not be able to read one of the
+        harness's own that the policy denies beside the credentials. When the policy holds a
+        pattern, one that is denied by a pattern must be unreadable too. No variable of
+        :data:`_DENIED_ENV_VARS` may be set for the command. Two things can put one back: an
+        operator's own ``shell_environment_policy.set``, and a file the shell reads whenever it
+        starts (``$BASH_ENV``, ``~/.zshenv``, and in codex's sandbox ``~/.bashrc``, where bash
+        takes itself for a remote shell). So the command runs in the shell the leaf's own get.
+
+        Refused first: a denied path that holds the leaf's cwd or its ``$PDCA_TARGET``. The leaf
+        could not work there, and codex may let what grants the directory win over the deny."""
+        flow = os.environ if env is None else env
+        for what, where in (("working directory", str(workdir)),
+                            ("target", flow.get("PDCA_TARGET", ""))):
+            for spelling in _spellings(Path(where)) if where else ():
+                for path in self.denied:
+                    if _reaches(path, spelling):
+                        raise _LeafNotSpawned(f"its {what} {where} is {path} or lies in it, which "
+                                              "the policy denies reading")
+        try:
+            with tempfile.TemporaryDirectory(prefix="pdca-codex-proof-") as own, \
+                    tempfile.NamedTemporaryFile("w", dir=workdir, prefix=".pdca-proof-",
+                                                encoding="utf-8") as readable:
+                readable.write(allowed := secrets.token_hex(16))
+                readable.flush()
+                secret = secrets.token_hex(16)
+                denied = [Path(own) / "denied"]
+                if any("?" in path for path in self.denied):
+                    denied.append(Path(own) / "denied[1]")
+                for directory in denied:
+                    directory.mkdir()
+                    (directory / "secret").write_text(secret, encoding="utf-8")
+                rc, out, err = self._run([
+                    self.command, "sandbox", *self.config,
+                    *self.argv(tuple(_codex_denies(_rule_path(str(one)) for one in denied))), "--",
+                    _codex_shell(flow.get("PATH")), "-c", _CODEX_PROOF, "sh",
+                    *(str(directory / "secret") for directory in denied), readable.name, "--",
+                    *_DENIED_ENV_VARS], workdir, env)
+        except OSError as exc:
+            raise _LeafNotSpawned("the harness could not run `codex sandbox` to show that codex "
+                                  f"puts the leaf's policy in force ({exc})") from exc
+        if secret in out + err:
+            raise _LeafNotSpawned(
+                "this codex does not put the leaf's policy in force: under it, `codex sandbox` "
+                "could still read a file the policy denies. Either codex is too old for permission "
+                "profiles, so update it, or a configuration of its own replaces the policy")
+        if rc or allowed not in out:
+            said = " / ".join(err.strip().splitlines()[-3:])[-600:] or "nothing"
+            blind = "" if allowed in out else ", without reading a file in its cwd"
+            raise _LeafNotSpawned(
+                "codex could not run a command under the leaf's policy: `codex sandbox` ended "
+                f"with exit {rc}{blind}. It said: {said}. {self._advice(flow.get('PATH'))}")
+        if still := re.findall(r"^still set: (\w+)$", out, re.MULTILINE):
+            raise _LeafNotSpawned(
+                f"codex leaves {', '.join(f'`{name}`' for name in still)} set for the leaf's "
+                "commands, although the policy unsets it: take it out of "
+                "`shell_environment_policy` in your codex config, or out of a file your shell "
+                "reads whenever it starts (`$BASH_ENV`, `~/.bashrc`, `~/.zshenv`)")
+
+    def _advice(self, path: str | None) -> str:
+        """What to do about a `codex sandbox` that failed. What it said is quoted beside this,
+        and is not interpreted here: the causes differ, and so does what to do. One is looked up
+        (``path`` is the leaf's ``$PATH``), since codex then names only a file it could not
+        start: codex itself lies where the policy denies reading."""
+        exe = os.path.realpath(shutil.which(self.command, path=path) or os.sep)
+        for denied in self.denied:
+            if _reaches(denied, exe):
+                return (f"codex itself is installed in {denied}, which the policy denies reading, "
+                        "and its sandbox has to start it from there: install codex elsewhere, as "
+                        "npm does, and let the leaf's `argv` name that one")
+        return ("If that is about a configuration key, such as `default_permissions`, this codex "
+                "is too old for the policy: update it. If it is about a namespace, codex's sandbox "
+                "cannot start on this host. If it is about a path, a file or a directory, codex "
+                "cannot deny a location here as the policy asks: see docs 11")
+
+    @staticmethod
+    def _run(argv: list[str], cwd: Path, env: dict[str, str] | None) -> tuple[int, str, str]:
+        """Run the proof's command: ``(exit code, stdout, stderr)``. In a session of its own, all
+        of which is killed when it does not end in time or the run is interrupted: codex may be a
+        launcher whose own child holds the pipes."""
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding="utf-8", errors="replace",
+                                start_new_session=os.name == "posix")
+        deadline = time.monotonic() + _CODEX_PROOF_SECONDS
+        try:
+            while True:
+                progress.raise_if_cancelled("codex sandbox")   # its Check round was (#1043)
+                try:
+                    out, err = proc.communicate(timeout=0.5)
+                    return proc.returncode, out, err
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise _LeafNotSpawned(
+                            "`codex sandbox`, run to show that codex puts the leaf's policy in "
+                            f"force, did not end within {_CODEX_PROOF_SECONDS} seconds") from None
+        except BaseException:
+            with contextlib.suppress(OSError, AttributeError):   # no `killpg` off POSIX
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=5)
+            raise
+
+
 class _Confinement(NamedTuple):
-    """The spawn's one reading of a Check leaf (:func:`_check_leaf_confinement`)."""
+    """The spawn's one reading of a Check leaf (:func:`_check_leaf_confinement`). One that is
+    neither ``confined`` nor holds a ``codex`` policy is not confined by the harness."""
     confined: bool                    # always seeded, `_CLAUDE_SCOPE_ARGV`, `profile` pinned
     profile: families.FamilyProfile   # what drives the spawn (`_invoke`'s ``profile``)
     deny_always: bool = False         # seeded #935's deny even when nothing is granted
+    codex: _CodexPolicy | None = None   # a codex leaf's own policy, `profile` pinned (#981)
+    leaf: LeafConfig | None = None      # …and the leaf to spawn, its sandbox mode off its argv
 
 
 def _quoted(word: str) -> str:
@@ -1016,6 +1225,54 @@ def _names_claude_code(argv: list[str]) -> bool:
                for word in argv for piece in str(word).split())
 
 
+def _codex_elsewhere(environ) -> str:
+    """What in the flow would run a codex leaf's commands somewhere the policy's proof does not
+    look, or ``""`` (#981): a variable under :data:`families.CODEX_EXECUTOR_ENV_PREFIX`, named and
+    never its value, or a :data:`families.CODEX_EXECUTOR_FILE` in codex's home. ``codex sandbox``
+    runs here whatever they say. codex reads an empty variable as an unset one."""
+    prefix = families.CODEX_EXECUTOR_ENV_PREFIX
+    if names := sorted(name for name, value in environ.items()
+                       if value and name.startswith(prefix)):
+        return (f"the flow's environment sets {', '.join(f'`{name}`' for name in names)}, and "
+                f"codex's `{prefix}*` variables can send the leaf's commands to an executor the "
+                f"harness cannot check; unset {'it' if len(names) == 1 else 'them'} for the flow")
+    named = environ.get("CODEX_HOME")
+    for home in [Path(named)] if named else [h / ".codex" for h in _credential_homes()]:
+        if os.path.lexists(home / families.CODEX_EXECUTOR_FILE):
+            return (f"{home / families.CODEX_EXECUTOR_FILE} declares executors the harness cannot "
+                    "check, and the leaf could send its commands to one; move it away for the flow")
+    return ""
+
+
+def _codex_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
+    """The reading of a codex Check leaf (#981): confined under :class:`_CodexPolicy`, on the
+    built-in codex profile, or :class:`_LeafNotSpawned`. Its configured argv must be one the
+    policy can be put on (:func:`families.codex_check_argv`), its commands must run here
+    (:func:`_codex_elsewhere`), and the deny must be built. What this cannot tell, whether codex
+    keeps to the policy, :meth:`_CodexPolicy.prove` does at the spawn."""
+    read = families.codex_check_argv(leaf.argv)
+    if read.why:
+        raise _LeafNotSpawned(read.why)
+    if str(leaf.model or "").startswith("-"):   # the one key codex is handed as a word of its own
+        raise _LeafNotSpawned("its `model` key opens with `-`, so the harness would hand codex an "
+                              "option where it passes that key's value")
+    if why := _codex_elsewhere(os.environ):
+        raise _LeafNotSpawned(why)
+    try:
+        denied = _codex_denies(_deny_credentials({})["sandbox"]["filesystem"]["denyRead"])
+    except Exception as exc:  # noqa: BLE001 — as a failed seed: no deny, no leaf
+        raise _LeafNotSpawned("the harness could not build the sandbox policy the leaf must run "
+                              f"under ({type(exc).__name__}: {exc})") from exc
+    pinned = families.BUILTIN["codex"]
+    _note_ignored_overrides("codex", cfg.families.get("codex") or {}, pinned)
+    if not read.write:   # `--add-dir` grants writing: such a leaf reads its target without it
+        pinned = replace(pinned, grounding_flag="")
+    return _Confinement(
+        False, pinned, leaf=replace(leaf, argv=list(read.argv)),
+        codex=_CodexPolicy(read.argv[0], read.config, read.write, tuple(denied),
+                           tuple(_sandbox_argv(cfg, pinned, seeded=False))))
+
+
 def _note_ignored_overrides(family: str, table: dict, pinned: families.FamilyProfile) -> None:
     """One stderr line naming each profile field ``[families.<family>]`` (``table``) sets, to
     the built-in's own value or not: a confined leaf ignores them all."""
@@ -1024,7 +1281,7 @@ def _note_ignored_overrides(family: str, table: dict, pinned: families.FamilyPro
         print(f"leaves: [families.{family}] {', '.join(ignored)} ignored for this Check "
               "leaf: the harness confines it to its seeded sandbox policy, so it runs on the "
               f"built-in {pinned.name} profile"
-              + ("" if pinned.name == "claude" else ", with no Claude Code flags of its own (set "
+              + ("" if pinned.name != "generic" else ", with no Claude Code flags of its own (set "
                  "`family = \"claude\"` to run on claude's)") + " (#936)", file=sys.stderr)
 
 
@@ -1035,7 +1292,8 @@ def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
     * ``claude``, or no family: confined on the built-in claude profile when its configured
       argv is an allowed shape (:func:`_unconfinable_argv`); otherwise :class:`_LeafNotSpawned`
       names the word. An unlisted launcher or option is refused by design.
-    * codex and gemini (:data:`_NOT_CLAUDE_FAMILIES`): taken at their word, seeded as before.
+    * codex: confined under a policy of its own, or refused (:func:`_codex_confinement`, #981).
+    * gemini (:data:`_NOT_CLAUDE_FAMILIES`): taken at its word, seeded as before.
     * any other family: confined in an allowed shape, on the built-in generic profile;
       otherwise run as before, but always seeded #935's deny (``deny_always``).
 
@@ -1045,6 +1303,8 @@ def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
     every profile field that adds argv can be overridden, and lands after the argv read here."""
     resolved = cfg.profile(leaf)
     key = (leaf.family or "").strip().lower() or "claude"   # none: a claude one, its table too
+    if key == "codex":
+        return _codex_confinement(cfg, leaf)
     argv = [str(word) for word in leaf.argv]
     at_its_word = key in _NOT_CLAUDE_FAMILIES
     why = "" if at_its_word else _unconfinable_argv(argv)
@@ -1088,7 +1348,7 @@ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
     * ``[leaves.sandbox] unsandboxed_commands`` (claude) — a NAMED command leaves the sandbox
       entirely; every other command stays confined. Realized by the seeded ``excludedCommands``
       + the confinement flags from :func:`_settings_scope_argv`.
-    * ``[leaves.sandbox] network_access`` (codex) — ``--sandbox workspace-write`` has no
+    * ``[leaves.sandbox] network_access`` (codex) — its sandbox has no
       per-command escape, and its docker-socket denial is **seccomp, not filesystem** (a relayed
       socket in a granted writable dir is still refused), so only opening the network layer
       works. That frees the socket/network layer for EVERY command in the leaf, while the
@@ -1196,10 +1456,11 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path, profile: families.FamilyP
 
     Scope: this covers the reviewer / advisory **leaves**. Gate commands are plain
     subprocesses of ``pdca`` and inherit the operator's ambient sandbox instead (docs 05).
-    The **codex** family sandbox (``codex exec --sandbox workspace-write``) is not configured by
-    this file at all — it reads none of it. Its grants ride on ``argv`` instead: ``[leaves.sandbox]
-    network_access`` opens its socket/network layer, which is the only thing that reaches the
-    docker socket *or* api.github.com there (#291, :func:`_sandbox_argv`).
+    The **codex** family sandbox is not configured by this file at all — it reads none of it. Its
+    policy, the credential deny included, rides on ``argv`` instead (#981, :class:`_CodexPolicy`),
+    and so does its grant: ``[leaves.sandbox] network_access`` opens its socket/network layer,
+    which is the only thing that reaches the docker socket *or* api.github.com there (#291,
+    :func:`_sandbox_argv`).
     """
     src = cfg.root / ".claude" / "settings.json"
     granted: dict = {}

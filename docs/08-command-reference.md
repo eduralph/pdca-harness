@@ -427,12 +427,16 @@ config:
   advisory and plan advisory, judged as the run will spawn it: `OK` when the
   harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
   naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
-  records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
+  records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)).
+  For a codex reviewer or advisory it runs `codex sandbox` under the leaf's
+  policy, as each spawn does first: one that would be refused then is `MISSING`
+  here ([05](05-check.md#the-codex-leafs-own-policy));
 - the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
   a sandbox that must start (not on macOS, whose sandbox needs neither) —
   every claude Check leaf the harness confines, a claude plan reviewer, a
   bounded `[leaves.sandbox]` exemption — REQUIRED, because without them that
-  sandbox cannot start and the leaf refuses to run.
+  sandbox cannot start and the leaf refuses to run. A codex leaf does not count:
+  its posture row covers its own sandbox.
   Both are looked up on the `PATH` a claude leaf gets, which puts the
   `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
   with a `bwrap` there, the same section adds `nested user namespaces

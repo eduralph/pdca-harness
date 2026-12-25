@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import assemble, leaves
+from pdca_harness import assemble, families, leaves
 from pdca_harness.config import Config, LeafConfig
 
 _REVIEWER = {
@@ -142,8 +142,9 @@ class PlanAdvisory(unittest.TestCase):
                 mock.patch.object(leaves, "_seed_sandbox_settings") as seed:
             leaves.run_plan_advisory(d, cfg)
         seed.assert_not_called()                          # no seeded Check exemptions
-        self.assertNotIn("sandbox_workspace_write.network_access=true",
-                         seen["extra"])                   # no codex network grant
+        opener = families.resolve("codex", None).network_argv
+        self.assertTrue(opener)
+        self.assertNotIn(opener[-1], seen["extra"])       # no codex network grant
 
     def test_claude_plan_reviewer_gets_a_minimal_failclosed_sandbox(self) -> None:
         # #301 review round 8: withholding the Check seed must not leave the temp

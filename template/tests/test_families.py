@@ -257,12 +257,12 @@ class SandboxGrantShapes(unittest.TestCase):
     strictly tighter — so each family carries only the flag its own sandbox understands."""
 
     def test_only_codex_has_a_network_opener(self) -> None:
-        # codex `workspace-write` denies the docker socket at the SECCOMP layer (verified: a
+        # codex's sandbox denies the docker socket at the SECCOMP layer (verified: a
         # relayed socket in a granted writable dir is refused too), so nothing but opening the
         # network layer reaches it. claude scopes network by domain (`allowedDomains`, #277)
         # and must NOT get a blanket opener.
         self.assertEqual(families.resolve("codex", None).network_argv,
-                         ("-c", "sandbox_workspace_write.network_access=true"))
+                         ("-c", "permissions.pdca-harness-check-leaf.network={enabled=true}"))
         for fam in ("claude", "gemini", "generic"):
             self.assertEqual(families.resolve(fam, None).network_argv, ())
 
