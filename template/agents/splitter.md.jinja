@@ -52,6 +52,11 @@ Fill `templates/split-proposal.md.tpl`. Keep the `<!-- pdca:child … -->` delim
 as written — `{{ cli_name }} split --accept` parses them, and a child body may contain arbitrary
 headings and fenced code, so nothing that could appear *inside* a child can mark its edge.
 
+**Prior art.** Check does not search it again, so each child carries its own `Prior-art check`:
+take from the parent brief what it found for the paths that child touches, with the base commit
+and date. Do not claim a search you did not run: a path the parent did not search is `not
+searched`.
+
 **No private context.** `{{ cli_name }} split --accept` files each child brief as an issue in the
 tracker, where everyone who can read the tracker reads it. Write the children from the
 parent brief and the target's source, name a file by its path in the target, and leave

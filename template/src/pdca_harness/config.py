@@ -266,8 +266,7 @@ class Config:
     #
     # So this must not ride on `unsandboxed_commands`, whose promise is "only these commands
     # leave the sandbox" — a promise the codex realization would not keep. Named for what it
-    # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
-    # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
+    # actually does instead. Empty/False (the default) ⇒ today's behaviour.
     leaf_network_access: bool = False
     # WHY this instance accepts a reviewer sandbox weaker than the harness's own
     # ([leaves.sandbox] posture_reason, issue #917). `pdca doctor` gives every command-mode

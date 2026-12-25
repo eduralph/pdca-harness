@@ -126,8 +126,8 @@ decision (scope, contested root cause, fitness-to-purpose). Never tag any other 
 
 ## Emit NEEDS-HUMAN by design on
 
-Validation fitness-to-purpose; contested symptom-vs-root-cause; semantic
-upstream-isn't-ahead; scope-creep / Plan re-entry; visual / manual-repro
+Validation fitness-to-purpose; contested symptom-vs-root-cause;
+scope-creep / Plan re-entry; visual / manual-repro
 outcomes; **an undischarged external dependency**; and the project's enumerated
 human-only items (INTEGRATION.md §4). Each becomes a `- [ ]` row in `SUMMARY.md`
 §6 the human must clear.
@@ -153,8 +153,20 @@ how to launch / exercise the change and what to look for, not a bare "needs manu
 And if a verdict turns on an **investigation** (does X exist, is Y reachable), run it and
 **show the result directly** — don't ask whether to investigate.
 
-Confirm the prior-art check ran by **affected file path** (merged history + closed/
-rejected work); where it can't be mechanically settled, raise it NEEDS-HUMAN.
+**Prior art is settled at Plan, not here.** The brief's `Prior-art check` field records the
+search of merged history, open PRs and closed / rejected PRs, by affected file path. Do not
+repeat it, and do not raise it because you have no history, no remote, no network or no `gh`
+login: that is by design. Read the field, compare it with `patch.diff`, and raise it
+**NEEDS-HUMAN only when** one of these holds:
+
+- the field is missing or unfilled, leaves one of the three searches out, or says one was not run;
+- `patch.diff` changes an existing file outside the paths it searched (a file the patch adds,
+  and the brief's `Test file`, need no search);
+- it names earlier work that the brief does not answer.
+
+Put it on the `T5 Judgment` row, never on `T4 Contribution` and never tagged `[impl]`: a
+rebuild cannot answer it. Name the paths or the search that is missing, so the human knows
+what to look up.
 {% if contribution_model == "fork" %}
 This is a fork contribution — judge it against `docs/fork-discipline.md`: a
 cross-version cherry-pick that *applies cleanly* is not necessarily *correct* on the

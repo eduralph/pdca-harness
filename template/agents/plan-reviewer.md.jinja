@@ -21,6 +21,11 @@ Attack, in order:
   `Stacks on` id resolve? A wrong base or a phantom prereq strands the bundle mid-run.
 - **The ignored context.** Is there a load-bearing comment in the thread — a failed prior
   attempt, a maintainer's constraint, a "fixed in" hint — the brief doesn't account for?
+- **The prior-art check.** This is the only review it gets before Do: Check does not search
+  again. Is the `Prior-art check` field there and filled? Does it name the paths it searched, do
+  they cover what the scope touches, and does it give a result for merged history, open PRs
+  *and* closed / rejected PRs? Does the brief answer the earlier work it found? Fault what the
+  field leaves out. That you cannot repeat the search from here is not a fault.
 
 You are **advisory: you never gate, and you never edit `brief.md` yourself** — the planner
 gets one revision pass over your findings; the human adjudicates anything left at sign-off.

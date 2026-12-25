@@ -1689,6 +1689,27 @@ class Classification(unittest.TestCase):
                 item = assemble._classify_finding(f"{label} — some basis")
                 self.assertNotEqual(item.kind, assemble.IMPL, f"{elem} must never be impl")
 
+    def test_a_prior_art_question_never_buys_a_rebuild(self) -> None:
+        # #575: Plan settles prior art and a builder cannot, so the question is the human's on
+        # whichever row a reviewer puts it. Real wordings from reviews, on every gate cell.
+        for label in [lb for _e, lb, kind, _o in gates.canonical_elements() if kind == "gate"]:
+            for basis in ("Confirm merged and closed/rejected prior art by all three paths",
+                          "Confirm the affected-path prior-art review remains current",
+                          "Confirm merged and closed or rejected work by path"):
+                with self.subTest(row=label, basis=basis):
+                    self.assertEqual(assemble._classify_finding(f"{label} — {basis}").kind,
+                                     assemble.HUMAN)
+
+    def test_other_gate_findings_still_buy_one(self) -> None:
+        for basis in ("the PR body lacks the tracker trailer", "the closed set is not handled",
+                      "a rejected path is still opened"):
+            with self.subTest(basis=basis):
+                self.assertEqual(assemble._classify_finding(f"T4 Contribution — {basis}").kind,
+                                 assemble.IMPL)
+        # …and a finding the reviewer itself tags as the builder's stays the builder's.
+        self.assertEqual(assemble._classify_finding(
+            "T5 Judgment — repeats the prior art's bug", verdict_impl=True).kind, assemble.IMPL)
+
     def test_only_the_validation_row_is_standing(self) -> None:
         # #293. Of the 5/5/1's own rows, V is the one the reviewer's prompt hard-codes to
         # NEEDS-HUMAN every cycle, so it alone can be STANDING (a constant carries no signal).

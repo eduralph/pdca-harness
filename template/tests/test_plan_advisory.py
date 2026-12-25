@@ -123,7 +123,7 @@ class PlanAdvisory(unittest.TestCase):
 
     def test_check_only_sandbox_grants_are_withheld_from_the_plan_review(self) -> None:
         # #301 review round 6: [leaves.sandbox] network_access / unsandboxed_commands
-        # are CHECK-leaf opt-ins (Docker-backed gates, the reviewer's prior-art fetch).
+        # are CHECK-leaf opt-ins (Docker-backed gates, re-runs that need a host).
         # A plan review only reads the brief + pinned target, so neither grant may
         # reach the reviewer leaf — it runs under the vendor's default sandbox.
         reviewer = {"id": "codex-lens", "mode": "command", "family": "codex",

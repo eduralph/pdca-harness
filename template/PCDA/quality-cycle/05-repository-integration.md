@@ -90,6 +90,7 @@ Instantiates [06 - Quality Cycle Guidelines](06-quality-cycle-guidelines.md) P8.
 - **What "upstream" is** for this project — canonical URL, relevant branches, fork relationship.
 - **The project-specific search routine** — which trackers to consult, which PR search patterns work, tokenization gotchas. Gramps' is recorded in `CLAUDE.md` as the search-by-affected-file-path rule; cite the equivalent for this project.
 - **The merged-history check command** — the actual `git log` or `gh search` invocation the cycle uses.
+- **The open and closed/rejected PR check command** — by affected file path. Plan runs both on every brief.
 
 ### 6. Brief and design-proposal templates
 

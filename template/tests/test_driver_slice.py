@@ -1627,8 +1627,8 @@ class AdvisoryReviewResilience(unittest.TestCase):
         # sandbox — a capability its `tools:` grant never gave it. The seed is an ALLOW-LIST
         # of named network keys, so `excludedCommands` / `enabled` can never ride along.
         #
-        # #277 deliberately ADDED `allowedDomains` to that allow-list (the reviewer's
-        # prior-art check needs api.github.com), so it is now carried — by name, not by a
+        # #277 deliberately ADDED `allowedDomains` to that allow-list (a re-run may need a
+        # host), so it is now carried — by name, not by a
         # loosened copy. The exclusions below are the part that must never change.
         self._project_settings({"sandbox": {
             "enabled": True,
@@ -1648,10 +1648,8 @@ class AdvisoryReviewResilience(unittest.TestCase):
             self._capture_sandbox_settings(),
             {"allowLocalBinding": True, "allowedDomains": ["api.github.com"]})
 
-    def test_network_grant_is_seeded_for_the_prior_art_check(self) -> None:
-        # #277: the reviewer's prior-art check needs the closed/rejected-PR corpus via
-        # `gh pr list --state closed` → api.github.com. Without the grant it can never be
-        # settled mechanically and is forced NEEDS-HUMAN on every bundle.
+    def test_a_domain_grant_is_seeded(self) -> None:
+        # #277: the hosts an operator names reach the leaf, for a re-run that needs them.
         self._project_settings({"sandbox": {"network": {
             "allowedDomains": ["github.com", "api.github.com"]}}})
         seen = self._capture_sandbox_settings()

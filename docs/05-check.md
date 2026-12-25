@@ -1148,7 +1148,7 @@ leaf no longer reads your user settings:
 **Write and network confinement now apply.** A reviewer that ran with no
 sandbox now gets its write and network confinement, so a red→green that
 fetches packages needs those hosts in `allowedDomains`
-([below](#letting-the-reviewer-settle-prior-art-mechanically-opt-in)) or its
+([below](#giving-a-leaf-network-hosts-opt-in)) or its
 command in `unsandboxed_commands`
 ([below](#docker-backed-conformance-gates-opt-in)).
 
@@ -1360,51 +1360,53 @@ needed an escalation before; the one grant it can be given is
 - On native Windows every codex Check leaf is refused: the command that tries
   the policy needs a POSIX shell. Run the flow under WSL2.
 
-#### Letting the reviewer settle prior art mechanically (opt-in)
+#### Prior art is settled at Plan
 
-The reviewer's prior-art check (`T4` contribution / `T5` judgment) spans
-merged history *and* the **closed/rejected-PR corpus**. Merged history is
-local (a plain `git log --all` over the changed paths), but the closed corpus
-needs `gh pr list --state closed` → `api.github.com`. The sandbox blocks
-network by default, so that half can't be settled and the check is correctly
-forced NEEDS-HUMAN on **every** bundle — a standing per-bundle tax on a check
-that could be mechanical (issue #277).
+Whether a fix was already merged, tried or rejected is the planner's to find
+out ([03](03-plan.md#why-each-field-is-there)). It runs where the target's
+history and your `gh` login are, and records in the brief's `Prior-art check`
+the paths it searched, the base commit and date, and what merged history, open
+PRs and closed PRs hold for them.
 
-The shipped `.claude/settings.json` documents the grant but leaves it **off**:
+The reviewer does not search again. Its copy of the target is one commit with
+no remote, and its sandbox holds no `gh` login
+([above](#the-seeded-policy-denies-credential-reads)), so it could only ask you
+the same question on every bundle (issue #575). It compares the field with the
+patch, and raises prior art on `T5` in three cases:
+
+- the field is missing or unfilled, or one of the three searches was not run;
+- the patch changes an existing file outside the paths searched;
+- the field names earlier work the brief does not answer.
+
+Prior art never starts a rebuild. If a reviewer raises it on a gate row such as
+`T4` all the same, the driver keeps it for you, since a builder cannot answer it.
+
+#### Giving a leaf network hosts (opt-in)
+
+A red→green re-run that fetches packages needs the network, which the sandbox
+blocks by default. The shipped `.claude/settings.json` documents the grant but
+leaves it **off**:
 
 ```json
 { "sandbox": { "network": { "allowLocalBinding": true, "allowedDomains": [] } } }
 ```
 
-Opt in by naming the hosts:
+Opt in by naming the hosts, for example:
 
 ```json
-"allowedDomains": ["github.com", "api.github.com"]
+"allowedDomains": ["registry.npmjs.org"]
 ```
 
 An **empty list seeds nothing** — that is what "off" means here — so this is
 an explicit choice, not a default. Scoped to the hosts you name;
-`deniedDomains` is carried too.
-
-**`gh` does not authenticate inside a claude leaf's sandbox when the
-harness seeds its policy.** Its credential — `~/.config/gh`,
-`$GH_CONFIG_DIR`, `GH_TOKEN` / `GITHUB_TOKEN` — is denied to every
-sandboxed command by design
-([above](#the-seeded-policy-denies-credential-reads)): the same leaf re-runs
-untrusted tests, and a token they could read they could send to any allowed
-host. So with the sandbox on, `gh pr list --state closed` fails there even
-with `github.com` granted, and for a claude reviewer the closed-PR half of
-the prior-art check stays NEEDS-HUMAN. Having the driver fetch that corpus
-outside the sandbox is tracked in #913.
+`deniedDomains` is carried too. An allowed host is one a test under review can
+send data to, so name only what the re-run needs. `gh` has no login there
+whatever you allow.
 
 Domain scoping is **claude** only. A `codex` leaf has no `allowedDomains`
 equivalent — its sandbox denies the network wholesale — so
 it takes the all-or-nothing `network_access` grant described under
-[Docker gates](#docker-backed-conformance-gates-opt-in) below, which reaches
-`api.github.com` too and settles its prior-art check the same way. Wyrd's
-Codex reviewer runs with that grant, which is why 779's review could report
-"changed-file lists for all 374 closed PRs included 19 unmerged/rejected PRs"
-rather than a standing NEEDS-HUMAN.
+[Docker gates](#docker-backed-conformance-gates-opt-in) below.
 
 #### Docker-backed conformance gates (opt-in)
 
@@ -1532,10 +1534,8 @@ network_access = true       # codex: open the leaf's socket/network layer
 
 The driver then opens the network in the permission profile a codex leaf runs
 under (`-c permissions.pdca-harness-check-leaf.network={enabled=true}`); the
-credential deny stays as it is. That reaches the Docker socket **and**
-`api.github.com`, so it settles the prior-art check
-([above](#letting-the-reviewer-settle-prior-art-mechanically-opt-in)) at the
-same time. This is the one line Wyrd's `pdca.toml` carries under
+credential deny stays as it is. That reaches the Docker socket, and every host
+on the network. This is the one line Wyrd's `pdca.toml` carries under
 `[leaves.sandbox]`.
 
 **The two grants have different shapes, and neither is strictly tighter.**

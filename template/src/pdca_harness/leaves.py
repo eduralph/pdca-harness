@@ -6112,7 +6112,12 @@ _REVIEW_PROMPT = (
     "`NEEDS-HUMAN` there for a concern that needs a human decision (scope, root cause, "
     "fitness-to-purpose). Never tag any other row `[impl]` — it is ignored there. Do not "
     "omit a row; use N/A with a "
-    "reason when an element does not apply. For a visual / manual-repro NEEDS-HUMAN row, "
+    "reason when an element does not apply. Prior art (was this fixed, tried or rejected "
+    "before?) is settled at Plan: read the brief's `Prior-art check` field and do NOT search "
+    "again, and do not raise it for want of history, network or a login. Raise it NEEDS-HUMAN, "
+    "on the T5 row only, when that field is missing or incomplete, when patch.diff changes an "
+    "existing file outside the paths it searched, or when it names earlier work the brief does "
+    "not answer. For a visual / manual-repro NEEDS-HUMAN row, "
     "verify what you can yourself — where feasible, exercise the change with the patch "
     "applied at $PDCA_TARGET (run the relevant test, or start/drive the app if the runner "
     "allows), observe, and report; only where it genuinely can't be driven, hand the human "
@@ -7645,7 +7650,7 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
         # DELIBERATELY no _seed_sandbox_settings / _sandbox_argv here (#301 review
         # round 6): those carry the CHECK-leaf sandbox grants ([leaves.sandbox]
         # network_access / unsandboxed_commands / seeded network keys) an operator
-        # opted into for Docker-backed gates and the reviewer's prior-art fetch. A
+        # opted into for Docker-backed gates and re-runs that need a host. A
         # plan review needs none of that — it reads the brief, notes/sources and the
         # pinned read-only target — so the leaf gets a MINIMAL fail-closed sandbox
         # instead (#301 review round 8): _seed_plan_sandbox_settings turns the vendor

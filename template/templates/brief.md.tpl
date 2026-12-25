@@ -86,7 +86,13 @@
   globally-wrong call — an empty local redb where the peer resolves TiKV, a positional id
   where the peer uses the registered domain — is avoided. Cite it precisely; anything not
   cited stays out of Do's input.
-- **Prior-art check (triage cycles):** <searched by file path — merged history / open PRs / closed PRs — result>
+- **Prior-art check:** <required on every brief. This is the one place it is settled: Check
+  runs without the target's history and without a `gh` login, so it reads this field and does
+  not search again. Give (1) the paths searched: every existing file or directory the fix may
+  touch; (2) the base commit and the date; (3) what each search found, by path: merged history,
+  open PRs, closed and rejected PRs. "None found" is a result. A search that could not be run
+  is not: say which, and why. Answer earlier work it finds: why this fix is still needed, and
+  how it differs from what was rejected.>
 - **Disposition hint:** <one triage flag — drives the driver's Do path. FIX (full
   Do+Check band): `likely-fix`, `POSSIBLY-FIXED → verify first` (needs verification, so
   NOT close). CLOSE / no-fix (FAST-PATHED — builder + reviewer leaves skipped, routed

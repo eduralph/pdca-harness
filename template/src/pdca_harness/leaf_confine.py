@@ -1402,9 +1402,9 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path, profile: families.FamilyP
       Claude Code's bubblewrap+seccomp sandbox where ``TcpListener::bind("127.0.0.1:0")``
       fails ``Operation not permitted``, so every loopback-socket runtime test panics before
       its assertion and C2/C4/T3 can only ever be *provisional*.
-    * ``network.allowedDomains`` (#277) — the reviewer's prior-art check needs the
-      closed/rejected-PR corpus (``gh pr list --state closed`` → api.github.com). Blocked, it
-      cannot be settled mechanically and is forced NEEDS-HUMAN on *every* bundle.
+    * ``network.allowedDomains`` (#277) — a red→green re-run that fetches packages needs its
+      hosts. Blocked, that re-run cannot run in the leaf. (It was added for the reviewer's
+      closed-PR search, which Plan does now, #575.)
 
     Separately, a **Docker-backed conformance gate** (a live etcd/TiKV/FDB cluster via
     ``docker compose``) is denied the docker socket inside the sandbox even on a Docker-capable
