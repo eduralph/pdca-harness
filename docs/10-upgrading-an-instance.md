@@ -119,6 +119,38 @@ across the upgrade gets one §6 row that blocks accept, whatever the families, t
 time its summary is assembled: "no reviewer record goes with this review". Setting
 `family` does not clear it. Confirm by hand which vendors ran, then tick it.
 
+**A codex Check leaf that turns its sandbox off is refused (issue #981).** The
+harness now runs a codex reviewer or `[[leaves.advisory]]` under a policy of its own,
+which keeps your credentials from the commands the leaf runs. The template's `argv`
+needs no edit. One that turns the sandbox off or could replace that policy is refused:
+`--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--sandbox danger-full-access`,
+`--profile` and others ([05](05-check.md#the-codex-leafs-own-policy) lists what an
+`argv` may hold). A refused leaf does not start and never falls back to running
+unconfined, so the bundle gets no review from it, and §6 says so. Give the reviewer
+this `argv` in `pdca.toml`, and each codex `[[leaves.advisory]]` the same:
+
+```toml
+[leaves.reviewer]
+argv = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"]
+```
+
+What changes for a leaf that ran without a sandbox:
+
+- No command can leave the sandbox, and codex has no exemption for a single command. A
+  check that needs Docker or the network needs `[leaves.sandbox] network_access = true`,
+  which opens the network to every command the leaf runs
+  ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)). `pdca doctor` then
+  fails the leaf's sandbox posture row until `[leaves.sandbox] posture_reason` records
+  why you accept that.
+- `gh` has no login inside the sandbox, with or without that key.
+- The host needs a codex that knows permission profiles, and must be able to start
+  codex's sandbox. On native Windows that means running the flow under WSL2.
+
+Step 4's `pdca doctor` tries the policy with each of these leaves' own codex and exits 1
+on one that would be refused, naming the cause; [11](11-troubleshooting.md) says what to
+do about each. A `posture_reason` does not accept a refused leaf. Run it before the first
+real cycle.
+
 **Merge mode refuses fork PRs (issue #806).** An operator who used
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on
 is now refused, and merges those PRs by hand.
