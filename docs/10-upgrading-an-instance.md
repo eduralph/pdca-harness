@@ -142,8 +142,7 @@ What changes for a leaf that ran without a sandbox:
   ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)). `pdca doctor` then
   fails the leaf's sandbox posture row until `[leaves.sandbox] posture_reason` records
   why you accept that.
-- `gh` has no login inside the sandbox, with or without that key, so a prior-art check
-  that needs one comes to you in §6 (issue #913).
+- `gh` has no login inside the sandbox, with or without that key.
 - The host needs a codex that knows permission profiles, and must be able to start
   codex's sandbox. On native Windows that means running the flow under WSL2.
 
