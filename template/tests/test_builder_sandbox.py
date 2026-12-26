@@ -1792,6 +1792,23 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
         self.assertEqual(len(ran), 1)
         self.assertLess(resource.getrlimit(resource.RLIMIT_NOFILE)[0], limits[0])
 
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "no directory is held open here")
+    def test_another_worktrees_git_dir_not_held_open_is_not_written_into(self) -> None:
+        # With no descriptor left to hold it open, one its owner made anew may have its inode, so
+        # what the old one read as is not written there: it is named.
+        def none_left() -> None:
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        for lane in (False, True):
+            with self.subTest(lane=lane):
+                self.cfg.worktree = lane
+                self.d = self._bundle()
+                entry = self._another()[1]
+                with self._while_recorded("_open_dir", none_left, before=True):
+                    self._judged(
+                        lambda: (entry / "commondir").write_bytes(b"/elsewhere/.git\n"),
+                        entry, entry / "commondir")
+
     def _removed_while_recorded(self, tree: Path, *, listed: bool = True):
         """``tree``'s owner runs `git worktree remove` between the launch record's listing of
         `worktrees/` and its look at each git dir there, so the identity of that one — and of

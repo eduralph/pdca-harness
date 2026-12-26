@@ -1651,6 +1651,8 @@ class _GitLinks(NamedTuple):
     #                                         # other entry of ``worktrees/`` (#1129)
     kept: contextlib.ExitStack | None = None  # holds the directories recorded open, until it is
     #                                         # closed or dropped with this record (#1129)
+    let_go: bool = False                      # too few descriptors to hold them open: git may
+    #                                         # have given an entry's inode to the next one
 
 
 def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool, when: str,
@@ -1681,6 +1683,7 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool, when: 
     found: list[Path] = []
     entries: list[os.DirEntry] = []
     gitfile = lane = common = own = None
+    let_go = False
     dirs: dict[Path, tuple | None] | None = None
     try:
         common, own = _static_common(target, links)
@@ -1724,6 +1727,7 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool, when: 
                                     raise OSError(errno.EMFILE, "too few descriptors left")
                     except OSError:
                         kept.close()
+                        let_go = True
                 # `worktrees/` is recorded only if it is there: one made since is new (`_moved`).
                 for at in (common, wts if os.path.lexists(wts) else None, *listed, lane_wt,
                            lane, own):
@@ -1754,7 +1758,8 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool, when: 
                          f"{_GIT_LINKED}; then re-run. The builder was not started{when}.")
     if common is None or found:  # no common dir worked out, with no link to blame: the .git
         raise _refuse(d, _not_git_line(found or [target / ".git"], when))
-    return _GitLinks(common, seen, gitfile, ids, lane, dirs, own if own != common else None)
+    return _GitLinks(common, seen, gitfile, ids, lane, dirs, own if own != common else None,
+                     let_go=let_go)
 
 
 def _git_hold_before_do(d: Path, cfg: Config, target: Path, *, lane: bool) -> None:
@@ -2131,8 +2136,15 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
             if (_lstat_id(p, at=within.fd) or ())[:2] != held.now[:2]:
                 return False
             linked.extend(found)
+            # Not held open since launch, another worktree's entry may be a new one with the
+            # old one's inode: nothing read in the old one is written into it.
+            unsure = links.let_go and not mine and p in dirs
             for f, want, why in wrong:
-                if as_then and not why:
+                if as_then and unsure and not why:
+                    leave(f, "is not as git leaves it, in a directory that may not be the one "
+                             "that stood there when the builder launched (too few file "
+                             "descriptors were free to hold it open)")
+                elif as_then and not why:
                     fix(held, f.name, want if isinstance(want, bytes) else None, own=mine)
                 else:
                     leave(f, why or f"is not as git leaves it, {elsewhere}")
