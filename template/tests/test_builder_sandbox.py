@@ -193,7 +193,10 @@ class _Case(unittest.TestCase):
         sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
         sp.run(["git", "clone", "-q", str(origin), str(self.primary)], check=True,
                capture_output=True)
-        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T")):
+        # No background maintenance: a git whose default strategy prunes worktrees after a fetch
+        # deletes a plain file a cell puts in `worktrees/`, at a moment of its own.
+        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
+                     ("config", "maintenance.auto", "false")):
             self._git(*args)
         (self.primary / "f").write_text("base\n", encoding="utf-8")
         self._git("add", "-A")
