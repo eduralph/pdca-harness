@@ -1661,6 +1661,35 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
         self.assertIn("could not finish checking", err)
         self.assertIn("PermissionError(13", err)  # that error, and no other
 
+    def test_a_worktrees_dir_not_to_be_told_from_another_at_the_end_refuses_copy_in(
+            self) -> None:
+        # Once its entries are read, whether it is still the one that stands there is asked last.
+        # One that is gone by then is git's own doing; one that cannot be looked at is not.
+        self.cfg.worktree = False
+        self._other_lane()
+        wts, real = self.common / "worktrees", os.lstat
+        for error, refused in ((PermissionError(13, "Permission denied"), True),
+                               (FileNotFoundError(2, "No such file or directory"), False)):
+            with self.subTest(error=error):
+                self.d = self._bundle()
+                ran, hit = [], []
+
+                def failing(path, *a, **kw):
+                    if ran and (os.fspath(path) == str(wts)
+                                or (os.fspath(path) == wts.name and kw.get("dir_fd"))):
+                        hit.append(path)
+                        raise error
+                    return real(path, *a, **kw)
+
+                with mock.patch.object(os, "lstat", side_effect=failing):
+                    if refused:
+                        err = self._copy_in_refused(ran.append)
+                        self.assertIn("could not finish checking", err)
+                        self.assertIn("PermissionError(13", err)
+                    else:
+                        self._launched(_Fake(act=ran.append))
+                self.assertTrue(hit)  # the fixture holds the fault
+
     def _added_where_none_was_recorded(self, lane: bool, bad: bool, tree: Path, act) -> None:
         """A Do with ``act()``, then a `git worktree add` of ``tree``, while its builder runs; the
         launch record holds no directory where its git dir is made. It is accepted or, with

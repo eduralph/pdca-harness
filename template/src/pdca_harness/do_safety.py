@@ -2168,7 +2168,10 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
             for p in (wts / e.name for e in _worktree_entries(common, held.fd)):
                 if not any(entry_checked(p, held, as_then=as_then) for _ in range(looks)):
                     leave(p, restless)
-            return (_lstat_id(wts, at=top.fd) or held.now)[:2] == held.now[:2]
+            try:  # what cannot be told raises too, and is never taken for the same one
+                return _lstat_id(wts, strict=True, at=top.fd)[:2] == held.now[:2]
+            except FileNotFoundError:
+                return True  # emptied and deleted by git since
 
     try:
         # The common dir, where all but the lane's `.git` lies, and the lane worktree, where
