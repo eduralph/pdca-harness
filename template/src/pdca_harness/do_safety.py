@@ -33,6 +33,7 @@ reaches the callers that stayed there.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -1707,12 +1708,20 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool, when: 
                     # Linux: ext4, for one, gives the inode of a directory git deletes to the one
                     # it makes next, which would then pass for it. An open one's goes to none, so
                     # each is held open. With no descriptor left, or elsewhere, its identity
-                    # alone has to tell them apart.
+                    # alone has to tell them apart. So too once they go past half of what this
+                    # process may open: the builder's launch and the check after it need some,
+                    # and so do other lanes. A new descriptor has the lowest free number, so
+                    # that number counts what all of them have open.
+                    import resource  # POSIX only, as `O_PATH` is
+
+                    most = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
                     try:
                         for p in (common, wts, *listed, *([lane_wt] if lane_wt else ())):
                             held = kept.enter_context(_open_dir(Path(p)))
                             if held.fd is not None:
                                 dirs[held.path] = held.now
+                                if most != resource.RLIM_INFINITY and held.fd > most // 2:
+                                    raise OSError(errno.EMFILE, "too few descriptors left")
                     except OSError:
                         kept.close()
                 # `worktrees/` is recorded only if it is there: one made since is new (`_moved`).
