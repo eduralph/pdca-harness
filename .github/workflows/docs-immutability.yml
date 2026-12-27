@@ -139,7 +139,7 @@ jobs:
                 ;;
               docs/design/specs/*)
                 # An index page under specs/ (`type: index` in its frontmatter, such as
-                # the spec index) is not a spec and carries no status: ADR-0004 keeps
+                # the spec index) is not a spec and carries no status: ADR-0018 keeps
                 # index edits allowed. The type is read from the base, so a pull request
                 # cannot exempt a spec by relabelling it, and a path rule is avoided,
                 # because in a case pattern `*` also matches `/`.

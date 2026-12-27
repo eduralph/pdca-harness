@@ -18,12 +18,12 @@ tags:
 ## N.1 Subsection
 
 Descriptive prose. Keep every claim grounded in the current design; mark anything
-unsettled as **[OPEN]**. Reference decisions by number (e.g. ADR-0008) for the
+unsettled as **[OPEN]**. Reference decisions by number (e.g. ADR-0003) for the
 *why* rather than restating it here.
 
 ## N.2 Subsection
 
 …
 
-<!-- Diagrams as code: keep Mermaid/D2 source under architecture/diagrams/ and
-     reference it; never paste binary image exports. -->
+<!-- Diagrams as code: Mermaid source in the Markdown itself; never paste binary
+     image exports. -->
