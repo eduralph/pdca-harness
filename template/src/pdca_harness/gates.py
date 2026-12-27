@@ -93,7 +93,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, do_safety, lane, merged, progress, rubric, signoff, state, worktree
+from . import (brief, do_safety, lane, merged, progress, rubric, signoff, state, unfinished,
+               worktree)
 from .config import Config
 
 # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
@@ -236,9 +237,14 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
     (:class:`_Watch`); and a run during which an owned entry was planted, changed or removed
     records nothing: what was planted is taken out, what changed is put back, one line names
     it, and :class:`GateRunRefused` is raised. A run that raises otherwise is cleaned up the
-    same way before its exception goes on."""
+    same way before its exception goes on. A bundle whose earlier rows were not judged is refused
+    first, with nothing run or written, while it reads otherwise than before them (#1294)."""
     settled = _settled_ids(cfg)
+    _refuse_held(d, unfinished.stop_line(d))
     _refuse_leftovers(d)   # before anything is written or removed (#909)
+    # What this writes before the rows; the record of an unfinished run stays until the watch's
+    # own takes its place (#1294).
+    _refuse_held(d, unfinished.settle(d, only=(SETTLE_PATCH, SETTLE_MARKER)))
     if not (d / GATES_JSON).exists() and not (d / "SUMMARY.md").exists():
         with contextlib.suppress(OSError):
             (d / SETTLE_PATCH).unlink(missing_ok=True)
@@ -266,6 +272,7 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
         record = {**old, "patch_sha256": digest if _attests(d, seen, digest) else None}
         # A settled row's result here postdates the round's review, as a spliced one's does.
         rows = [{**r, "settled": True} if r.get("rule_id") in settled else r for r in rows]
+    _refuse_held(d, unfinished.settle(d))   # still there when no row was run (#1294)
     return _finalize(rows, name=d.name, write_to=d, settle=record or None)
 
 
@@ -318,9 +325,10 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
     ``target`` no longer applies is dropped. ``gate-logs/`` is kept, the spliced rows' logs are
     written into it once they are done, and spliced rows carry ``settled: true``. Returns the
     record as written, or as found when nothing was spliced; None when it cannot be read.
-    Raises :class:`GateRunRefused` when the bundle cannot be listed, written to or read before
-    the first row, or what a row changed cannot all be taken out and put back, so
-    ``driver.settle`` neither assembles SUMMARY nor removes its marker."""
+    Raises :class:`GateRunRefused` when the bundle is held by the record of an unfinished run
+    (#1294), when it cannot be listed, written to or read before the first row, or when what a
+    row changed cannot all be taken out and put back, so ``driver.settle`` neither assembles
+    SUMMARY nor removes its marker."""
     rec = _gates_record(d)
     if not isinstance(rec, dict) or not isinstance(rec.get("rows"), list):
         return None
@@ -393,6 +401,7 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
               "round ran — its results are discarded and the rows stay pending",
               file=sys.stderr, flush=True)
         return rec
+    _refuse_held(d, unfinished.settle(d))   # still there when no row was run (#1294)
     _write_logs(d / GATE_LOGS_DIR, logs)   # before the splice copies each row (key order)
     configured: list[dict] = []
     for i, r in enumerate(rows):
@@ -907,6 +916,9 @@ def _attests(d: Path, seen: tuple, digest: object) -> bool:
 #   to its owner for the clean-up and its mode set back (`leaves._opened_to_owner`); one moved
 #   or swapped away is cleaned through nothing. A run that raises otherwise (a Ctrl-C, a row
 #   that raises) is cleaned up the same way before its exception goes on;
+# * from the first row's command until that comparison is over, a record on disk says it is owed
+#   (:mod:`unfinished`, #1294), so a driver killed in between leaves the bundle held if a row
+#   changed it. It goes once the bundle reads as recorded again, and stays when it does not;
 # * only then does the driver write ``gate-logs/`` (:func:`_write_logs`) and the record.
 #
 # An unowned name (`bases.txt`, a gate's scratch file) is no state and is left alone, bar a
@@ -932,6 +944,13 @@ def _refusal(d: Path, reason: str) -> GateRunRefused:
     line = f"gates: {d.name} — gate run refused: {reason}"
     print(line, file=sys.stderr, flush=True)
     return GateRunRefused(line)
+
+
+def _refuse_held(d: Path, stop: str) -> None:
+    """Refuse the gate run for ``stop``, what :mod:`unfinished` says of an unfinished run on
+    bundle ``d`` (#1294); nothing when it says nothing."""
+    if stop:
+        raise _refusal(d, stop)
 
 
 def _state_of(d: Path) -> str:
@@ -1181,13 +1200,15 @@ class _Watch:
         self.held: dict[str, tuple[int, bytes]] = {}   # each input there then, whole
         self.before: dict[str, tuple] = {}             # every other owned entry's fingerprint
         self.hold: do_safety._Hold | None = None       # their launch bytes, capped
+        self.window: unfinished.Window | None = None   # on disk: this comparison is owed (#1294)
         self.state0 = ""
 
     def arm(self) -> None:
         """Survey and hold the bundle, right before the first row's command. Raises
         :class:`GateRunRefused` — no row runs — when the bundle cannot be listed or written to,
         or an owned entry or input in it read: a change a row made there could be neither seen
-        nor undone."""
+        nor undone; or when what it holds cannot be recorded on disk (:mod:`unfinished`), the
+        last thing done here."""
         d = self.d
         how = "no row was run and nothing was recorded"
         try:
@@ -1218,7 +1239,13 @@ class _Watch:
                 except OSError:
                     unreadable.append(rel)
         before = {n: do_safety._fingerprint(d / n) for n in names if n not in held}
-        unreadable += do_safety._unreadable(before, [])
+        # An input that is no regular file is held by nothing, but the record on disk tells what
+        # it is, so that has to be read (#1294). Of a directory it tells only that it is one: the
+        # survey sees no more of it either, and a row may write in it, as a test runner does.
+        rest = {rel: unfinished.DIRECTORY if base[rel][0] == stat.S_IFDIR else
+                do_safety._fingerprint(d / rel) for rel in inputs
+                if rel not in held and rel not in before and base.get(rel) is not None}
+        unreadable += do_safety._unreadable(before | rest, [])
         if unreadable:
             raise _refusal(d, f"cannot read {json.dumps(sorted(set(unreadable)))} in the "
                               "bundle, so a change a row made to it could be neither seen nor "
@@ -1236,6 +1263,13 @@ class _Watch:
         self.names, self.inputs, self.base = names, inputs, base
         self.held, self.before, self.hold = held, before, hold
         self.state0 = _state_of(d)
+        absent = {rel: (("", "gone"),) for rel in inputs if base.get(rel) is None}
+        whole = {rel: (("", "file", len(data), hashlib.sha256(data).hexdigest(), mode),)
+                 for rel, (mode, data) in held.items()}
+        try:
+            self.window = unfinished.open_window(d, absent | rest | before | whole)
+        except unfinished.Unrecorded as exc:
+            raise _refusal(d, f"{how}: {exc}.") from None
         self.armed = True
 
     def _differs(self) -> bool:
@@ -1252,20 +1286,36 @@ class _Watch:
 
     def close(self) -> None:
         """The final comparison, once the last row is done and before the driver writes
-        anything; the watch is over after it."""
-        if self.armed and self._differs():
+        anything; the watch is over after it, and its record gone (#1294). Raises
+        :class:`GateRunRefused` when that stays: it shows what the survey does not (a directory
+        over a test path swapped for a link to a copy, or a change to what a link that stood in
+        the bundle leads to), or it cannot be removed, and what the driver wrote next would later
+        read as a row's."""
+        if not self.armed:
+            return
+        if self._differs():
             raise _Touched(None)
         self.armed = False
+        stays = self._judged()
+        if stays:
+            raise _refusal(self.d, "the rows are done, but the record that they ran stays, so "
+                                   f"nothing was recorded.{stays}")
+
+    def _judged(self, *, moved: bool = False) -> str:
+        """The comparison is over: the record goes, or stays and holds the bundle when that is
+        not as the first row found it (:meth:`unfinished.Window.close`), and when it was
+        ``moved``. What the line is to say of that; the same each time it is asked."""
+        return "" if self.window is None else self.window.close(keep=moved)
 
     def refused(self, rule_id: str | None) -> tuple[GateRunRefused, bool]:
         """Clean up a run a row touched, print the one line, and return the error to raise and
-        whether everything is back (:attr:`_Cleaned.whole`). An interrupt that landed inside a
-        put-back goes on once the line is out."""
+        whether everything is back (:attr:`_Cleaned.whole`) and the run's record gone. An
+        interrupt that landed inside a put-back goes on once the line is out."""
         found = self._clean()
         exc = _refusal(self.d, self._line(found, rule_id, None))
         if found.stopped is not None:
             raise found.stopped
-        return exc, found.whole
+        return exc, found.whole and not self._judged()
 
     def abort(self, failed: BaseException) -> None:
         """A run that raised (``failed``: a Ctrl-C, a row that raised) is cleaned up the same
@@ -1276,6 +1326,10 @@ class _Watch:
         try:
             if not self._differs():
                 self.armed = False
+                stays = self._judged()
+                if stays:
+                    _refusal(self.d, f"it was stopped ({type(failed).__name__}), and the record "
+                                     f"that rows ran stays.{stays}")
                 return
             found = self._clean()
             _refusal(self.d, self._line(found, None, failed))
@@ -1292,6 +1346,7 @@ class _Watch:
         self.armed = False
         d = self.d
         if _root_node(d)[:5] != self.base["."][:5]:
+            self._judged(moved=True)
             return _Cleaned(moved=True)
         sealed = not _writable(d)
         unlisted: Exception | None = None
@@ -1301,8 +1356,11 @@ class _Watch:
             unlisted = exc
         shut = sealed or unlisted is not None
         from . import leaves   # lazy: leaves imports gates
-        with leaves._opened_to_owner(d) if shut else contextlib.nullcontext() as was:
-            found = self._undo()
+        try:
+            with leaves._opened_to_owner(d) if shut else contextlib.nullcontext() as was:
+                found = self._undo()
+        finally:
+            self._judged()   # as a later command finds the bundle, its mode set back
         opened = was is not None
         return found._replace(
             sealed=sealed, unlisted=unlisted, opened=opened,
@@ -1376,6 +1434,7 @@ class _Watch:
         ``json.dumps``, so no name can split it; the state read, not assumed; the next step
         the true one."""
         d = self.d
+        now = _state_of(d)
         said: list[str] = []
         if found.moved:
             said.append(f"the bundle at {json.dumps(str(d))} is no longer the directory that "
@@ -1416,7 +1475,8 @@ class _Watch:
         if found.lost:
             said.append(f"{json.dumps(found.lost)}, there when the first row started, changed "
                         "or went while the rows ran and could NOT be put back: put those right "
-                        "by hand now — the next Check gates them as they are")
+                        "by hand now" + ("" if now == state.HELD else
+                                         " — the next Check gates them as they are"))
         for name, aside in found.stranded.items():
             said.append(f"to put {json.dumps(name)} back, the rows' version of it was moved to "
                         f"{json.dumps(aside)} in the bundle and could not be moved back: it is "
@@ -1433,7 +1493,6 @@ class _Watch:
         else:
             head = (f"a gate command changed owned bundle entries, seen once row "
                     f"{json.dumps(rule_id)} had run, so no row after it was run")
-        now = _state_of(d)
         if self.settled:
             kept = (f"the settled round's results are discarded and nothing was spliced into "
                     f"{GATES_JSON}: its rows stay {PENDING}, so accept stays refused")
@@ -1458,7 +1517,7 @@ class _Watch:
                      "runs, so it writes outside the bundle or under a name no beat owns, then "
                      f"re-run {again}.")
         return (f"{head}: {'; '.join(said)}. None of it is evidence: {kept}, and the bundle "
-                f"reads {now}.{distrust}{rerun}")
+                f"reads {now}.{distrust}{rerun}{self._judged()}")
 
 
 def _write_logs(log_dir: Path, logs: list) -> None:

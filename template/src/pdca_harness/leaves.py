@@ -72,6 +72,7 @@ from . import lane
 from . import progress
 from . import sources
 from . import state
+from . import unfinished
 from . import worktree
 from .config import Config, LeafConfig, check_leaf_concurrency_value, memory_max_value
 # Do's input safety (the bundle hold, copy-in, the bundle audit and planted-file scrub, and
@@ -1860,6 +1861,8 @@ def ensure_notes(cfg: Config, d: Path) -> None:
 # Leaf 0 — Plan (planner, interactive): human feeds documents → writes brief.md.
 # ----------------------------------------------------------------------------
 def do_plan(d: Path, cfg: Config, csv: str | None = None) -> None:
+    if not unfinished.may_write(d, "leaves"):   # nor make the bundle (#1294)
+        return
     d.mkdir(parents=True, exist_ok=True)
     sources.seed(cfg, d)  # seed notes.json + sources/ from the configured providers (#65/#102)
     # The seed above can be what FIRST writes notes.json — including a tracker item
@@ -2657,8 +2660,11 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
     :class:`DoRefused`, whether it exited 0 or failed: the advisory contract covers the
     sizer's own failure, not that. So does a previous verdict that cannot be removed before
     launch, or a bundle that cannot be listed, written to or read then: neither the sizer
-    nor the builder is started.
+    nor the builder is started. Behind those refusals the record of an unfinished gate run is
+    removed (#1294), so what the sizer and then the Do write is not compared with it; when that
+    cannot be done, ``unfinished.Unsettled`` stops both as well.
     """
+    unfinished.before_write(d, only=(SIZING_FILE,))
     try:
         (d / SIZING_FILE).unlink(missing_ok=True)
     except OSError as exc:  # left in place, it could be read as this pass's own verdict
@@ -2668,6 +2674,7 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
                          f"builder was started. Remove it from {json.dumps(str(d))} by hand, "
                          "then re-run.") from exc
     launch = _sizer_hold(d, label)
+    unfinished.before_write(d)
     try:
         _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label)
     except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat…
@@ -3087,6 +3094,7 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
 def _stub_sizer(d: Path) -> dict | None:
     """Offline placeholder: a deterministic `ok` verdict so the suite stays green with no
     model, and so `combine()` is exercised on the stub path exactly as on the real one."""
+    unfinished.before_write(d)   # as before a real pass (#1294)
     verdict = {"band": "ok", "independent_outcomes": [], "proposed_seams": [],
                "confidence": "low", "stub": True}
     (d / SIZING_FILE).write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
@@ -3351,6 +3359,9 @@ def do_build(d: Path, cfg: Config) -> None:
         # its hooks from running, an instance config that could never be seeded, or a host
         # where its sandbox cannot start (#950's probe) — before the lane lock and any git.
         _builder_sandbox_hold(d, cfg, builder)
+    # Behind those refusals and before this Do's first write (#1294): the record of an
+    # unfinished gate run would take what the driver and the builder write for a row's.
+    unfinished.before_write(d)
     # Clear a stale tail from a prior attempt before EITHER backend runs — an iterate-do
     # archives it with its attempt, but a rebuild that didn't archive (a resumed run, a
     # backend switched to stub) would otherwise leave a log at the top level that describes

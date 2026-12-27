@@ -69,7 +69,7 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
-from . import signoff, size_signal
+from . import signoff, size_signal, unfinished
 from .assemble import FINDING_LABELS, HUMAN, IMPL, NeedsHumanItem, hidden_deferrals
 from .leaves import SIGNOFF_DECISION
 
@@ -477,11 +477,15 @@ def write_decision(d: Path, items: list[NeedsHumanItem]) -> None:
     Guarded: refuses to write anything for an ineligible item set, so no caller can turn
     this into an auto-accept. The ledger is written FIRST: if it cannot be read,
     :class:`DeferredLedgerUnreadable` propagates before any budget is spent or any decision
-    exists, so no round can archive a SUMMARY whose HUMAN findings were not recorded.
+    exists, so no round can archive a SUMMARY whose HUMAN findings were not recorded. So does
+    ``unfinished.Unsettled``, asked next: the record of an unfinished gate run stands in the way
+    of all three writes (#1294).
     """
     if not eligible(items):
         raise ValueError("auto-iterate: refusing to decide on a finding set with no "
                          "implementation work, or one the size backstop has stopped")
+    deferred(d)   # raises on a ledger that cannot be read, before the record is asked about
+    unfinished.before_write(d)
     defer(d, items)
     attempt = bump(d)
     (d / SIGNOFF_DECISION).write_text(
