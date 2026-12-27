@@ -9,16 +9,25 @@ tags:
 ---
 # 0021. Bug-track jobs run in containers on one disposable runner per batch; the driver runs in an operator's container and holds no leaf credential
 
+## Where this stands
+
+Nothing of this is built: no runner, no driver container and none of the credentials of
+section 4 exist. It waits with ADR-0020 (#850, milestone 0.70). Draft proposals 0005 and
+0006 propose to replace sections 2 to 4; see the open items at the end.
+
 ## Context
 
 The bug track (ADR-0020) runs leaves on issues anyone can file. Reproduce writes a test
 shaped by a stranger's report, the builder runs `Bash` against the target project, and the
 C4 gate executes both. Architecture §8.10 treats a leaf as able to leave any file in any
-state, and the claude builder is not confined to its worktree today (#710). Three weaknesses
-of the current cycle matter here and exist independently of the track: the publisher is a
-model leaf holding the operator's repository credentials (#853); the state machine reads
-evidence from files a leaf or a build script can write (#854); the reviewer re-executes
-bundle code on the host inside a sandbox that confines writes, not reads (#855).
+state. When this ADR was written (2026-10-31) the claude builder was not confined to its
+worktree (#710), and three weaknesses of the cycle existed independently of the track: the
+publisher was a model leaf holding the operator's repository credentials (#853); the state
+machine read evidence from files a leaf or a build script could write (#854); the reviewer
+re-executed bundle code on the host inside a sandbox that confined writes, not reads
+(#855). 0.60 and 0.61 closed the common cases of each on the operator's host (§8.10); what
+is left of them is #929, #1287, #982 and #551. Those fixes confine a leaf on a machine
+that still holds the operator's logins. The track needs a place that does not.
 
 A place to run the track's jobs needs:
 
@@ -123,7 +132,7 @@ VM when, and only when, the poll found work; a quiet day creates nothing.
   with URLs the driver signs per job.
 - Result bundles are plain tar archives with a fixed member list; the driver extracts them
   with `tarfile`'s data filter, rejects any member outside the list, and never decompresses
-  a format outside the standard library (ADR-0008).
+  a format outside the standard library (ADR-0024).
 
 ### 4. The driver container
 
@@ -154,7 +163,7 @@ operator runs it is the operator's.
   that ADR-0010 will decide. This ADR requires of that seam: a job is created from
   recorded inputs and a job kind; its result is a bundle of named members collected by
   hash; budgets and token rows are recorded per job; a backend talks to its provider through
-  the provider's CLI or plain HTTPS, never a cloud SDK (ADR-0008). **[OPEN]** the seam's
+  the provider's CLI or plain HTTPS, never a cloud SDK (ADR-0024). **[OPEN]** the seam's
   exact contract is ADR-0010's to decide; this ADR does not fix it.
 - **Other backends.** Any host that runs containers from a queue satisfies the seam: a
   self-hosted server, OVHcloud, STACKIT. The decision for one of them is a new ADR.
@@ -177,8 +186,9 @@ A hostile issue that steers a leaf reaches a container that holds no repository 
 can reach at most the model endpoint, and is gone with its batch. At worst it hands the
 driver a diff and a test, whose red and green are established on a container the stranger's
 code never touched, and which a human then judges in a bundle pull request (ADR-0020 §7).
-For the bug track this removes the practical effect of #710, #853, #854 and #855; the gaps
-remain for ordinary cycles and are tracked there.
+For the bug track this removes the practical effect of #710, #853, #854 and #855 by where
+the jobs run. For ordinary cycles the four have since been closed in the driver, and what
+is left of them is tracked in #929, #1287, #982 and #551.
 
 A batch that reproduces and fixes several bugs costs one VM for the hours it needs;
 provisioning happens once a day at most, and a quiet day costs nothing.
@@ -202,3 +212,12 @@ Left open:
 - **[OPEN]** The runner seam's contract (section 5, ADR-0010).
 - **[OPEN]** Whether reproduction for aarch64-only reports runs on a separate backend (an
   Arm machine or an Arm VM), or such reports always need a maintainer's go.
+- **[OPEN]** Which credential opens the bundle pull request. Section 4 gives that to the
+  deploy key, but a deploy key authenticates git over SSH and cannot call the forge's API,
+  which opening a pull request needs. Proposal 0006 (draft) replaces the deploy key with an
+  App installation token.
+- **[OPEN]** Proposal 0005 (draft) would replace sections 2 and 3 with one disposable VM per
+  job on a dedicated host and drops the batch-wide taint rule; the options table above
+  rejects one virtual machine per job. Proposal 0006 (draft) would replace section 4's
+  credentials. Both are settled here, or by an ADR that supersedes this one, before it is
+  accepted; proposal 0003 plans its phases on this ADR as written.

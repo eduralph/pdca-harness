@@ -9,6 +9,14 @@ tags:
 ---
 # 0025. An outcome a sign-off session leaves in §9 is never believed; only `signoff.record`, after C6, changes a bundle's state
 
+## Where this stands
+
+In force since 2026-12-24 (#710). The driver reads §9 of each bundle before a sign-off
+session, single-issue or batch, and puts it back when the session ends
+(`flow._signoff_before`, `flow._put_back_signoff` in `template/src/pdca_harness/flow.py`).
+`template/tests/test_signoff_session_outcome.py` holds the cases. What is still open is
+listed under Consequences.
+
 ## Context
 
 ADR-0004 makes `signoff.record` the one writer of `SUMMARY.md` §9, behind the C6 accept-guard,

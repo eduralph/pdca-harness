@@ -11,14 +11,22 @@ tags:
 # NNNN. Short title of the decision
 
 <!-- ADRs are Nygard-style and append-only once Accepted: never edit an accepted
-     record — supersede it with a new ADR that references it. Number the file
+     record — supersede it with a new ADR that names it (`supersedes: NNNN`); the old
+     file then gets the supersession stamp and nothing else (ADR-0019). Number the file
      NNNN-short-title.md with the next free number, and add a row to ../adr/README.md. -->
+
+## Where this stands
+
+While the ADR is Proposed: what of it is already in force (enforced by code or CI, or the
+plan of record of an accepted proposal), since when and where, and what is not built yet.
+"Nothing of this is built" is a valid answer. Bring the section up to date in the pull
+request that accepts the ADR.
 
 ## Context
 
 The forces at play: the problem, the constraints, and what makes this a genuine
 decision rather than an obvious one. State the situation neutrally — what is true
-regardless of the choice. Reference related decisions by number (e.g. ADR-0015)
+regardless of the choice. Reference related decisions by number (e.g. ADR-0003)
 in prose, not as links.
 
 ## Decision
