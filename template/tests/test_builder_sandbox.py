@@ -193,7 +193,10 @@ class _Case(unittest.TestCase):
         sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
         sp.run(["git", "clone", "-q", str(origin), str(self.primary)], check=True,
                capture_output=True)
-        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T")):
+        # No background maintenance: a git whose default strategy prunes worktrees after a fetch
+        # deletes a plain file a cell puts in `worktrees/`, at a moment of its own.
+        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
+                     ("config", "maintenance.auto", "false")):
             self._git(*args)
         (self.primary / "f").write_text("base\n", encoding="utf-8")
         self._git("add", "-A")
@@ -1658,6 +1661,35 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
         self.assertIn("could not finish checking", err)
         self.assertIn("PermissionError(13", err)  # that error, and no other
 
+    def test_a_worktrees_dir_not_to_be_told_from_another_at_the_end_refuses_copy_in(
+            self) -> None:
+        # Once its entries are read, whether it is still the one that stands there is asked last.
+        # One that is gone by then is git's own doing; one that cannot be looked at is not.
+        self.cfg.worktree = False
+        self._other_lane()
+        wts, real = self.common / "worktrees", os.lstat
+        for error, refused in ((PermissionError(13, "Permission denied"), True),
+                               (FileNotFoundError(2, "No such file or directory"), False)):
+            with self.subTest(error=error):
+                self.d = self._bundle()
+                ran, hit = [], []
+
+                def failing(path, *a, **kw):
+                    if ran and (os.fspath(path) == str(wts)
+                                or (os.fspath(path) == wts.name and kw.get("dir_fd"))):
+                        hit.append(path)
+                        raise error
+                    return real(path, *a, **kw)
+
+                with mock.patch.object(os, "lstat", side_effect=failing):
+                    if refused:
+                        err = self._copy_in_refused(ran.append)
+                        self.assertIn("could not finish checking", err)
+                        self.assertIn("PermissionError(13", err)
+                    else:
+                        self._launched(_Fake(act=ran.append))
+                self.assertTrue(hit)  # the fixture holds the fault
+
     def _added_where_none_was_recorded(self, lane: bool, bad: bool, tree: Path, act) -> None:
         """A Do with ``act()``, then a `git worktree add` of ``tree``, while its builder runs; the
         launch record holds no directory where its git dir is made. It is accepted or, with
@@ -1764,6 +1796,47 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
                 self.assertEqual(held_open(), 0, err)
                 if hasattr(os, "O_PATH"):  # the fixture holds the case: they were open
                     self.assertEqual(found, during, err)
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "no directory is held open here")
+    def test_directories_held_open_leave_descriptors_for_the_builder_and_the_check(
+            self) -> None:
+        # Every one could be opened, with a single descriptor to spare: too few to start a
+        # program or to finish the check, so they are let go before the builder starts.
+        import resource
+        for i in range(12):
+            self._other_lane(f"other-{i}")
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        wts = self.common / "worktrees"
+
+        def one_to_spare() -> None:  # beside the common dir, `worktrees/`, each in it, the lane
+            fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(len(os.listdir(wts)) + 4)]
+            for fd in fds:
+                os.close(fd)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (max(fds) + 1, limits[1]))
+
+        ran: list[str] = []
+        with self._while_recorded("_worktree_entries", one_to_spare):
+            self._launched(_Fake(act=lambda rec: ran.append(self._git("rev-parse", "HEAD"))))
+        self.assertEqual(len(ran), 1)
+        self.assertLess(resource.getrlimit(resource.RLIMIT_NOFILE)[0], limits[0])
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "no directory is held open here")
+    def test_another_worktrees_git_dir_not_held_open_is_not_written_into(self) -> None:
+        # With no descriptor left to hold it open, one its owner made anew may have its inode, so
+        # what the old one read as is not written there: it is named.
+        def none_left() -> None:
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        for lane in (False, True):
+            with self.subTest(lane=lane):
+                self.cfg.worktree = lane
+                self.d = self._bundle()
+                entry = self._another()[1]
+                with self._while_recorded("_open_dir", none_left, before=True):
+                    self._judged(
+                        lambda: (entry / "commondir").write_bytes(b"/elsewhere/.git\n"),
+                        entry, entry / "commondir")
 
     def _removed_while_recorded(self, tree: Path, *, listed: bool = True):
         """``tree``'s owner runs `git worktree remove` between the launch record's listing of
