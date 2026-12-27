@@ -269,10 +269,13 @@ def held(cfg: Config, d: Path) -> bool:
     (:data:`_PEEK_RETRIES`) rather than mistake a peek for a hold.
 
     Fails closed the OPPOSITE way from ``take``: a claim file this cannot even open or lock
-    reads as NOT held. ``held`` only ever WORDS a report (``cli._split``'s closing line,
+    reads as NOT held. ``held`` WORDS a report (``cli._split``'s closing line,
     #566); an environment that cannot record claims at all must not make that wording claim
     a hold that was never really taken — the honest answer there is "no live run is known to
-    hold it", which is what printing today's unconditional line already says.
+    hold it", which is what printing today's unconditional line already says. It also tells a
+    CSV batch which leftover gate-run records to leave to the run that drives the bundle
+    (``flow.flow_batch``, #1294); where no live run is known to, the batch settles the record
+    itself, as any other. Neither use lets a run drive a bundle.
     """
     path = _claim_file(cfg, d)
     try:

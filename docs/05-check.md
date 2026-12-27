@@ -651,28 +651,129 @@ the gate run is held to the rule the sizer is held to (#918):
   holds it: the watch takes every change to an owned entry for a row's, and
   would take out or put back what a live `flow` writes there.
 
+Where the driver cannot finish this itself, what the rows left stays in the
+bundle, but no later command takes it for evidence: the bundle is
+[held](#an-unfinished-gate-run-holds-the-bundle) until a human has looked. That
+covers
+
+1. the driver dying before its clean-up (SIGKILL, OOM, SIGTERM, SIGHUP, a closed
+   terminal, a lane worker thread whose process exits), as no signal handler is
+   installed. Unlike the launch refusal above, this also covers a bundle that
+   already has a record (a killed `pdca gates` re-run at CHECKED or awaiting
+   sign-off), and a leftover file of the kind an iterate keeps;
+2. a changed entry the hold caps leave unheld (not a Do or Plan file): named and
+   refused, but left changed;
+3. a row that swaps the bundle for a link, or for a directory that holds anything
+   else: refused and named, with nothing cleaned up through that path. If no
+   bundle is left at the path, there is nothing to hold;
+4. a row that puts a link, or a file, where the directory of a test file is or
+   could be made (`tests/`): refused and named, with nothing put back through it.
+   The test file may read as before, but behind a link it lies outside the bundle,
+   where anything can change it. The same goes for a test path that is itself a
+   directory;
+5. a row that changes the file a link in the bundle leads to, where the test file or
+   `notes.json` is a link, say: refused and named once the rows are done, and left
+   changed, since that file lies outside the bundle;
+6. a put-back the host refuses even with the bundle opened to its owner (a bundle
+   another user owns, an immutable file): named, with the state the bundle reads.
+
 What this rule does not close is stated here, not built:
 
-1. The driver dying before its clean-up (SIGKILL, OOM, SIGTERM, SIGHUP, a closed
-   terminal, a lane worker thread whose process exits): no signal handler is
-   installed. The launch refusal catches every state-advancing leftover at the
-   next fresh Check.
-2. A background process a row leaves running that writes after the last
-   comparison.
-3. A row writing outside the bundle, another bundle included
+1. A process a row started that writes after the driver's last comparison
+   (#1289). A driver that lives ends what is left of a row's processes when the
+   row ends, so only one that moved to a session of its own gets away. A driver
+   that is killed (SIGKILL, OOM) ends nothing: any plain row runs on. What it
+   writes is seen until a re-run has made its own comparison, and not after
+   that. So make sure the old process has ended
+   [before you re-run](#an-unfinished-gate-run-holds-the-bundle).
+2. A row writing outside the bundle, another bundle included
    (`$PDCA_BUNDLE/../<id>/…`): that needs gate confinement.
-4. A changed entry the hold caps leave unheld (not a Do or Plan file): named and
-   refused, but left changed.
-5. A row that moves the bundle away or swaps it for a link: refused and named,
-   with nothing cleaned up through that path; the launch refusal catches a
-   leftover at the next fresh Check.
-6. A put-back the host refuses even with the bundle opened to its owner (a
-   bundle another user owns, an immutable file): named, with the state the
-   bundle reads.
-7. A leftover from a dead run in a bundle that already has a record (a killed
-   `pdca gates` re-run at CHECKED or awaiting sign-off), and a leftover file of
-   the kind an iterate keeps, which the launch refusal cannot tell from a
-   legitimate one.
+3. A row that looks for the record of its own gate run and rewrites or removes
+   it: rows run as the driver's own user. A driver that lives writes it again if
+   it has to hold the bundle, or says that it could not; one that was killed
+   cannot.
+
+#### An unfinished gate run holds the bundle
+
+So that a driver that dies while rows run leaves more than the files themselves,
+it writes a small record just before the first row starts, in a settled round too
+(issue #1294, ADR-0026): what kind of entry each watched file is, a digest of its
+content, and what on the way to it is no directory. Of a test path that is a
+directory it notes only that it is one, as the driver's own comparison sees no more
+of it either: a test runner may write in it. The record lies in
+`<bundle root>/.unfinished-beats/`, outside every bundle, and is gitignored. If it
+cannot be written, no row is started. Once the comparison is done and the bundle
+reads as recorded again, the record is removed. Otherwise it stays, and the next
+command compares the bundle with it:
+
+- **Nothing differs.** The bundle reads as its files say, and a re-run resumes
+  it, as after any crash. The record stays while no command writes to the bundle:
+  one that refuses, fails or finds nothing to do leaves it, and it still shows
+  what an old row writes next. The first command that goes on to write removes
+  the record, right before that write; a new gate run puts its own in its place.
+  The Plan session of `pdca flow --from-csv` picks its bundles itself, so the
+  records of all it may write go before it starts, bar those of finished bundles
+  and of bundles another live run drives. If one of them cannot be removed, none
+  is: one line names each that is in the way, no session is started, and the
+  command exits 1. `--from-briefs` does the same before it makes the first bundle.
+- **Something differs.** The bundle reads `HELD`. `pdca status` shows that, and
+  `pdca run`, `gates`, `signoff` and `flow` run, publish and change nothing in
+  it. Each prints one line that names every file that differs, the record and the
+  two ways out, and says to make sure first that the old row has ended. A record
+  that cannot be read, or a bundle that cannot be compared with it, holds the
+  bundle too.
+
+**After a killed driver, first make sure that the row it had started has ended.**
+It is not killed with the driver, and can still write to the bundle. Look for its
+command in the process list (`ps -ef`), and stop it or let it finish before you
+re-run or release the bundle. Once a re-run has made its own comparison, nothing
+sees what the old row still writes (#1289).
+
+Release a held bundle in one of two ways, then re-run:
+
+- **Put each file the line names right**: take out what appeared, restore what
+  changed or went. Files are compared by kind and content, so a restored copy
+  counts as equal whatever its time stamps or mode. If the line says that a file
+  changed with a directory above it, which is a link now, or that a test path is no
+  directory now, put the directory back.
+- **Delete the record** the line names. That accepts the bundle as it now stands,
+  so look at each file first.
+
+**An edit of your own counts as a change too.** The record shows what differs, not
+who changed it. While it is there, a box you tick in `SUMMARY.md` holds the bundle,
+and so does a `brief.md` you revise before its Do. So when `pdca signoff --accept`,
+`pdca run` or `pdca flow` leaves you open §6 rows and such a record is there, it
+names that file too. Once the old row has ended, delete the file first, and tick
+after that. No command tells you so before you revise a `brief.md`: if a gate run
+was killed on a bundle that had no Do yet, look in `.unfinished-beats/` first. If
+you have already made the edit and nothing else changed, deleting the record is the
+way out: putting the file back would undo your edit.
+
+If the driver judged the rows' work and found nothing wrong, and only the record
+could not be removed (its directory is not writable, say), nothing goes on from
+there either, and the line says so: delete the file it names by hand.
+
+The record belongs to one host, as a drive claim does: a clone has none. It is
+found by the bundle's path under the bundle root, so renaming the instance
+directory, or mounting it elsewhere, releases nothing. A live run's bundle reads
+as usual from another shell: the run holds a lock that the OS drops when it dies.
+Commands that remove or rewrite a leftover record take turns by a lock of their own,
+which holds nothing; one that has waited five seconds for its turn stops and says so.
+The empty `.lock` and `.settling` files beside a record are never deleted. A held
+bundle you move away by hand, to `completed/` too, leaves its record behind and is
+released, as by deleting the record.
+
+Not covered yet: a driver killed while a builder, a sizer or a sign-off session
+runs (#1295, #1296), and these commands, which neither name the record nor remove
+it (#1297):
+
+- those for a bundle that was accepted, such as `publish` and `cleanup`;
+- `pdca split`: it splits a held bundle all the same, and what it writes beside a
+  record that held nothing until then holds the parent;
+- `pdca init-issue`: a bundle it makes where one with such a record stood is held.
+
+If the line for the held bundle then names only what one of the last two wrote, make
+sure that the old row has ended, and delete the record.
 
 #### Settled rows
 
@@ -1657,6 +1758,10 @@ COMPLETE. The guard reads the §6 the driver assembled, the last
 `## 6. NEEDS-HUMAN` heading in the file: a reviewer that quotes a §6 block in
 its report puts that quote in §5, above the real one, and a box ticked in the
 quote doesn't count.
+
+If the refusal also names the record of an unfinished gate run, delete that file
+before you tick anything. With it there, your tick
+[holds the bundle](#an-unfinished-gate-run-holds-the-bundle).
 
 **What the sign-off session leaves in §9 is never believed** (ADR-0025, issue
 #710). The session needs `Edit`, `Write` and `Bash` on the bundle to tick §6

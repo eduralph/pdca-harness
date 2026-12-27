@@ -41,15 +41,26 @@ bundle in these ways, each asking here once:
   :func:`scheduled_deps`), and a split's lineage child it holds is not followed
   (``flow._child``).
 
-The record lives exactly as long as the run (:func:`scoped`, around ``flow.flow_ids`` and
-``flow.flow_batch``), in a context variable: only code running in that run's context
+The run's record lives exactly as long as the run (:func:`scoped`, around ``flow.flow_ids``
+and ``flow.flow_batch``), in a context variable: only code running in that run's context
 reaches it — its lanes run under a copy of that context — and nothing of it is kept on
-``Config``, in the environment or on disk. A later command reads a held bundle as its files
-then stand. Outside a run every function here answers "not held" and records nothing.
+``Config``, in the environment or on disk. A later command reads a bundle this run held as
+its files then stand.
+
+One hold outlives the run, and every command asks for it, in a run or outside one (#1294):
+gate rows ran on the bundle, the driver did not get to judge what they left, or could not undo
+all of it, and the bundle has not read as before those rows since. That is on disk, beside the
+bundle (:mod:`unfinished`), and :func:`held` answers from it too (:data:`UNFINISHED`). It holds
+that bundle only, and nothing is held with it. The rest of this module speaks of the run alone:
+:func:`unheld` and :func:`holding` do not see that hold, and :func:`scheduled_conflicts` and
+:func:`scheduled_deps` have the brief of such a bundle read as it stands. A bundle the run
+holds itself is held for the run's own cause. Outside a run every function here but
+:func:`held` answers "not held" and records nothing.
 
 Asking whether a bundle is held (:func:`held`, :func:`holding`, :func:`scheduled_conflicts`,
-:func:`scheduled_deps`) has no side effect: the lines are printed when a hold begins, never
-from a query. A question this record cannot answer answers "held", and nothing here raises.
+:func:`scheduled_deps`) has no side effect: the lines are printed when a hold begins, or by the
+command a record on disk stops, never from a query. A question that cannot be answered answers
+"held", and nothing here raises.
 """
 
 from __future__ import annotations
@@ -63,6 +74,8 @@ import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, MutableSequence
 from pathlib import Path
 
+from . import unfinished
+
 #: The ``holds`` value of a bundle held because a Do of the run could not check the bundle
 #: root after its builder stopped: every bundle under the root but that Do's own is named.
 NOT_CHECKED = "not checked"
@@ -75,6 +88,9 @@ HELD_WITH = "held with "
 #: sign-off session, nor move the file aside (#710, ``flow._put_back_signoff``): on disk it may
 #: read an outcome no ``signoff.record`` wrote.
 UNRESTORED = "§9 not put back"
+#: The ``holds`` value of a bundle its record on disk holds (#1294, :mod:`unfinished`): gate
+#: rows that ran on it were not judged, or not all they left could be undone.
+UNFINISHED = "a gate run on it was left unfinished"
 #: What :func:`held` answers for a bundle the run stopped but does not hold: its own Do named
 #: another bundle, or the root, and was refused. Never a ``holds`` value.
 STOPPED = "stopped: its own Do named another bundle, or the bundle root"
@@ -130,7 +146,7 @@ def _keys(dep: str) -> tuple[str, ...]:
 def is_cause(why: object) -> bool:
     """Whether ``why``, a ``holds`` value, is one this module gives: the bundle's files were
     no evidence for the run that held it, so nothing reads them to report it."""
-    return isinstance(why, str) and (why in (NOT_CHECKED, UNRESTORED)
+    return isinstance(why, str) and (why in (NOT_CHECKED, UNRESTORED, UNFINISHED)
                                      or why.startswith((NAMED_BY, HELD_WITH)))
 
 
@@ -518,11 +534,14 @@ def _stop_line(key: str, said: Collection[str], root: str) -> str:
 # -- the module's face: each answers for the run of the calling context ----------------------
 
 def held(d: object) -> str | None:
-    """Why the current run reaches bundle ``d`` no more — it holds it, or stopped it — or
-    None (no run, or neither). No side effect, never raises: what cannot be answered
-    answers held."""
+    """Why nothing may be read from bundle ``d``: the current run holds it, or stopped it, or
+    its record on disk holds it, in a run or outside one (:data:`UNFINISHED`, #1294); else
+    None. No side effect, never raises: what cannot be answered answers held."""
     run = _RUN.get()
-    return None if run is None else run.cause(d)
+    why = None if run is None else run.cause(d)
+    if why is None and unfinished.found(d) is not None:
+        why = UNFINISHED
+    return why
 
 
 def unheld(paths: Iterable[Path]) -> list[Path]:
