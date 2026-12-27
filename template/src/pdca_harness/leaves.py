@@ -84,21 +84,22 @@ from .do_safety import (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, DO_OUTPUT_ENV, DO_OUT
                         DoRefused, _Audit, _COMMONDIR, _CONFIG_HEADER, _CONFIG_KEY, _CONFIG_PLAIN,
                         _CONFIG_READ_MAX, _CONFIG_TRUE, _COPY_IN_PREFIX, _CopiedIn, _GIT_LINKED,
                         _GIT_LINK_FILES, _GIT_MOVED, _GitLinks, _HOLD_FILE_MAX, _HOLD_TOTAL_MAX,
-                        _HeldNode, _Hold, _LINK_READ_MAX, _PAST_PLAN, _PUT_BACK_PREFIX,
+                        _HeldNode, _Hold, _LINK_READ_MAX, _OpenDir, _PAST_PLAN, _PUT_BACK_PREFIX,
                         _REMOVING_PREFIX, _SANDBOX_FAMILIES, _SPARSE_KEYS, _Seed, _WRAPPER_WRITES,
                         _after_builder_line, _audit_bundle, _audit_known, _audit_or_known,
                         _audited, _backlink, _bring_in, _builder_left, _bundle_listing,
                         _clean_after_builder, _commondir_ok, _config_lines, _content, _copy_in,
                         _copy_in_left_unsafe, _delete_aside, _dest_refusal, _dir_id,
-                        _do_owned_names, _entry_nodes, _fenced, _fingerprint, _git_hold_before_do,
-                        _git_links, _git_redirects, _git_symlinks, _gitdir_change, _give_mode,
-                        _in_place_target, _inert, _inside, _is_link, _is_snapshot, _lane_expected,
-                        _lane_git, _left_to_do, _link_state, _lmode, _lstat_id, _make_parents,
-                        _mine, _moved, _moves_work_tree, _name_moved, _new_copy, _new_output_dir,
-                        _not_git_line, _odd_past_plan, _output_base, _output_entries, _plain,
-                        _plantable, _planted_line, _put_back, _put_back_entry, _put_back_file,
-                        _put_back_said, _put_back_tree, _read_entries, _read_held, _read_max,
-                        _refuse, _refuse_unreadable, _same, _scan_git, _scrub_planted, _settings,
+                        _do_owned_names, _entry_nodes, _entry_symlinks, _fenced, _fingerprint,
+                        _git_hold_before_do, _git_links, _git_redirects, _git_symlinks,
+                        _gitdir_change, _give_mode, _in_place_target, _inert, _inside, _is_link,
+                        _is_snapshot, _lane_expected, _lane_git, _left_to_do, _link_state, _lmode,
+                        _lstat_id, _make_parents, _mine, _moved, _moves_work_tree, _name_moved,
+                        _new_copy, _new_output_dir, _not_git_line, _odd_past_plan, _open_dir,
+                        _output_base, _output_entries, _plain, _plantable, _planted_line,
+                        _put_back, _put_back_entry, _put_back_file, _put_back_in, _put_back_said,
+                        _put_back_tree, _read_entries, _read_held, _read_max, _refuse,
+                        _refuse_unreadable, _same, _scan_git, _scrub_planted, _settings,
                         _static_common, _steps, _swap_in, _take_hold, _undo_copy_in, _unlistable,
                         _unreadable, _walk, _worktree_entries)
 # The reviewer/advisory/plan-advisory leaves' confinement is a module of its own (#1196).
@@ -3369,8 +3370,8 @@ def do_build(d: Path, cfg: Config) -> None:
     # those failures with NO bundle-local trace at all — worse than before, since the stale
     # log was already cleared above — so a post-mortem was back to terminal scrollback for the
     # one failure mode most likely to hit a whole wave (#286 review).
-    # What the command path got to, for the report: `owned`, `staging` (#976); and for the
-    # lane's put-back, `base`, `launch`, `spawned` (#1052).
+    # What the command path got to, for the report: `owned`, `staging` (#976); for the lane's
+    # put-back, `base`, `launch`, `spawned` (#1052); and `links`, to be let go of (#1129).
     run: dict = {}
     try:
         # The lane lock (#296 review) spans ensure + the whole builder invocation, so an
@@ -5349,7 +5350,7 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     :func:`_lane_head_kept` — after :func:`_git_redirects`, whatever that found and put
     back, so a branch the builder pointed the lane's HEAD at is taken off however else it
     tampered there. ``settle``: False between two attempts of one Do, when a retry may still
-    be spawned in the lane, so its launch record stays (#1052). Neither goes through a
+    be spawned in the lane, so its launch record stays (#1052). Neither writes or runs git in a
     directory that no longer stands as it did at launch (:func:`_moved`, #1089); a path both
     name is returned once. Then, for a Do whose builder ran unconfined, ``watch``, its launch
     record of the bundle root (:func:`_sibling_record`): the bundles outside this Do's that
@@ -5573,6 +5574,10 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
                 _settle_launch(run["launch"])
             _put_back_branch(d, lane_wt, held, was=run.get("base"))
         raise
+    finally:
+        # The directories the git record holds open for the checks after the builder (#1129).
+        if run.get("links") is not None:
+            run["links"].kept.close()
 
 
 def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, target: Path,
@@ -5580,8 +5585,8 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     """:func:`_do_build_command` from the lane's reset on: isolation, the builder's launch and
     what follows once it stops. ``run`` also receives the ``base`` a reused lane's HEAD was
     detached at (``worktree.ensure``), ``launch``, the lane whose launch this Do recorded
-    (``worktree.record_launch``), and ``spawned``, how many builder processes have started
-    (#1052)."""
+    (``worktree.record_launch``), ``links``, what :func:`_git_links` recorded, and ``spawned``,
+    how many builder processes have started (#1052)."""
     # Isolate Do in a per-cycle worktree off the base (issue #94) so the host's
     # primary checkout is never mutated. None ⇒ no worktree; a real checkout whose base ref
     # won't resolve RAISES (#235).
@@ -5646,7 +5651,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # What tells git where the edited tree's repository is (#1029), recorded after the last
         # git the driver runs before launch; checked once the builder stops. It may refuse, so
         # it comes before the driver's own Do-time writes into the bundle.
-        links = _git_links(d, wt, target)
+        links = run["links"] = _git_links(d, wt, target)
         # Where and how the builder runs (#1054): a claude builder's cwd is seeded here, from
         # what was just recorded, or Do is refused before an attempt is counted.
         launch = _builder_launch(d, cfg, builder, profile, out, edit_root, links, env)
