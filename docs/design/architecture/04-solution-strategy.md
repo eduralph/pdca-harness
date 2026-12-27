@@ -47,4 +47,6 @@ The target is the six-layer architecture of
 effects, roles, policies and orchestration, with typed outcomes. It is reached by a strangler
 migration (ADR-0016); [§9](09-build-order-and-roadmap.md) holds the order. None of its six
 steps has opened yet: 0.60 fixed behaviour inside today's module shapes, which is why
-`leaves.py`, `flow.py` and `integrate.py` grew ([§5](05-building-block-view.md)).
+`leaves.py`, `flow.py` and `integrate.py` grew. 0.61 moved the safety and confinement code
+out of `leaves.py` into modules of their own (#1059), still along today's shapes
+([§5](05-building-block-view.md)).

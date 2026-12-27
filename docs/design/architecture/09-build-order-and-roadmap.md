@@ -8,7 +8,7 @@ tags:
 # 9. Build order and roadmap
 
 > Living document. What is built next and in what order, read from the GitHub milestones as
-> of 2026-12-11. [Proposal 0002](../proposals/accepted/0002-target-architecture.md) holds the
+> of 2026-12-26. [Proposal 0002](../proposals/accepted/0002-target-architecture.md) holds the
 > target architecture and the detail of each migration step. Open questions are marked
 > **[OPEN]** inline.
 
@@ -22,14 +22,14 @@ Work runs on two tracks, and the roadmap is the order of the first one.
   sits in a milestone, opens with its ADR and is done when its exit gate is met.
 
 The plan of 2026-10-15 opened one migration step with each of 0.61, 0.62, 0.64, 0.67 and
-0.70. That is no longer the plan. 0.61 is now security and evidence provenance, the work the
-#977 chain of 0.60 began, and on 2026-12-08 steps 1 and 2 moved to 0.70, the design release
-([§9.4](#94-the-migration)).
+0.70. On 2026-12-08, when 0.61 became security and evidence provenance, steps 1 and 2 moved
+to 0.70. On 2026-12-17 they came back to 0.61, and step 4 moved from 0.70 to 0.67, so every
+step again sits at or after the steps it needs ([§9.4](#94-the-migration)).
 
 ## 9.2 Where 0.60 stands
 
-`v0.60.0-rc1` is tagged on `release/0.60`. Milestone 0.60.0 now holds only what blocks the
-final tag; `main` has moved on to 0.61. What 0.60 changed:
+`v0.60.0` was tagged on 2026-12-13 and milestone 0.60.0 is closed. `release/0.60` carries
+its patch releases; `main` is on 0.61. What 0.60 changed:
 
 - **Stack mode.** The cluster proposal 0002 listed (#625–#630, #653, #654, #671–#673,
   #693–#695) is closed, except #627 and #628, which moved to 0.63 and 0.62. The invariants
@@ -42,39 +42,47 @@ final tag; `main` has moved on to 0.61. What 0.60 changed:
   documentation itself.
 
 It opened no migration step. One clause of step 5's exit gate is met all the same: `pdca
-flow` exits non-zero when it held a bundle. `leaves.py` is at 11,470 lines against step 3's
-exit gate of 800, and `flow.py` at 5,382.
+flow` exits non-zero when it held a bundle.
+
+0.61 is half done (33 issues closed, 33 open). Closed so far: a sign-off session's §9 is
+never believed (#710, ADR-0025); a builder's or a gate row's write into the bundle is
+refused (#854, through #976 and #909); the publisher works without the forge and git logins
+and publish refuses a checkout its session changed (#853, #933); the STOP guard reads shell
+lines with a parser and holds `gh` to an allow-list (#957, #898); a codex Check leaf
+is kept from credentials (#981); prior art is settled at Plan (#575); and the safety and
+confinement code left `leaves.py` (#1059). `leaves.py` is at 8,254 lines against step 3's
+exit gate of 800, and `flow.py` at 5,601.
 
 ## 9.3 The milestones
 
 ```mermaid
 flowchart LR
-    M60["0.60<br/>release blockers"]
-    M61["0.61<br/>security and<br/>evidence provenance"]
+    M60["0.60<br/>shipped"]
+    M61["0.61<br/>security and<br/>evidence provenance,<br/>steps 1 and 2"]
     M61x["0.61.1 – 0.61.6<br/>wyrd upstreaming,<br/>follow-ups"]
     M62["0.62<br/>orchestration"]
     M63["0.63<br/>run robustness,<br/>setup, guards"]
-    MUX["0.64 – 0.66<br/>the human side"]
-    M67["0.67<br/>flow intake<br/>and scope"]
+    MUX["0.64 – 0.66<br/>the human side,<br/>step 3"]
+    M67["0.67<br/>flow intake<br/>and scope,<br/>steps 4 and 5"]
     M68["0.68<br/>publish targets,<br/>multi-repo"]
-    M70["0.70<br/>design release<br/>and migration"]
+    M70["0.70<br/>design release,<br/>step 6"]
     M60 --> M61 --> M61x --> M62 --> M63 --> MUX --> M67 --> M68 --> M70
 ```
 
 | Milestone | Theme | What it delivers | Why it is where it is |
 |---|---|---|---|
-| 0.60 | Release blockers | The fixes the candidate needs, tagged as further candidates, then the final tag | Closes the release |
-| 0.61 | Security and evidence provenance | Provenance for bundle evidence (#854); the publisher loses its remaining credentials; codex and other non-claude Check leaves are confined (#981, #982); the prior-art check moves from Check to Plan (#575); the sign-off model cannot write §9 (#710) | Quality goal 1; risks R1, R10, R11 |
+| 0.60 | Shipped | `v0.60.0`; bug fixes for it ship from `release/0.60` as patch tags | Closed |
+| 0.61 | Security and evidence provenance | Provenance for bundle evidence (#854, closed; what a killed driver or a late write leaves behind is #1287); the publisher loses its remaining credentials (#929); codex and other non-claude Check leaves are confined (#981, #982); the prior-art check moves from Check to Plan (#575); the sign-off model cannot write §9 (#710); `leaves.py` is split (#1059); migration steps 1 and 2 (#712, #711) | Quality goal 1; risks R1, R10, R11; the migration starts here |
 | 0.61.1 | Upstream what wyrd-pdca proved | Settled-round gates, the round delta for gate rows, concurrent Check leaves, leaf prompts in configurable files, logic-based size advice | Risk R9 |
 | 0.61.2 – 0.61.6 | Follow-ups | Lane, worktree and family follow-ups; put-back and advisory-leaf hygiene; integrate-refresh follow-ups; §6/§9 record correctness (#607, #606); hand-off, Act frontier and archive hygiene | Each follows a 0.60 fix |
 | 0.62 | Orchestration | The base policy for a moving `main` (#1049, ADR-0023: pin per bundle, catch up at publish and fold); merge-mode remark rounds (#547); flow, merge and integrate bugs | Risks R12, R13 |
 | 0.63 | Run robustness, setup and guards | Recovery after a crash, a kill or an out-of-memory (#509, #510); enforced drive claims and instance roots; reaping of leftover worktrees, refs and processes; `doctor` validating the whole instance; `driver_guard` (#471) | Quality goal 3; risk R7 |
-| 0.64 | Reach the human remotely | Progress, blocked-on-you and abort notifications over Remote Control | Quality goal 4 |
+| 0.64 | Reach the human remotely | Progress, blocked-on-you and abort notifications over Remote Control; migration step 3 (#716) | Quality goal 4 |
 | 0.65 | Sign-off UX | A briefing card, framed §6 questions, closed answer spaces, the publisher continuing in the sign-off session | Quality goal 4 |
 | 0.66 | Planner and interview UX | The planner interviews the human; `/interview` and `/abandon`; Do and Check timers | Quality goal 4 |
-| 0.67 | Flow intake and scope | Caps on Plan-side intake, `flow --only` for a named chain, a tolerance band for the size backstop; batch selection and consolidation as Plan leaves (#698) | Risk R6 |
+| 0.67 | Flow intake and scope | Caps on Plan-side intake, `flow --only` for a named chain, a tolerance band for the size backstop; batch selection and consolidation as Plan leaves (#698); migration steps 4 and 5 (#713, #714) | Risk R6 |
 | 0.68 | Publish targets and multi-repo | Target checks before the checkout is touched, repo aliases, a configurable PR branch base, per-target trailer and rubric | Quality goal 5 |
-| 0.70 | Design release | A shared role-prompt structure and output style, Act guidance and metrics (#718); the interactive-leaf sandbox (#551); the bundle-format spec (#712), the LeafRunner seam (#711), splitting `leaves.py` (#1059), steps 4 and 6 | The migration lands here |
+| 0.70 | Design release | A shared role-prompt structure and output style, Act guidance and metrics (#718); the interactive-leaf sandbox (#551); migration step 6 (#715); the proposed work of [§9.6](#96-later) that has an issue | The migration ends here |
 
 ## 9.4 The migration
 
@@ -98,36 +106,40 @@ flowchart LR
 
 | Step | Issue | Milestone | ADR | Exit gate |
 |---|---|---|---|---|
-| 1 Records + renderer (bundle-format spec first) | #712 | 0.70 | 0009 | No `_section_span`, `_OUTCOME_RE`, `_needs_human_rows` or `_FIELD_RE` call in the accept path. |
-| 2 LeafRunner seam (budgets, token ledger) | #711 | 0.70 | 0010 | `leaves.py` has no direct `subprocess` use; every attempt has a token row. |
-| 3 Role extraction | #716 | 0.64 **[OPEN]** | 0011 | `leaves.py` under 800 lines; reviewer verdicts arrive as schema-validated JSON. |
-| 4 Pure machine | #713 | 0.70 | 0012 | `flow.flow` deleted; `_drive_and_act` under 120 lines. |
-| 5 Policies + outcomes | #714 | 0.67 **[OPEN]** | 0013, 0014 | wyrd's local patches expressible as `pdca_ext/` policies; `pdca flow` exits non-zero on a held or failed bundle. |
+| 1 Records + renderer (bundle-format spec first) | #712 | 0.61 | 0009 | No `_section_span`, `_OUTCOME_RE`, `_needs_human_rows` or `_FIELD_RE` call in the accept path. |
+| 2 LeafRunner seam (budgets, token ledger) | #711 | 0.61 | 0010 | `leaves.py` has no direct `subprocess` use; every attempt has a token row. |
+| 3 Role extraction | #716 | 0.64 | 0011 | `leaves.py` under 800 lines; reviewer verdicts arrive as schema-validated JSON. |
+| 4 Pure machine | #713 | 0.67 | 0012 | `flow.flow` deleted; `_drive_and_act` under 120 lines. |
+| 5 Policies + outcomes | #714 | 0.67 | 0013, 0014 | wyrd's local patches expressible as `pdca_ext/` policies; `pdca flow` exits non-zero on a held or failed bundle. |
 | 6 Orchestration strategies | #715 | 0.70 | 0015 | Every open stack-mode issue closed by an invariant or reproduced by a generated case. |
 
-No step has opened; ADRs 0009–0015 are still planned.
+No step has opened; ADRs 0009–0015 are still planned. Steps 1 and 2 are on the current
+milestone, and neither has its ADR yet, nor step 1 its bundle-format spec.
 
-**[OPEN]** Steps 3 and 5 still carry their milestones of 2026-10-15. Step 3 needs step 2,
-and step 5 needs steps 1 and 4, all of which are now on 0.70, so neither can open where its
-issue sits. #716 and #714 need a milestone at or after 0.70; which one is not decided.
-ADR-0016 still names the October milestones; the strangler decision in it stands.
+Every step's milestone is at or after those of the steps it needs. Step 3 (0.64) follows
+step 2 (0.61). Steps 4 and 5 share 0.67, where step 4 lands first. Step 6 (0.70) follows
+step 5. ADR-0016 still names the October milestones; of those, step 1's (0.62) and step 4's
+(0.70) no longer hold. The strangler decision in it stands.
 
 Proposal 0002 tied each milestone to a step and said what that asked of the milestone's
-work. Two of those still hold at their new places, and two no longer can:
+work. Three of those hold, and one is open:
 
 - Each stack-mode fix writes its invariant down; they are the input to step 6
   ([§8.8](08-crosscutting-concepts.md#88-waves-lanes-and-integration-lines), and 0.62 adds
   to them).
 - Crash-resume and signal deaths (#509, #510, now 0.63) are the first cut of the typed
   outcomes of step 5.
-- **[OPEN]** The interactive-leaf work of 0.64–0.66 was to follow step 3, as changes to a
-  role's folder. It now comes first, as edits to `leaves.py` that step 3 extracts later.
+- The interactive-leaf work of 0.65 and 0.66 follows step 3 (0.64), as changes to a role's
+  folder.
 - **[OPEN]** The caps and size-signal tuning of 0.67 were to be `Policy` instances. The
-  protocol is step 5, which no longer precedes them.
+  protocol is step 5, which is on the same milestone, after step 4. Nothing records whether
+  it lands before them.
 
 ## 9.5 Where to start contributing
 
-- The 0.61 issues, starting with #710 (sign-off can write §9) and #854 (evidence provenance).
+- The open 0.61 issues, starting with #1287 (evidence a killed driver or a late write leaves
+  behind), #982 (non-claude Check leaves run unconfined) and #929 (the publisher's remaining
+  secrets).
 - The follow-ups in 0.61.2 – 0.61.6: each names the 0.60 fix it follows.
 - #717 (compute or drop `Confidence`) is self-contained.
 - Read ADR-0003 to ADR-0006 before touching the accept path, and
@@ -139,7 +151,10 @@ work. Two of those still hold at their new places, and two no longer can:
 - A "lite" profile (brief, gates, red/green, one cross-vendor review, draft PR) for small
   projects — proposal 0001, improvement 9; not needed yet.
 - Eval-gated prompt changes — improvement 7; waits for the token ledger of step 2.
-- The bug track (ADR-0020, ADR-0021, spec bug-record/v1) and flight claims across hosts
-  (ADR-0022), all proposed and on no milestone yet.
-- Disposable job VMs and a least-privilege identity per agent (proposals 0005 and 0006,
-  drafts).
+- The bug track (ADR-0020, ADR-0021, spec bug-record/v1; #850) and flight claims across
+  hosts (ADR-0022, #963): proposed, and parked on 0.70.
+- The Act architecture review (proposal 0004, #904) and per-role OS users for the loop
+  (proposal 0008, #1198, with the loop-host baseline it needs, #965): drafts, parked on
+  0.70.
+- Disposable job VMs, a least-privilege agent identity, and the harness as an
+  installable package (proposals 0005, 0006, 0009 and 0010): drafts, on no milestone.

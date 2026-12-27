@@ -10,7 +10,7 @@ tags:
 > Living document. Combines arc42 sections 10 (quality scenarios), 11 (risks and technical
 > debt) and 12 (glossary), plus the testing strategy (section 13). Figures marked "review" are
 > from [proposal 0001](../proposals/accepted/0001-approach-review-2026-10.md) (2026-10-15);
-> the others are from `main` @ `ff0cedb` (2026-12-11). Open questions are marked **[OPEN]**
+> the others are from `main` @ `02a45db` (2026-12-25). Open questions are marked **[OPEN]**
 > inline.
 
 ## 10. Quality scenarios
@@ -30,17 +30,21 @@ tags:
 | Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A sandboxed command of a claude or codex Check leaf cannot read the forge, SSH, cloud or registry logins its policy names; a leaf the policy cannot be put on does not run (#935, #936, #981). **[OPEN]** gemini Check leaves (#982). |
 | Q12 | Integrity of the accept | The maintainer merges one PR of a stacked batch | For a bundle on a base of its own, only that PR's own work and the work it declares lands on the base (#727). A PR at a seam carries the run's whole line and is merged after the PRs under it. |
 
+Q7 and Q10 name a strategy, not a goal: failing closed ([§4.2](04-solution-strategy.md#42-key-strategies))
+serves goal 1, so that nothing unfinished or unjudged reads as done. **[OPEN]** Goal 5,
+adaptability, has no scenario yet.
+
 ## 11. Risks and technical debt
 
 | # | Risk or debt | Evidence | Addressed by |
 |---|---|---|---|
 | R1 | Accept-path holes on the interactive path | Closed: a §9 the sign-off session edits is put back (ADR-0025), and `doctor` and §6 check the vendor rule (#710). The third hole of the review, an unconfined claude builder, closed in 0.60 (#1054) | #710 (0.61) |
-| R2 | Check produces ritual | `Confidence: medium` hardcoded (`assemble.py:622`); ~30% of 1,263 §6 rows can never be cleared by a leaf (review) | #717, step 1 (#712) |
-| R3 | No cost or time bound on leaves | `_invoke` passes no timeout (`leaves.py:899`); a memory bound exists (#420) but no token record anywhere | step 2 (#711) |
-| R4 | Scope and weight | 43,718 driver lines, up from 28,046 at the review; `leaves.py` 11,470; `integrate.py` 3,408; cyclic imports; two drivers | steps 2–4, #1059 |
+| R2 | Check produces ritual | `Confidence: medium` hardcoded (`assemble.py:708`); ~30% of 1,263 §6 rows can never be cleared by a leaf (review) | #717, step 1 (#712) |
+| R3 | No cost or time bound on leaves | `_invoke` passes no timeout (`leaves.py:1023`); a memory bound exists (#420) but no token record anywhere | step 2 (#711) |
+| R4 | Scope and weight | 49,128 driver lines, up from 28,046 at the review; `leaves.py` 8,254, with another 4,193 in the three modules #1059 split out of it; `flow.py` 5,601; `integrate.py` 3,371; cyclic imports; two drivers | steps 2–4; #1219, #1220, #1221 |
 | R5 | State lives in model-authored Markdown | Every accept-path reader parses prose; #527/#606/#634/#642 recur | step 1 (#712), #607 |
 | R6 | Size is the dominant cost and its controls are soft | Patches over 250 KB take a median of 8.5 rounds; a split child outgrew its parent (review) | step 5 (#714) |
-| R7 | Contain-and-degrade hides failures | `flow._isolate` (`flow.py:54`) still swallows an exception into a log line; holds are named and exit 3 since 0.60, but outcomes are not typed | step 5 (#714) |
+| R7 | Contain-and-degrade hides failures | `flow._isolate` (`flow.py:55`) still swallows an exception into a log line; holds are named and exit 3 since 0.60, but outcomes are not typed | step 5 (#714) |
 | R8 | Narrow calibration base | Sizing weights from 86 bundles of one Rust project (review) | autobook and nl-shell data |
 | R9 | Instance patches drift from upstream | wyrd carries ~2,300 lines of local `src/` patches (review) | 0.61.1 upstreams the proven ones; step 5 `pdca_ext/` (#714) |
 | R10 | Confinement differs per vendor | The harness confines a claude builder and a claude Check leaf itself; a codex Check leaf runs in the vendor's sandbox under the harness's policy, tried before each spawn; a codex builder and gemini rest on the vendor's sandbox; interactive leaves have none | #982 (0.61), #551 (0.70) |
@@ -83,7 +87,7 @@ tags:
 ## 13. Testing strategy
 
 - **Offline first.** Every leaf has a stub, so the whole state machine runs without a model;
-  about 3,900 offline tests cover it.
+  about 4,400 offline tests cover it.
 - **Red before green.** A fix ships with a test that fails without it (ADR-0006); the same rule
   applies to harness changes made through pdca-pdca.
 - **Real git, stubbed `gh`.** Integration-line, per-bundle base, carry and merge behaviour is

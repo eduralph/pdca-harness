@@ -7,8 +7,8 @@ tags:
 ---
 # 1. Introduction and goals
 
-> Living document. What pdca-harness is and why, as of `main` @ `ff0cedb` (2026-12-11), the
-> code of `v0.60.0-rc1`. Open questions are marked **[OPEN]** inline.
+> Living document. What pdca-harness is and why, as of `main` @ `02a45db` (2026-12-25), after
+> `v0.60.0` and on the way to 0.61. Open questions are marked **[OPEN]** inline.
 
 ## 1.1 What this is
 

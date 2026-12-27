@@ -52,8 +52,10 @@ upstreams the ones proven there since its v0.59.0 render, and step 5 adds `pdca_
 | Stack mode on real GitHub | `python3 tools/live/stack_mode_live.py …` | By hand, on the private sandbox repository; never in CI |
 
 `main` and the release branches require `require-linked-issue`, `docs-check`, `dco` and
-`docs-immutability` (`.github/required-checks.txt`). Scorecard and Dependabot run beside
-them, and new issues are triaged automatically (ADR-0017, proposed).
+`docs-immutability` (`.github/required-checks.txt`). `render-check` runs on every pull
+request and on every push to those branches, but is not in that list, so a red root suite
+does not block a merge by itself. Scorecard and Dependabot run beside them, and new issues
+are triaged automatically (ADR-0017, proposed).
 
 ## 7.3 Development environment
 
