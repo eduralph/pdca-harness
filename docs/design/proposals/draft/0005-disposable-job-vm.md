@@ -20,8 +20,8 @@ tags:
 
 ADR-0021 (Proposed) decides where the bug track's jobs run: containers on one spot VM per
 batch in Google Cloud, with the driver in an operator's container. Its reasons are sound,
-but its answer is a provider. For most instances (autobook, depotbuch, the ofxstatement
-plugins, stemma, nl-shell) a Google Cloud project is not a given: it is an account, a bill
+but its answer is a provider. For most instances (autobook, nl-shell and other small
+instances) a Google Cloud project is not a given: it is an account, a bill
 and a sovereignty compromise that the instance's own work does not need. ADR-0021 already
 calls its backend replaceable ("any host that runs containers from a queue") and names a
 self-hosted server as deferred, not rejected.
@@ -123,7 +123,8 @@ Every backend meets these requirements; a backend that cannot meet one is not a 
 8. **A dedicated job host.** No machine that serves personal use is a job host or runs the
    driver: no personal logins, sessions or keys on it (ADR-0021's first rejection,
    unchanged). The job host runs job VMs, the egress proxy and the job agent that creates
-   VMs and moves disks, and nothing a job controls.
+   VMs and moves disks, and nothing a job controls. Where that software lives and how it
+   ships is open question 17.
 
 ### 2. What carries over from ADR-0021, and what changes
 
@@ -138,13 +139,14 @@ Carried over:
   nothing between batches.
 - **Containers per job** inside the VM (§2): pinned images, read-only root, no
   capabilities, seccomp, user namespaces, cgroup limits; dependencies from a read-only
-  cache disk a trusted job builds from the target's `main`.
+  cache disk a trusted job builds from the target's `main`. A test tier that needs root on
+  its kernel has no place in this yet (open question 18).
 - **The driver's credentials** (§4), with the App key held by a minter under its own
   identity rather than by the driver, as proposal 0006 (draft,
   [#961](https://github.com/eduralph/pdca-harness/pull/961)) decides in its decision Q4.
 - **The runner seam** (§5): the backend is reached through the `LeafRunner` seam that
   ADR-0010 is to decide, and talks to its provider through a CLI or plain HTTPS, never a
-  cloud SDK (ADR-0008).
+  cloud SDK (ADR-0024).
 
 Changed:
 
@@ -158,6 +160,7 @@ Changed:
   partial diff and `track:needs-plan`, §6), and any other anomaly (a seccomp kill, a
   refused connection, a VM that failed to launch) fails the job as an infrastructure
   failure, which ADR-0020 §12 retries in a later batch without counting it as an attempt.
+  Whether an anomaly the input can cause should be retried at all is open question 15.
 - **A stop before the limit.** So that a job cut off by its limit still leaves its partial
   output (the Fix diff above), the job agent signals the VM a grace period before the job
   limit (5 minutes by default); the job's supervisor then stops the leaf and writes what it
@@ -228,7 +231,8 @@ How those properties are established and verified in a cloud project (the templa
 instance configuration, project-wide metadata, per-batch storage access, the IAM bindings
 an identity holds) is designed and reviewed when this backend is built, not in this
 proposal (open question 11). Until then `doctor` refuses a configuration that names the
-cloud backend, so no batch runs on an unverified cloud host.
+cloud backend, so no batch runs on an unverified cloud host. What that means for a pilot on
+a heavy target is open question 14.
 
 ### 5. Choosing a backend
 
@@ -298,7 +302,8 @@ network at all.
    backend is a job host running one VM per job (local first, cloud second), not one
    runner VM per batch; job kinds run in produce and verify VMs with the disk channel of
    section 1; anomalies follow section 2 and the batch-wide taint rule is removed. Phase 1
-   does not start until that update is merged.
+   does not start until that update is merged. This design reaches further than phase 1
+   (open question 13).
 3. **An ADR records the decision** and supersedes ADR-0021 by ADR-0019's procedure, or
    ADR-0021 is revised in place while it is still Proposed (open question 8).
 4. **Architecture §8.10** (`docs/design/architecture/08-crosscutting-concepts.md`, the
@@ -322,14 +327,16 @@ Accepted residuals:
 - **The model credential inside a produce VM**, until the proxy or a gateway holds it
   (open question 6).
 - **Exfiltration through the allowed model endpoints**: a job can send what it sees (public
-  code and public issues) to an allowed endpoint. Nothing non-public is in a job VM.
+  code and public issues) to an allowed endpoint. Nothing non-public is in a job VM, a
+  premise nothing checks yet (open question 16).
 - **A hostile test decides its own result.** A verify job executes the recorded test,
   which the adversary may have shaped; the test can choose its exit code and output, and
   behave differently on the fixed tree, and with root in its verify VM it can also report
   a run that did not happen. Neither reaches beyond that bug's own verdict: the verify VM
   protects the driver and every other job, not the meaning of a test the adversary wrote.
   ADR-0020's red-before / green-after rule and the maintainer's review of the test and
-  the diff in the bundle pull request (ADR-0020 §7) are the bound, as before.
+  the diff in the bundle pull request (ADR-0020 §7) are the bound, as before. How this
+  sits with ADR-0021's "evidence that the job cannot forge" is open question 12.
 
 ## Backward compatibility
 
@@ -340,8 +347,8 @@ enable it choose a job host in `pdca.toml`; the Google Cloud infrastructure unde
 
 ## Open questions
 
-1. **Which dedicated machine is the local job host?** The Framework Desktop (x86_64,
-   128 GB) qualifies only if nobody uses it personally. The alternatives are a new
+1. **Which dedicated machine is the local job host?** A machine the maintainer already
+   owns qualifies only if nobody uses it personally. The alternatives are a new
    machine, or a rented dedicated server. The answer also sets how many jobs run at once.
 2. **libvirt/QEMU or Firecracker** for job VMs? Firecracker boots faster and has a smaller
    device model with no GPU or USB passthrough to misconfigure; libvirt is more familiar
@@ -364,7 +371,7 @@ enable it choose a job host in `pdca.toml`; the Google Cloud infrastructure unde
    place; superseding it keeps its reasoning on record, revising keeps one document.
 9. **Which job host does wyrd use?** A cloud job host as ADR-0021 planned, or a local or
    rented host large enough for its builds and seed sweeps.
-10. **Which instance pilots it?** A small one (nl-shell, depotbuch) proves the boundary
+10. **Which instance pilots it?** A small one (nl-shell, for example) proves the boundary
     cheaply; wyrd proves the size.
 11. **Verifying a cloud job host.** How the cloud backend proves section 1 before a batch:
     comparing the created instance with a recorded configuration (normalized, since the
@@ -373,3 +380,50 @@ enable it choose a job host in `pdca.toml`; the Google Cloud infrastructure unde
     URLs), and IAM bindings held on individual resources, which project and bucket
     policies do not show. This is designed with the cloud backend, and its review is part
     of that work.
+12. **[OPEN] Evidence a job cannot forge.** ADR-0021 asks for "evidence that the job cannot
+    forge", and ADR-0020 has every verdict computed where no stranger's code ran. With root
+    in the verify VM assumed, Security impact concedes that a verify job can report a run
+    that did not happen; the builder's diff runs there as well as the test, so a green leg
+    can be forged for that bug. What remains is the bound to one bug and the maintainer's
+    review in the bundle pull request. Either the ADR that records this decision restates
+    ADR-0020's claims and proposal 0003's phase 2 criteria in those terms, or a verify
+    result needs a witness outside its VM.
+13. **[OPEN] What else this changes.** Graduation step 2 rewrites phase 1 of proposal 0003
+    only. This design also changes phase 0 there (the `doctor` inequality of item 4 gains
+    the collect margin, and the driver image of item 8 depends on open question 4) and
+    phase 2 (where publish runs, and with which credential). ADR-0020 and the
+    `bug-record/v1` spec refer to ADR-0021's runner by section: the drain window, where a
+    verdict is computed, the MAC key that must not reach a runner. Which of these are
+    revised with this proposal, and which by the ADR that records it?
+14. **[OPEN] The pilot and the cloud backend.** Proposal 0003 pilots the track on wyrd.
+    This proposal names wyrd as the heavy target the cloud job host is for, `doctor`
+    refuses the cloud backend until question 11 is answered, and no graduation step covers
+    a cloud job host. Either the pilot moves to a small instance (question 10), or wyrd
+    gets a local or rented host large enough (question 9), or the cloud verification is
+    designed before the pilot.
+15. **[OPEN] Anomalies as infrastructure failures.** Section 2 turns a seccomp kill and a
+    refused connection into infrastructure failures, which ADR-0020 §12 retries in up to
+    two later batches. The input can cause both: a leaf that an issue steers into trying a
+    connection is run on the same issue twice more, and nothing reaches the maintainer
+    before the third failure. ADR-0021's taint rule at least marked the batch. Does such
+    an anomaly stop the track for that issue with a NEEDS-HUMAN item, or is it retried?
+16. **[OPEN] Targets that are not public.** The exfiltration residual is accepted because
+    nothing non-public is in a job VM. That holds for a public target and public issues,
+    the case ADR-0021's sovereignty note names. Nothing in section 6 checks it, and an
+    instance may target a private repository. Does `doctor` refuse the track for a target
+    that is not public, or does the residual need another bound there?
+17. **[OPEN] Where the job-host software lives.** The job agent, the egress proxy, the
+    watchdog, the journal and the job VM image build are new code that this proposal does
+    not place: rendered into instances like the driver (ADR-0007), kept as reference
+    infrastructure beside `deploy/bug-track/gcp/`, or shipped on their own. Whether the
+    stdlib-only rule (ADR-0024) binds them, and through which interface the driver hands
+    the agent a job, is undecided too.
+18. **[OPEN] Test tiers that need root, and the ordinary loop.** A maintainer comment on
+    #969 records a need this draft does not cover: some targets have test tiers that need
+    real root on the kernel they run on (loop devices, device-mapper, packet filtering),
+    which a capability-free container and rootless Podman cannot give, and a disposable VM
+    is the one place where giving it is safe. The comment also asks about scope: the
+    builder and verify jobs of the ordinary `pdca flow` track run the same tiers, while
+    this proposal covers bug-track jobs only and proposal 0008 calls a job VM too heavy
+    for every gate round. How a privileged tier is declared, gated and offered inside a
+    job VM, and whether job VMs serve the ordinary loop, is open.

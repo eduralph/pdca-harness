@@ -15,14 +15,19 @@ tags:
 > is never edited — a later proposal supersedes it, recorded in `../proposals/README.md`.
 > If a decision is foundational rather than a change, it may instead warrant an ADR.
 
+Code references are to `main` @ `02a45db`.
+
 ## Motivation
 
 Act improves the **process**. Its leaf reads frozen bundles' §6, §7 and §10 and produces
 process deltas: a spec field, a rule, a gate or an agent skill
-([`template/agents/act.md.jinja`](../../../../template/agents/act.md.jinja)). It never reads
-the code. A design issue reaches Act only if a cycle happened to write it into its record,
-and then Act only names it and hands it to the human to schedule. Nothing in the cycle
-looks at the system as a whole, so two kinds of architectural signal go unseen.
+([`template/agents/act.md.jinja`](../../../../template/agents/act.md.jinja)). Its input is
+the bundles, not the code: the session is admitted to the target checkouts the reviewed
+bundles name (`template/src/pdca_harness/leaves.py:8019-8024`), which lets it locate a
+delta, but nothing asks it to read them. A design issue reaches Act only if a cycle happened
+to write it into its record, and then Act only names it and hands it to the human to
+schedule. Nothing in the cycle looks at the system as a whole, so two kinds of architectural
+signal go unseen.
 
 **Drift between the documented design and the code.** Every bundle's Check sees only its
 own patch. #904 records the evidence from wyrd-pdca. A manual run on 2026-11-09 over 633
@@ -56,8 +61,8 @@ The model only gets an evidence file it cannot fabricate.
 
 The counterpart of `pdca act index`. It writes a reproducible facts file plus a rendered
 `.md` for a review window. It is pure stdlib
-([ADR-0008](../../adr/0008-stdlib-only-python.md)) and reaches git and the tracker through
-subprocesses, as the driver already does.
+([ADR-0024](../../adr/0024-one-pinned-shell-reader.md)) and reaches git and the tracker
+through subprocesses, as the driver already does.
 
 **Snapshots are immutable and published atomically.** Each run builds the complete snapshot
 (JSON, rendered `.md`, copied design docs) in a temporary sibling directory and validates it.
@@ -99,9 +104,13 @@ target's working checkout:
   afterwards. Its documented defaults use locked and offline modes, e.g.
   `cargo metadata --format-version 1 --locked --offline`.
 - A worktree alone confines nothing, because the command could write outside its directory
-  or into the shared `.git`. So the command also runs inside the OS sandbox the harness
-  already uses for read-only leaves, with only the throwaway worktree and a scratch
-  directory writable.
+  or into the shared `.git`. So the command also runs inside an OS sandbox, with only the
+  throwaway worktree and a scratch directory writable. The harness has none it can run an
+  argv in today: the sandbox the Check leaves run under is each leaf CLI's own, set up
+  through seeded settings or argv (`template/src/pdca_harness/leaf_confine.py`), and the
+  driver starts `bwrap` only to probe it in `doctor`
+  (`template/src/pdca_harness/doctor.py:212-216`). This one is new work in phase 1 (open
+  question 12).
 - As detection on top of the sandbox, the collector compares the primary checkout's
   `git status --porcelain` and `git for-each-ref` output before and after the command.
 - A command that fails in that mode, or leaves its own worktree dirty, is recorded as a
@@ -113,7 +122,8 @@ target's working checkout:
 - Where the sandbox is unavailable, the structure part is skipped and reported, and the
   rest of the index still runs.
 
-**Instance-supplied inputs** (`pdca.toml`, new `[act.architecture]` table):
+**Instance-supplied inputs** (`pdca.toml`, new `[act.architecture]` table; it describes one
+target repository, see open question 9):
 
 - `components`: a path → component mapping, e.g. `{ "server/**" = "server", ... }`. This is
   the only real input a human writes. It was about 25 lines for Wyrd in the #904 run.
@@ -149,11 +159,12 @@ target's working checkout:
 3. **Tracker clusters.** Issues opened or updated in the window, mapped to components. Free
    issue text cannot be the source:
    - Harness producers do not write `path:line` citations or a fixed follow-up phrase
-     reliably: the Act leaf's routing (`template/agents/act.md.jinja:24-44`) requires only a
+     reliably: the Act leaf's routing (`template/agents/act.md.jinja:24-48`) requires only a
      link, and the triage bot's issue body can omit a path.
    - Any issue author can type either pattern into a public issue.
 
-   So the collector uses only **authenticated or harness-written provenance**:
+   So the collector uses only **authenticated or harness-written provenance** (how far
+   that holds against a misled leaf is open question 8):
    - **Labels.** An `area:` → component table (`[act.architecture].labels`). A label counts
      only if the issue's author is in `trusted_authors`, or the issue timeline's `labeled`
      event for it was made by a maintainer.
@@ -207,7 +218,8 @@ applied to this leaf.
 **Session.** Interactive, like `[leaves.act]`: the leaf presents the validated findings and
 the human routes each one. The result is a dated entry in `process/architecture-log.md` and
 the tracker issues the human agreed to file, opened by the human or by the leaf
-with the human's agreement, exactly as the process leaf does today.
+with the human's agreement, exactly as the process leaf does today. The routing transaction
+below has a runner file them instead; which of the two it is, is open question 7.
 
 **Ledger.** `process/architecture-ledger.json` mirrors `process/act-ledger.json`. It is
 keyed by a **signal id per finding**, not by component and kind; two unrelated `drift`
@@ -243,7 +255,8 @@ whether to reuse an issue.
    proposal, ADR or doc fix is later work that starts from that issue, as every change in
    this repository does. The session itself writes no repository document, so the tracker
    is the only side effect to recover. The issue carries `<!-- pdca:arch-route <id> -->`,
-   and the returned number is written to the log right after.
+   and the returned number is written to the log right after. Who does the filing, and how
+   these steps run around an interactive session, is open question 7.
 6. On a retry, a route with a recorded number is skipped. A `pending` route is first looked
    up on the tracker by its marker, so an interrupted session never files twice.
 7. The frontier (the snapshot last reviewed) advances only after every route of the session
@@ -261,13 +274,21 @@ The process leaf is unchanged.
     frontier** it ran after: the number of process review entries in `process/act-log.md`
     at that moment. Completed means every route is recorded.
   - The due count is the number of entries in `act-log.md` now, minus that recorded
-    number. Dates are never compared: `act-log.md` headings carry only a date
-    (`act.py:634`), and several reviews can share one.
+    number. Dates are never compared: a scaffolded `act-log.md` heading carries a date and
+    no time (`act.py:634`), and several reviews can share one.
   - If that count is at least `cadence`, the review is **due**.
 
-  This counts every way a process review completes: `act log --append`, and `pdca flow`'s
-  `leaves.run_act`, which appends the entry itself. No counter can be lost to a crash or a
-  concurrent session, and an aborted architecture review stays due.
+  This is meant to count every way a process review completes. Today the act log does not
+  hold that number exactly (open question 11):
+  - `act log --append` writes the entry in code (`act.py:659-725`).
+  - Under `pdca flow`, `leaves.run_act` appends nothing itself in command mode. The leaf is
+    asked to write the entry, and the review frontier advances whether or not it did
+    (`leaves.py:8028-8036`). Only the stub appends one (`leaves.py:8062-8068`).
+  - `pdca triage` appends entries of its own to the same file, headed `# PR-review triage`
+    (`triage.py:401-402`), which are not reviews.
+
+  No counter is kept, so none can be lost to a crash or a concurrent session, and an
+  aborted architecture review stays due.
   - **In `pdca flow`.** The due check runs at **every** post-COMPLETE Act slot, on its own,
     not only when `[driver].act_cadence` makes the process leaf run. When both are due, the
     process leaf runs first; when only the architecture review is due, it runs alone.
@@ -317,7 +338,8 @@ Three phases, each usable on its own.
    - a `structure_command` that dirties the worktree, which yields a failed-structure row
      and leaves the target checkout untouched.
 
-   Both are hand-checked answers, so they serve as regression tests.
+   Both are hand-checked answers, so they serve as regression tests. Both also read state
+   outside this repository, so how the offline suite runs them is open question 10.
 2. **Leaf.** Schema validation rejects an evidence-free finding (test with a stubbed leaf
    output). One live run each on wyrd-pdca and pdca-pdca, reviewed by the maintainer, is
    recorded in `architecture-log.md`.
@@ -332,15 +354,20 @@ Done when an instance can turn it on with only `[act.architecture]` filled in, a
 The collector reads the tracker, and **issue text is untrusted input**
 ([ADR-0017](../../adr/0017-issue-priority-and-automated-triage.md) §4). It trusts nothing
 an issue author can write:
-- Components come from labels, which only people with triage rights set.
+- Components come from labels, and a label counts only when a trusted author wrote the
+  issue or a maintainer set the label; one that only the triage bot set does not (Design,
+  section 1).
 - Provenance markers and cross-references count only on issues by `trusted_authors`.
 - The markers are parsed with one fixed pattern, and only `#N` numbers and paths that match
   a `components` glob are kept.
 
-The facts file holds paths, numbers, issue ids and counts, never prose. The leaf therefore
-sees no issue body, and an issue author can neither address it nor add an issue to a
-cluster. A trusted author's account being compromised is out of scope here, as it is for
-the rest of the harness.
+The facts file holds paths, numbers, issue ids and counts, never prose. Nothing the
+collector hands the leaf therefore carries an issue body, and an issue author cannot add an
+issue to a cluster. That bounds the leaf's input, not its reach: an interactive leaf has no
+OS sandbox today (#551), so until it has one the input manifest is a rule the role states,
+not a boundary the harness enforces. A trusted author's account being compromised is out
+of scope here, as it is for the rest of the harness; an issue that a misled leaf files
+under such an account is not that case (open question 8).
 
 `structure_command` is instance configuration, trusted like every other `pdca.toml` argv.
 The collector still runs it only in a throwaway worktree with locked defaults and a
@@ -348,8 +375,9 @@ cleanliness check, so a misbehaving command cannot change the target's checkout.
 
 The leaf runs interactively with the human, like the process leaf, with no credential the
 process leaf does not already have. Anything it would file goes through the human's
-agreement. Commit messages and paths from the target repository are already read by other
-leaves; nothing new becomes trusted.
+agreement. If code files the routed issues instead, the driver needs a tracker credential
+for it (open question 7). Commit messages and paths from the target repository are already
+read by other leaves; nothing new becomes trusted.
 
 ## Backward compatibility
 
@@ -379,3 +407,44 @@ runs. Instances pick it up through the normal template update (ADR-0016: instanc
    concurrent edits. The Codex review of this draft argued for restoring "verified
    command-owned changes" under a lock. Decide whether such ownership can be proven
    reliably enough to revert automatically.
+7. **[OPEN] Who files a routed issue.** The session section has the human or the leaf open
+   the issue, as the process leaf does today. The routing transaction has a runner look up
+   the ledger, write `pending`, file with a marker and record the number. An interactive
+   leaf cannot be that runner as things stand: the Act prompt tells it to run no `pdca` or
+   driver command (`template/agents/act.md.jinja:67`). If code files, the driver needs a
+   tracker credential for it, as only `pdca triage` and the split step do today
+   (`template/src/pdca_harness/split.py:1163-1178`), and "no credential the process leaf
+   does not already have" under Security impact no longer covers it.
+8. **[OPEN] Provenance a misled producer can also write.** Three parts of the provenance
+   rule rest on something hostile text can reach. `trusted_authors` defaults to the
+   maintainers and the bot accounts, and where the loop has no identity of its own its
+   leaves act under the maintainer's login (proposal 0006, Motivation), so an issue a
+   misled leaf files counts as trusted. The marker is written by the same model producers
+   whose fixed phrases section 1 calls unreliable. And the lookup of a `pending` route by
+   its `arch-route` marker names no author filter. Does the rule claim to hold against
+   outside authors only, or does it need an identity the leaves do not share?
+9. **[OPEN] One target per instance.** `components`, `structure_command`, `design_docs` and
+   "the target commit it read" are single-valued. A bundle's target is the repository its
+   brief names (`template/src/pdca_harness/targets.py:21-23`), and an instance can have
+   several (`leaves._known_targets`, `template/src/pdca_harness/leaves.py:1762`). Is
+   `[act.architecture]` one table per target repository, or does the review cover one
+   declared target only?
+10. **[OPEN] The phase-1 replays offline.** Both acceptance replays read state outside this
+    repository: the history of getwyrd/wyrd at a date, and this repository's tracker,
+    whose labels and issue states keep changing. The offline suite can run neither, and a
+    test that needs real Git history creates its own commits (`AGENTS.md`, "Tests CI does
+    not run"). Are the replays recorded once as fixtures, or do they stay a manual
+    acceptance step beside the fixture-based unit tests?
+11. **[OPEN] What the cadence counts.** The due count needs the number of completed process
+    reviews, and `act-log.md` does not hold it exactly (section 3): a `pdca flow` review
+    in command mode leaves the entry to the leaf and advances the frontier without one,
+    `pdca triage` appends entries that are not reviews, and a heading a leaf or a human
+    writes is free-form. Counting headings also reads state back from hand-written
+    Markdown. Does the driver write the review entry itself in every mode, does the count
+    come from the review marker (`process/.act-reviewed`) instead, or does the cadence
+    count something else?
+12. **[OPEN] The sandbox for `structure_command`.** The harness has no sandbox the driver
+    can run an argv in (section 1). Which mechanism phase 1 builds on, bubblewrap directly
+    or a leaf CLI's own sandbox command, is open, and so is what a host without it does
+    beyond skipping the structure part: Act's lock helper supports Windows
+    (`template/src/pdca_harness/act.py:33-54`).

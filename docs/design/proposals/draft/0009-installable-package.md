@@ -16,6 +16,9 @@ tags:
 > is never edited — a later proposal supersedes it, recorded in `../proposals/README.md`.
 > If a decision is foundational rather than a change, it may instead warrant an ADR.
 
+Code references (`path:line`) are to `main` @ `02a45db`. Architecture chapters, ADRs 0017
+and later and other drafts are still edited, so they are cited by section, not by line.
+
 ## Motivation
 
 Today every instance is rendered from the Copier template and receives fixes, driver source
@@ -25,9 +28,11 @@ instance under `src/`" (`0007-copier-template-distribution.md:21-22`). That cost
 
 - **A fix waits on every instance's `copier update`,** so an Act item raised there cannot be
   judged until a release with the fix is rendered in.
-- **A large update diff.** `template/src/pdca_harness/leaves.py` alone is 11,797 lines on
-  this base ([#1059](https://github.com/eduralph/pdca-harness/issues/1059), now split into
-  [#1195](https://github.com/eduralph/pdca-harness/issues/1195),
+- **A large update diff.** The driver under `template/src/pdca_harness/` is 49,128 lines,
+  and `leaves.py` alone is 8,254 after
+  [#1059](https://github.com/eduralph/pdca-harness/issues/1059) moved its confinement and
+  input-safety code into modules of their own
+  ([#1195](https://github.com/eduralph/pdca-harness/issues/1195),
   [#1196](https://github.com/eduralph/pdca-harness/issues/1196) and
   [#1197](https://github.com/eduralph/pdca-harness/issues/1197)), and every update merges
   driver source that an instance must never edit (`docs/10-upgrading-an-instance.md:18`).
@@ -56,15 +61,17 @@ by name.
 as every instance does today, and then **owns that source**: it may edit
 `src/pdca_harness/**`, the agents and the hooks, with no compatibility promise for those
 edits. **Its update path** is `copier update`, as today, gated by the render suites (item
-5); it never runs the installed package. **Invariant:** an instance runs exactly one copy of
+5); it never runs a cycle from the installed package, and the one package command it takes
+is the opt-in move of item 6. **Invariant:** an instance runs exactly one copy of
 the driver, the package (a *package instance*) or its rendered source (an *ejected
 instance*), and `pdca doctor` reports which, and where it was loaded from.
 
 **Supersession.** Once accepted, this proposal supersedes ADR-0007 in part: Copier stays as
 the eject, not as the default. A superseding ADR is written at acceptance by the process of
 [ADR-0019](../../adr/0019-supersession.md) ("How a frozen document is superseded",
-`status: Proposed`; `0019-supersession.md:21-33`): it restates what of ADR-0007 still holds,
-and ADR-0007 receives only the supersession stamp.
+`status: Proposed`; its "Decision"): it restates what of ADR-0007 still holds, and ADR-0007
+receives only the supersession stamp. ADR-0024's decision also changes for a package
+instance, and no supersession of it is named here (open question 5).
 
 **Package identity.** Instances build `{{ project_slug }}-pdca-harness` today
 (`template/pyproject.toml.jinja:6`), with the licence and console-script name taken from
@@ -76,8 +83,9 @@ and **one console script, `pdca`**, `cli_name`'s default (`copier.yml:97`).
 ### Item 4: install modes, tamper detection and confinement
 
 Today the driver lies in the instance root, which the claude builder's seed denies to it
-(`template/src/pdca_harness/leaves.py:6288-6301`), and a leaf is treated as able to leave
-any file it can reach (`docs/design/architecture/08-crosscutting-concepts.md:160-161`). An
+(`template/src/pdca_harness/leaves.py:4503-4516`), and a leaf is treated as able to leave
+any file it can reach
+([architecture §8.10](../../architecture/08-crosscutting-concepts.md#810-security)). An
 installed package lies outside the instance, where no seed names it.
 
 **Install modes (decided).** The operator chooses. The default is **user mode**: a venv,
@@ -92,11 +100,13 @@ records the hashes of a release's package files and publishes the record on the 
 GitHub release, outside PyPI. *A package file that differs from the hash the release
 recorded stops the driver in every install mode*: `doctor` and the driver check the
 installed files against the record, and a mismatch fails `doctor`'s row and starts no model
-leaf. A file that replaces the checker could pass its own check, so the first check is made
-**before install**, by a verifier that did not come from the files: the supported install
-and upgrade path refuses a file that does not match. A file uploaded to PyPI outside the
+leaf (which other commands it stops is open question 7). A file that replaces the checker
+could pass its own check, so the first check is made **before install**, by a verifier that
+did not come from the files: the supported install and upgrade path refuses a file that
+does not match. A file uploaded to PyPI outside the
 workflow thus fails at first use instead of being trusted until someone finds it, within
-the trust bound under Security impact.
+the trust bound under Security impact. The record lists the files of the `pdca-harness`
+wheel only; the distributions that wheel depends on are open question 4.
 
 **Confinement, by mode (decided).** In a hardened mode the driver's code lies outside every
 leaf's write roots, and neither it nor any directory above it is writable by any user a leaf
@@ -105,19 +115,19 @@ interpreter and standard library, the package and the virtual environment it is 
 in, every other directory on its import path, its launcher, and any code an extension point
 makes it load or run (item 1). `doctor` fails this row closed when it cannot show that, and
 the driver applies the verdict before any model leaf, as it trusts its copy of `bwrap` only
-while it can prove it root-owned and unwritable (`leaves.py:668-678`, `:693-718`). In user
+while it can prove it root-owned and unwritable (`leaves.py:726-736`, `:751-776`). In user
 mode the row **warns** and does not fail: a user install is supported and runs cycles, and
 there detection is not prevention (Security impact).
 
 **Scope (decided).** Today's rule, in which the seeds deny the instance root to the leaves
-the harness confines (`leaves.py:6288-6301` for the claude builder), still judges an ejected
+the harness confines (`leaves.py:4503-4516` for the claude builder), still judges an ejected
 instance's driver, installed into its own `.venv` (`template/scripts/bootstrap-tools.sh:79-88`)
 and covered by no release record; and, in both shapes, the instance's own files, such as
 `pdca.toml`, its gate commands and the hook the `gh` guard shim consults
-(`template/src/pdca_harness/guard.py:56`). The rule keeps its known gap
-(`docs/design/architecture/10-quality-risks-glossary.md:46`): an interactive leaf, which
-nothing confines, or a builder run with `sandbox = false`, whose commands run unsandboxed
-(`docs/04-do.md:1220-1222`), can write those files.
+(`template/src/pdca_harness/guard.py:77`). The rule keeps its known gap
+([architecture §11](../../architecture/10-quality-risks-glossary.md), risk R10): an
+interactive leaf, which nothing confines, or a builder run with `sandbox = false`, whose
+commands run unsandboxed (`docs/04-do.md:1238-1240`), can write those files.
 
 **States each decided invariant covers (decided).** What the driver does in each state is
 decided here; how it detects the state is deferred to implementation.
@@ -125,13 +135,16 @@ decided here; how it detects the state is deferred to implementation.
 - **Hash record, every mode.** A *mismatch*, an *absent* record (none on the release, or the
   release deleted), an *unreachable* one (offline, an API failure) and an *unverifiable* one
   all fail closed, as the driver already treats what it cannot prove ("Any error ⇒ False:
-  an unprovable path is not trusted", `leaves.py:668-670`). The `doctor` warning that a
+  an unprovable path is not trusted", `leaves.py:726-728`); whether a stored copy of the
+  record counts when the release cannot be reached is open question 12. The `doctor` warning
+  that a
   package instance is behind the newest final fails open instead: it reads an optional
   freshness input, and the record is a trust input.
 - **Trust anchor and origin.** The record is published as an asset of an **immutable**
   GitHub release that the approved run creates for the tag (item 7). This proposal requires
   both itself rather than through draft [0006](0006-least-privilege-agent-identity.md)
-  (`docs/design/proposals/README.md:26`). Nothing trusts a record, not the supported
+  (a draft in the index, `docs/design/proposals/README.md`). Nothing trusts a record, not
+  the supported
   install and not the driver, until its **origin** is established: that the approved run
   for that tag made it and published it, which that run does only after the release's
   suites have passed. Those suites are the one place that needs only the first: inside the
@@ -139,8 +152,8 @@ decided here; how it detects the state is deferred to implementation.
   source, next). A check that cannot establish that it runs in those suites requires both.
   A record whose origin cannot be established is unverifiable and fails closed in every
   mode. That covers a record on a mutable release, whose assets `Contents: write` can
-  replace (`0006-least-privilege-agent-identity.md:559-561`); one on a release that
-  `Contents: write` created on the tag before the workflow did (`:526-529`); and one that an
+  replace (draft 0006, section 3, "Tags and releases"); one on a release that
+  `Contents: write` created on the tag before the workflow did (same bullet); and one that an
   approved run made but never published, as when a suite failed. That a release exists,
   even an immutable one, never establishes origin.
 - **Install source.** Tamper detection applies to an install of a **release wheel**: the one
@@ -164,7 +177,8 @@ decided here; how it detects the state is deferred to implementation.
   installed root-owned under one fails, while the approved run's own wheel, so installed by
   its suites, meets that requirement. The declaration lives with the install, where no leaf
   can withdraw it. The user-mode warning is an ordinary WARN row, which `doctor --strict`
-  escalates (`template/src/pdca_harness/doctor.py:38`).
+  escalates (`template/src/pdca_harness/doctor.py:39`), so the default mode does not pass
+  `--strict` (open question 8).
 - **Any other state** fails closed in a hardened mode and warns in user mode.
 
 **Fitness to purpose (decided stance).** Today `make install` creates `.venv` inside the
@@ -177,11 +191,11 @@ gate: wherever the wheel installs, the rows above decide whether a model leaf st
   suites (Open question 3); a user install may run, with no promise. A macOS host runs the
   eject as today, best-effort, with no CI promise.
 - **Native Windows:** the package is not supported (Open question 2): the hardened modes
-  rest on POSIX ownership, and no gate or CI job runs on Windows (`docs/03-plan.md:622-623`).
+  rest on POSIX ownership, and no gate or CI job runs on Windows (`docs/03-plan.md:710-711`).
   A Windows host runs the eject as today, best-effort, through the rendered
   `scripts/install.ps1`, a user `.venv` with an editable install
   (`template/scripts/install.ps1:1-14`). Under WSL2, which the docs name for the flow on
-  Windows (`docs/05-check.md:1039-1040`), the Linux stance applies.
+  Windows (`docs/05-check.md:1158-1159`), the Linux stance applies.
 - **The Copier path** continues as the eject, with today's confinement and support.
 
 ### Item 5: support shape and test matrix
@@ -197,7 +211,7 @@ a Python version only while the release CI runs its suites there: no release shi
 supported path that its CI did not exercise. Every release candidate and every final runs,
 on the exact tagged commit, on Linux, today's only CI runner (`render-check.yml:26`):
 
-1. **The eject suites, as today** (`render-check.yml:49-61`): render the template and run
+1. **The eject suites, as today** (`render-check.yml:52-64`): render the template and run
    the generated slice, `copier update` from the previous release (guarding
    [#342](https://github.com/eduralph/pdca-harness/issues/342) and
    [#495](https://github.com/eduralph/pdca-harness/issues/495)), and the workflow and
@@ -210,7 +224,8 @@ on the exact tagged commit, on Linux, today's only CI runner (`render-check.yml:
    final release on PyPI) is upgraded to the run's own release wheel through the supported
    path, then `doctor` and the offline suite run. Like `tests/test_update_compat.py` for
    the eject, it carries ADR-0016's promise that every step keeps rendered output and
-   bundle files compatible (`0016-strangler-migration.md:34-36`).
+   bundle files compatible (`0016-strangler-migration.md:34-36`). A bundle in flight across
+   an upgrade is open question 6.
 
 **The first packaged release (decided)** has no packaged predecessor, so it requires suites
 1 and 2, and suite 3 is required from the second packaged release on. No evidence is lost:
@@ -254,7 +269,7 @@ them holds no credential that the publisher or that check accepts. Repository an
 workflow filename alone would not establish that (PyPI's
 [trusted-publisher security model](https://docs.pypi.org/trusted-publishers/security-model/#github-actions)).
 The control lives in settings, never in the workflow file, because a push runs the pushed
-branch's workflow (`0006-least-privilege-agent-identity.md:572-580`).
+branch's workflow (draft 0006, section 4, "The principle").
 
 **Hash record (decided).** The approved run's record job makes the record before the run's
 suites, so they check the record the release will carry, in a form whose origin item 4 can
@@ -262,7 +277,7 @@ establish. After the suites pass, its publishing job creates and publishes the t
 release, immutable, with the record as one of its assets. The record is trusted for one
 thing, which files make up the release: the files it publishes and those an install of its
 wheel holds. Immutability leaves the release deletable and its notes editable
-(`0006-least-privilege-agent-identity.md:567-570`), so the record is never read from the
+(draft 0006, section 3, "Tags and releases"), so the record is never read from the
 notes, and deletion leaves it absent (item 4).
 
 **Upload rights on PyPI (decided).** A trusted publisher does not close token uploads: every
@@ -296,16 +311,18 @@ constraints make up the policy:
 
 Both are counted per interpreter version, as releases can differ in `Requires-Python`: every
 interpreter a candidate admits is admitted by a non-yanked final too. Every release uploads
-one shape, its sdist and one `py3-none-any` wheel (which ADR-0008's stdlib-only rule
-allows), and its files are deleted together or not at all, so a final reaches every install
-a candidate reaches. A removal PyPI makes on its own, such as of the last final, is outside
-the guarantee: an accepted residual.
+one shape, its sdist and one `py3-none-any` wheel (the driver itself imports only the
+standard library, ADR-0024), and its files are deleted together or not at all, so a final
+reaches every install a candidate reaches, as far as `pdca-harness`'s own files go; the
+distributions it depends on are open question 4. A removal PyPI makes on its own, such as of
+the last final, is outside the guarantee: an accepted residual.
 
 **Source of the version (decided).** Today `template/pyproject.toml.jinja:7` holds a static
 `version = "0.1.0"`, unrelated to the tags. The published version is **written into the
 release commit**, and the release workflow refuses to publish when it differs from the tag's
-mapping. A tag-derived build plugin would not break ADR-0008, which governs the runtime
-(`0008-stdlib-only-python.md:19-20`), but the static value needs none and fails closed.
+mapping. A tag-derived build plugin would be a build requirement, not a package the driver
+imports, which is what ADR-0024's stdlib rule is about ("Decision"; it supersedes
+ADR-0008), but the static value needs none and fails closed.
 
 **Build source (decided invariant).** The repository root has no `pyproject.toml`; the only
 one, `template/pyproject.toml.jinja`, holds Copier answers (`:6`, `:9`, `:17`), and the
@@ -328,41 +345,49 @@ a subcommand needs neither Make nor a render.
 
 - **[ADR-0024](../../adr/0024-one-pinned-shell-reader.md), stdlib only but for one pin.** The
   wheel declares `dependencies = ["bashwalker==0.2.1"]`, the STOP guard's shell reader and
-  the one exception ADR-0024 makes to ADR-0008, and `requires-python = ">=3.11"`, as the
-  template does (`template/pyproject.toml.jinja:10`, `:14`). The driver fetches and checks
-  the hash record and its origin with no third-party package: the standard library, or an
-  external tool run as a subprocess, as ADR-0008 already allows for `gh`
-  (`0008-stdlib-only-python.md:21-22`).
-- **[ADR-0016](../../adr/0016-strangler-migration.md), instances are not pinned**
-  (`0016-strangler-migration.md:27`).
+  the one exception of ADR-0024, which supersedes ADR-0008, and `requires-python = ">=3.11"`,
+  as the template does (`template/pyproject.toml.jinja:10`, `:14`). The driver fetches and
+  checks the hash record and its origin with no third-party package: the standard library,
+  or an external tool run as a subprocess, as ADR-0024 keeps from ADR-0008 for `gh`
+  (ADR-0024, "Consequences"). What ADR-0024 pins through bashwalker, and what it decides
+  about where the parser is installed and how the guard finds it, are open questions 4
+  and 5.
+- **[ADR-0016](../../adr/0016-strangler-migration.md), instances are not pinned.** ADR-0016
+  says "Instances are not pinned to an older template version during the migration"
+  (`0016-strangler-migration.md:27`), which this proposal reads as: no pin.
   [#1118](https://github.com/eduralph/pdca-harness/issues/1118) expects an instance to pin
-  the package "like any other dependency"; this proposal adds no such pin. A package
-  instance upgrades to the newest final, as `copier update` moves to the newest release tag
-  today (`docs/10-upgrading-an-instance.md:92-96`), and `doctor` warns when it is behind:
-  the installed version is a record, not a hold. ADR-0016's compatibility promise
-  (`0016-strangler-migration.md:34-36`) becomes a release gate through suite 3.
+  the package "like any other dependency"; this proposal adds no such pin (open
+  question 6). A package instance upgrades to the newest final, as `copier update` moves to
+  the newest release tag today (`docs/10-upgrading-an-instance.md:98-102`), and `doctor`
+  warns when it is behind: the installed version is a record, not a hold. ADR-0016's
+  compatibility promise (`0016-strangler-migration.md:34-36`) becomes a release gate
+  through suite 3.
 - **[ADR-0018](../../adr/0018-proposal-and-spec-process.md), proposal process.** This draft
-  is not the plan of record until it is accepted (`0018-proposal-and-spec-process.md:36-38`),
-  and its acceptance produces an ADR, as the index asks of a proposal that changes the
-  architecture (`docs/design/proposals/README.md:14-15`). ADR-0018 is `status: Proposed`
-  (`0018-proposal-and-spec-process.md:4`) and followed by convention.
+  is not the plan of record until it is accepted (ADR-0018, "Proposals"), and its
+  acceptance produces an ADR, as the index asks of a proposal that changes the
+  architecture (the opening of `docs/design/proposals/README.md`). ADR-0018 is
+  `status: Proposed` and followed by convention.
 
 ### Instance surface
 
 Items 1 (extension points), 2 (instance files and `init`/`sync`/`doctor`), 3 (schema
 migration) and 6 (migration of rendered instances) are specified in the companion draft
-tracked by [#1201](https://github.com/eduralph/pdca-harness/issues/1201). This proposal
-places one constraint on each:
+[0010](0010-installable-package-instance.md), which
+[#1201](https://github.com/eduralph/pdca-harness/issues/1201) asked for; its frontmatter
+and the index (`docs/design/proposals/README.md`) name #1118 as its tracking issue, as they
+do for this draft. This proposal places one constraint on each:
 
 - **Item 1:** an extension point, such as one for the task prompts that
   [#1058](https://github.com/eduralph/pdca-harness/issues/1058) reports hard-coded in the
   driver, never writes into the installed package, and any code it makes the driver load or
   run, the planned `pdca_ext/` home for instance behaviour included
-  (`0007-copier-template-distribution.md:29-30`), is held to item 4's confinement row.
+  (`0007-copier-template-distribution.md:29-30`), is held to item 4's confinement row
+  (open question 10).
 - **Item 2:** `init` and `sync` write only instance assets shipped in the wheel they run
   from and work within its one console script, `pdca`, so the companion decides how an
   instance whose `cli_name` differs gets its own command (a shim `pdca init` writes, or an
-  alias), and such a shim is a launcher that item 4's confinement row covers.
+  alias), and such a shim is a launcher that item 4's confinement row covers. The companion
+  leaves that choice open (open question 9).
 - **Item 3:** a schema migration of `pdca.toml` or of bundle files runs from the installed
   package and is gated by the package-upgrade suite (item 5).
 - **Item 6:** moving a rendered instance onto the package is an opt-in step off the eject,
@@ -415,8 +440,9 @@ The work is done when all of these hold:
 - the superseding ADR for ADR-0007 is written and ADR-0007 is stamped (ADR-0019).
 
 Quality scenarios: the integrity-of-the-accept and fail-closed scenarios of
-[architecture §10](../../architecture/10-quality-risks-glossary.md) (Q1 and Q7–Q10,
-`10-quality-risks-glossary.md:20`, `:26-29`) hold unchanged for a package instance.
+[architecture §10](../../architecture/10-quality-risks-glossary.md) (Q1 and Q7–Q10) hold
+unchanged for a package instance. Which of the criteria above a test can show is open
+question 13.
 
 ## Security impact
 
@@ -425,13 +451,17 @@ This proposal adds four inputs and changes what the driver trusts about its own 
 **The PyPI package** becomes a trusted input: a package instance runs what the index served
 for `pdca-harness`, not code it held and reviewed in its own `copier update` merge. It
 trusts those files only once they match the release's hash record, checked by the supported
-install before they are installed and by the driver at every start (item 4), and trusts the
-index no further. The PyPI collaborators stay trusted parties but never upload (item 7), and
-a file uploaded outside the workflow matches no record; it is removed when found. A
-look-alike name, or an unregistered short one such as `pdca`, is open to an attacker, so
-the documentation names only `pdca-harness`. A hardened install is wheel-only, so
-installing runs none of the package's code, and `dependencies = []` keeps every install to
-one distribution.
+install before they are installed and by the driver at every start (item 4), and for those
+files trusts the index no further. The PyPI collaborators stay trusted parties but never
+upload (item 7), and a file uploaded outside the workflow matches no record; it is removed
+when found. A look-alike name, or an unregistered short one such as `pdca`, is open to an
+attacker, so the documentation names only `pdca-harness`. A hardened install is wheel-only,
+so installing runs none of the package's code. An install is not one distribution: the wheel
+depends on `bashwalker==0.2.1` (`template/pyproject.toml.jinja:14`), and ADR-0024 records
+that release 0.2.1 itself pins `tree-sitter==0.27.0` and `tree-sitter-bash==0.25.1`
+("Context"), so an install fetches those from the index too. The release's hash record
+lists none of their files, and "wheel-only" is stated here for `pdca-harness` alone (open
+question 4).
 
 **The release workflow with OIDC trusted publishing and its tag-only environments** becomes
 the only way a release reaches the index, with no stored secret: PyPI exchanges a run's
@@ -480,7 +510,7 @@ Further accepted residuals:
 
 - the instance's own files and an ejected instance's driver stay under today's rule, so a
   leaf nothing confines can still rewrite them, `pdca.toml`, a gate command or the `gh`
-  guard shim's hook included (`10-quality-risks-glossary.md:46-47`); a non-release install
+  guard shim's hook included (architecture §11, risks R10 and R11); a non-release install
   outside the instance root is not covered even by that rule, which is why `doctor` flags it
   as unverified;
 - an install made outside the supported path, such as a plain `pip install` of a file
@@ -498,13 +528,14 @@ Further accepted residuals:
   definition, judged by today's rule (item 4), and `copier update` keeps working for them,
   `cli_name` included. `doctor` reports their driver as the eject, without a warning, so a
   `pdca doctor --strict` run, which the docs recommend for CI
-  (`docs/01-render-and-integrate.md:506`), is unaffected. Whether and how they move to the
-  package is item 6.
+  (`docs/01-render-and-integrate.md:507`), is unaffected; a package instance in user mode
+  does not pass it (open question 8). Whether and how they move to the package is item 6.
 - **`pdca.toml` and bundles** are unchanged; any schema change is item 3, gated by suite 3.
 - **The operator's install step** changes for package instances: a user install of the
   wheel through the supported path replaces `make install`'s editable install, still with no
-  `sudo`; the hardened modes are opt-in, and the command is `pdca`. macOS and native Windows
-  hosts stay on the eject path, unaffected.
+  `sudo`; the hardened modes are opt-in, and the command is `pdca` (for an instance whose
+  `cli_name` differs, open question 9). macOS and native Windows hosts stay on the eject
+  path, unaffected.
 - **A run from any other source checkout**, such as a contributor's, keeps working under
   today's rule and gains `doctor`'s unverified-source WARN row, which `--strict` escalates.
 - **ADR-0007** is superseded at acceptance through a new ADR that carries its surviving part
@@ -523,6 +554,86 @@ Further accepted residuals:
    suites 2 and 3, the stance this draft takes; (b) add that runner now and name hardened
    locations whose parents are root's too, which on a Homebrew Mac rules out the directories
    under `/usr/local` that Homebrew gives to the user.
+4. **[OPEN] What the hash record and "wheel-only" cover now that the wheel has
+   dependencies.** The wheel depends on `bashwalker==0.2.1`
+   (`template/pyproject.toml.jinja:14`), and ADR-0024 records that release 0.2.1 itself pins
+   `tree-sitter==0.27.0` and `tree-sitter-bash==0.25.1` ("Context"), so an install fetches
+   three more distributions from the index. Item 4's record lists the files of the
+   `pdca-harness` wheel only, yet the STOP guard gives its verdict with that parser
+   (ADR-0024, "Decision"). Not decided: whether the record or the supported install also
+   fixes those distributions by hash; whether a hardened install requires a wheel of each,
+   so that no build backend runs; and whether the release-candidate rule's count per
+   interpreter holds where one of them offers no wheel.
+5. **[OPEN] ADR-0024 for a package instance.** ADR-0024 decides that the pin is "installed
+   from PyPI into the instance's environment" and that the hook looks for a Python with the
+   parser in `$PDCA_GUARD_PYTHON`, then in the instance root's `.venv`, then in the `.venv`
+   under `$CLAUDE_PROJECT_DIR` ("Decision"); its consequence is that an instance runs
+   `make install` first. A package instance carries no rendered `Makefile` or
+   `pyproject.toml` (companion draft 0010, item 2), and neither draft puts a `.venv` in its
+   root, so only `$PDCA_GUARD_PYTHON`, which the driver sets to its own Python
+   (`template/src/pdca_harness/leaves.py:819`, `:853-855`), still finds the parser.
+   "Supersession" names ADR-0007 only. Not decided: whether the ADR written at acceptance
+   also supersedes ADR-0024, or the hook gets a lookup that holds in both shapes. The
+   companion's open question 6 lists the instance files this touches.
+6. **[OPEN] Upgrade, rollback and version skew under the no-pin rule.** "Constraints this
+   design keeps" adds no pin and cites ADR-0016, whose sentence speaks of "an older template
+   version during the migration" (`0016-strangler-migration.md:27`), while #1118 expects an
+   instance to pin the package "like any other dependency" and to run "a pinned, installed
+   version while building the next one". Today an upgrade is proven in a worktree of its
+   own before the live checkout takes it, and `copier update --vcs-ref vX.Y.Z` holds an
+   instance at a chosen release (`docs/10-upgrading-an-instance.md:65-84`, `:98-102`). Not
+   decided for a package instance: how an upgrade is tried before the live instance runs
+   it; what happens to a running flow, or a bundle in flight, when the installed package is
+   replaced; how an instance returns to an earlier final; and how CI, a second operator or
+   a second instance on the host gets the version the instance's files were written by,
+   which the companion's drift row requires (its open question 7).
+7. **[OPEN] What a failed tamper row stops besides model leaves.** Item 4 says a mismatch
+   "stops the driver in every install mode" and then that it "fails `doctor`'s row and
+   starts no model leaf"; the graduation criteria test only the second. Commands that start
+   no model leaf are not named: recording a sign-off, `publish`, merge mode, in which the
+   driver itself readies and merges a pull request (architecture §8.6), `gates`, and the
+   companion's `init`, `sync` and migration, which write the guards into an instance. Not
+   decided: which of these refuse while the row fails.
+8. **[OPEN] `doctor --strict` in the default mode.** In user mode the confinement row is a
+   WARN row that `doctor --strict` escalates (item 4), and the docs recommend `--strict` for
+   CI (`docs/01-render-and-integrate.md:507`). A package instance in the default mode
+   therefore never passes it, and "Backward compatibility" speaks only of ejected
+   instances. Not decided: whether that is intended, so that CI needs a hardened install,
+   or whether the user-mode row gets a level that `--strict` does not escalate.
+9. **[OPEN] The command of an instance whose `cli_name` is not `pdca`.** "Instance surface",
+   item 2, leaves the mechanism to the companion, whose open question 3 holds it open with
+   a leaning. "Backward compatibility" here says the command is `pdca`; the companion's says
+   commands keep their names. The companion's graduation needs pdca-pdca to run as a
+   package instance, and that instance's command is `pdca-pdca` (architecture §7.3). Not
+   decided in either draft: the mechanism, and which of the two statements holds.
+10. **[OPEN] `pdca_ext/` under the hardened row.** Proposal 0002 places instance policies
+    in "an instance's `pdca_ext/` package", and the exit gate of its step 5 is wyrd's local
+    patches expressed there (`accepted/0002-target-architecture.md:52`, `:86`; planned
+    ADR-0013). "Instance surface", item 1, holds that code to item 4's confinement row,
+    under which no user a leaf runs as may write it or a directory above it. A directory in
+    the instance, owned by the operator the leaves run as, cannot meet that. Not decided:
+    whether a hardened install excludes `pdca_ext/`, whether such code is installed outside
+    the instance, or whether the row treats it otherwise.
+11. **[OPEN] Where packaging sits in the roadmap.** Architecture §9 puts this work on no
+    milestone and does not order it against the migration steps. Step 3 (role extraction,
+    planned ADR-0011) and
+    [#1058](https://github.com/eduralph/pdca-harness/issues/1058) (task prompts, on
+    milestone 0.61.1) change the role bodies and prompts that the companion makes overlay
+    surfaces, and step 5 defines `pdca_ext/` (open question 10). Not decided: the
+    milestone, and whether packaging follows those steps or fixes their file layout first.
+12. **[OPEN] The offline hash-record policy.** Item 4 decides that an unreachable record
+    ("offline, an API failure") fails closed, and "Deferred to implementation" leaves open
+    whether a stored copy lets an offline check succeed. Both cannot stand: either a stored
+    copy counts as the record and an offline start passes, or every start needs the host
+    that holds the release. Not decided: which, and so whether an outage of that host stops
+    every package instance.
+13. **[OPEN] Graduation criteria that cannot be checked.** "No PyPI collaborator holds an
+    upload token" names a state of personal accounts that no test of this repository can
+    read. "Hold unchanged for a package instance" names scenarios (Q1, Q7–Q10) and no test
+    that shows it. The first packaged final is also the first use of the real publishing
+    path, as no candidate may be uploaded before a final exists, while "Alternatives
+    considered" rejects candidates kept off PyPI. Not decided: the evidence each criterion
+    takes, and how the first release is rehearsed.
 
 ### Deferred to implementation
 
@@ -535,25 +646,27 @@ decide them.
     `pdca_harness/` that `RECORD` does not list, such as a dropped `.pth` file.
   - Include a bundle root outside the instance (`[paths].bundle_root`, `PDCA_BUNDLE_ROOT`)
     in the refused write roots, as the builder's fence already names it
-    (`leaves.py:4532-4537`).
+    (`template/src/pdca_harness/do_safety.py:1150-1155`).
   - Positively identify the driver's location and install mode before applying either rule
     of item 4: how it detects its install mode and source, how it tells a release wheel
     from a wheel built elsewhere and an ejected instance's own rendered source from any
     other, where the hardened declaration is kept, and how often it re-checks. What happens
     when it cannot tell is decided.
-  - Reuse `_root_owned_unwritable` (`leaves.py:668`) rather than re-deriving it, applied to
+  - Reuse `_root_owned_unwritable` (`leaves.py:726`) rather than re-deriving it, applied to
     each parent as [#1079](https://github.com/eduralph/pdca-harness/issues/1079) asks of the
     sandbox copy.
   - How the driver gets the release's hash record and when it checks. Options: fetched at
-    install and stored beside the package, or fetched per check over `urllib` (ADR-0008).
+    install and stored beside the package, or fetched per check over `urllib` (ADR-0024).
     Also open: whether a stored copy lets an offline check succeed. The policy for an
-    absent or unreachable record is decided (item 4).
+    absent record is decided (item 4); for an unreachable one the two meet in open
+    question 12.
   - How the record's origin is established: that the approved run made it, and that its
     publishing job published it. Options: build-provenance attestations by those two
     admitted jobs at the tag, with release tags reserved to the maintainer, as draft 0006
-    lays out for its own release assets (`0006-least-privilege-agent-identity.md:510-511`,
-    `:518-557`), checked with `gh`; or signatures by a key that only the two tag-only
-    environments' admitted jobs receive (`:585-591`), checked against a public key kept
+    lays out for its own release assets (draft 0006, section 3, "Tags and releases"),
+    checked with `gh`; or signatures by a key that only the two tag-only environments'
+    admitted jobs receive (draft 0006, section 4, "Secrets live only in environments"),
+    checked against a public key kept
     outside PyPI. Either is made in an admitted job, the only kind that holds such a
     credential (item 7). Also open: how a check establishes that it runs inside the
     approved run's suites. What a check does when it cannot establish either is decided
@@ -565,7 +678,7 @@ decide them.
     or an interpreter started so that its path holds only the environment and the stdlib.
   - Where a hardened install lives. Options: one root-owned environment per host under
     `/usr/local/lib/pdca-harness/` (`template/scripts/install-leaf-sandbox.sh:36`) beside
-    `sandbox-bin`, which must hold `bwrap` alone (`leaves.py:693-718`); one per release
+    `sandbox-bin`, which must hold `bwrap` alone (`leaves.py:751-776`); one per release
     behind a stable link, so an upgrade does not change code under a running flow
     (`docs/10-upgrading-an-instance.md:87-90`); or the service account's own home.
 - **Release and CI.**

@@ -16,6 +16,8 @@ tags:
 > is never edited — a later proposal supersedes it, recorded in `../proposals/README.md`.
 > If a decision is foundational rather than a change, it may instead warrant an ADR.
 
+Code references are to `main` @ `02a45db`.
+
 ## Motivation
 
 ADR-0020 decides what the bug track does, ADR-0021 where its jobs run and what the driver
@@ -34,19 +36,24 @@ instance's own failing simulation seeds.
 
 Four phases. Each ends with something an instance can turn on. ADR-0020, ADR-0021 and the
 spec (as draft) must be Accepted before phase 1 starts; phase 0 may proceed while they are
-Proposed, because nothing in it executes a stranger's code.
+Proposed, because nothing in it executes a stranger's code. Whether that gate can be met as
+written is open (open question "The phase gate"), and so is how much of the plan waits for
+the proposals that would replace parts of ADR-0021 (open question "ADR-0021 as written").
 
 ### Phase 0 — record, intake and the driver container (no runner)
 
 1. **Triage mark.** ADR-0017's bot sets a visible label for a possible undisclosed
-   vulnerability (#852).
+   vulnerability (#852). That bot runs on this repository only (open question "Triage on
+   the target").
 2. **Bug record module.** A stdlib-only reader, validator and writer for `bug-record/v1`
-   (ADR-0008): structure, ownership, leaf-output files, sanitization of summary and
+   (ADR-0024): structure, ownership, leaf-output files, sanitization of summary and
    questions, and the detached HMAC. Its tests run the spec's conformance vectors.
 3. **Configuration.** The `pdca.toml` keys of the track: on/off, poll schedule, per-batch
    limit, `track:go` required or not, job limit, intake cutoff and lifetime, `runs`,
    attempts, test directories, the runner command per test kind, protected paths,
-   supported releases, the redaction list, the MAC key's location. They move behind the
+   supported releases, the fix direction (main first or release first, ADR-0020 section 4),
+   the area list and the byte limit at which issue text is cut (spec §3 and §2), the
+   redaction list, the MAC key's location. They move behind the
    `Policy` protocol when step 5 (#714) lands.
 4. **`doctor` checks.** Private vulnerability reporting enabled on the target repository;
    `job_limit ≤ lifetime − intake_cutoff`; the `track:*` labels present; the MAC key present
@@ -54,8 +61,12 @@ Proposed, because nothing in it executes a stranger's code.
 5. **Poll and batch commands.** Eligibility (labels, `track:go`, the vulnerability mark,
    `track:paused`), label state, the per-batch limit, job claims under `process/` with
    leases, reclaiming and retry counting (ADR-0020 §2, §11, §12). In this phase a batch
-   runs Summarize only, in the existing OS sandbox for read-only leaves on the driver's
-   host, since Summarize executes nothing; it moves to the runner in phase 1.
+   runs Summarize only, on the driver's host, since Summarize executes nothing; it moves
+   to the runner in phase 1. The harness has no sandbox of its own to put that leaf in:
+   what confines a Check leaf today is the leaf CLI's own sandbox, set up through seeded
+   settings or argv (`template/src/pdca_harness/leaf_confine.py`), and it confines the
+   commands a leaf runs, so it adds nothing for a leaf with no tools. Whether Summarize
+   may run there at all in this phase is open (open question "Summarize in phase 0").
 6. **Summarize.** A role (data, per ADR-0011 once it exists; a prompt file until then)
    with no tools beyond the issue text it is given. Output through `summarize.out.json`
    only.
@@ -64,7 +75,8 @@ Proposed, because nothing in it executes a stranger's code.
    before.
 8. **Driver image.** `deploy/driver/` rendered into instances: a container image of the
    rendered instance plus the driver, started by a schedule, reporting back by webhook. No
-   leaf runs in it.
+   leaf runs in it, which item 5 does not yet square with (open question "Summarize in
+   phase 0").
 
 At the end of phase 0 an instance can run the poller in its driver container and get a
 sanitized, MAC-protected record and a readable README for each eligible bug, and nothing
@@ -75,7 +87,8 @@ else.
 1. **Runner backend.** The one-runner-per-batch `LeafRunner` of ADR-0021 for Google Cloud,
    talking to the provider through `gcloud`; the reference infrastructure in
    `deploy/bug-track/gcp/`; the runner image (Packer) with the job agent, gVisor and
-   rootless Podman; the dependency-cache job on the target's `main`.
+   rootless Podman; the dependency-cache job on the target's `main`. This is ADR-0021 as it
+   stands (open question "ADR-0021 as written").
 2. **Job kinds.** Produce containers (gVisor, egress to the model endpoint only) and verify
    containers (plain, no network, `git archive` export, fresh tree per run); the fixed
    member list of result bundles and the driver's filtered extraction.
@@ -93,7 +106,8 @@ else.
 
 At the end of phase 1 every eligible bug has a verified red test or a verified reason it
 has none, a target ref and a routing decision, and the bundle pull request opens with the
-test only (ADR-0020 §7); no fix is built yet.
+test only (ADR-0020 §7); no fix is built yet. The bundle pull request itself is item 3 of
+phase 2 (open question "The bundle pull request in phase 1").
 
 ### Phase 2 — the fix, the bundle pull request and publish
 
@@ -124,7 +138,8 @@ test only (ADR-0020 §7); no fix is built yet.
 1. **Internal sources only.** On getwyrd/wyrd-pdca, the track takes only failing tests from
    the instance's own scheduled runs (`source.kind` `"scheduled-run"`): no stranger wrote
    any of the input. Cold and warm build times are measured here, before the job limit is
-   treated as a budget.
+   treated as a budget. No earlier phase builds this intake (open question "The
+   scheduled-run intake").
 2. **Public issues, `track:go` required.** The poller is opened to public issues the
    maintainer has marked, with automatic Fix allowed only outside protected paths.
 3. **Review.** After the first 20 bugs, or two months, whichever comes first, the telemetry
@@ -189,9 +204,16 @@ tracker text as hostile. What keeps it contained is decided in ADR-0020 (record-
 downstream, `track:go`, protected paths, vulnerabilities kept out, the bundle pull request
 as the accept), ADR-0021 (produce / verify / decide, credential-free containers, a driver
 container with scoped credentials) and the spec (ownership, sanitization as hygiene, MAC).
-Three weaknesses of the current cycle that the track would otherwise inherit are filed
-against the harness independently: #853, #854, #855. The repository has no separate
-threat-model file; §8.10 is updated in phase 2, when the path exists.
+Three weaknesses of the ordinary cycle that the track would otherwise inherit were filed
+against the harness independently, and 0.60 and 0.61 closed them. The publisher leaf now
+works on a copy of the target with no remote, without the forge and git variables (#853).
+What a builder writes into the bundle is refused or ignored, and a gate row whose command
+touches evidence voids the run (#854). A claude or codex reviewer's re-run is sandboxed and
+denied the credential locations (#855). Still open for ordinary cycles: bundle evidence has no
+lasting provenance (#1287), the interactive leaves have no OS sandbox (#551), and a
+gemini, antigravity or custom-family Check leaf is not confined (#982).
+The repository has no separate threat-model file; §8.10 is updated in phase 2, when the
+path exists.
 
 ## Backward compatibility
 
@@ -216,3 +238,57 @@ threat-model file; §8.10 is updated in phase 2, when the path exists.
   fewer bug reports than Wyrd.
 - **[OPEN]** Whether the required check on the bundle pull request is a workflow in the
   pdca repository that reads the branch, or a status the driver posts (ADR-0020 open item).
+- **[OPEN]** **The accept and C6.** ADR-0020 §7 makes the merge of the bundle pull request
+  the §9 decision and lets a required check stand in for the C6 guard. ADR-0004's guard
+  reads the open rows of §6 in `SUMMARY.md`, whereas the maintainer ticks a checklist in
+  the pull request body, the record has no member for §6 items (spec §1), and spec §10
+  forbids reading state back from rendered Markdown. Phase 2's criteria test that the
+  check stays red; they do not say what the driver records when a pull request is merged
+  with an item unticked, or how `doctor` knows the check is required on the pdca
+  repository.
+- **[OPEN]** **The phase gate.** The gate before phase 1 asks for ADR-0020 and ADR-0021 to
+  be Accepted. An ADR is accepted only when no **[OPEN]** item is left (ADR index, step 6),
+  and ADR-0021 leaves the model-key gateway to the pilot's spend data (§3), which phase 3
+  produces, and the seam's contract to ADR-0010 (§5), which step 2 (#711) writes. The spec
+  has no Accepted state either: ADR-0018 gives it draft and stable, and this plan stamps
+  it stable only when all four phases are done. Either the gate names another condition,
+  or those open items are settled or moved before phase 1.
+- **[OPEN]** **ADR-0021 as written.** This plan builds on ADR-0021 as it stands: one
+  runner per batch, the taint rule, the driver container with a deploy key. Proposal 0005
+  (draft) replaces the runner with one job VM per job on a dedicated job host, drops the
+  taint rule, adds a collect margin to the `doctor` inequality and leaves open where the
+  driver runs; it asks for phase 1 of this plan to be rewritten before it starts. Proposal
+  0006 (draft) replaces the deploy key with tokens from a minter. Phase 0 items 4 and 8
+  and phase 2 item 4 rest on the same decisions, so which items of this plan wait for
+  them is open.
+- **[OPEN]** **Summarize in phase 0.** Phase 0 runs Summarize on the driver's host for
+  every eligible issue, and eligible issues are public ones a stranger wrote. That is
+  against two of this plan's own rules (no leaf on stranger-shaped input before it can run
+  in a container that holds no credential; real public issues only after inputs nobody
+  outside wrote), against ADR-0021 §4 (the driver container runs no leaf, and its
+  credential table has no model credential) and against item 8 of the phase. Either
+  phase 0 stops before Summarize, or runs it on the instance's own inputs only, or the
+  rules state the exception and what holds a tool-less leaf next to the driver's
+  credentials.
+- **[OPEN]** **The scheduled-run intake.** Phase 3 starts on `source.kind`
+  `"scheduled-run"` only, but no item of phases 0 to 2 builds that intake: the poll of
+  phase 0 lists issues. ADR-0020 §2 speaks of issues filed by the instance's own scheduled
+  runs, while spec §2 requires `issue` to be `null` for that kind and identifies it by
+  `run`. ADR-0020 §1 has such failures enter at stage 4, and the spec names only the
+  Summarize and Reproduce leaves as writers of the mandatory `summary` and
+  `reproduction.test` (§1, §7), so who writes them for a scheduled run is undecided. A
+  pilot on this path also never runs Summarize or Reproduce, so those two stages would
+  first run on public issues.
+- **[OPEN]** **Triage on the target.** Eligibility needs a `priority:*` label, and the
+  vulnerability filter needs the mark of #852; ADR-0017's triage sets both. That bot is
+  tooling of this repository (`.github/triage/`, `.github/workflows/triage-priority.yml`).
+  The template renders one workflow, `template/.github/workflows/check-gates.yml.jinja`,
+  and the issues the track reads are on the target repository, which is not rendered at
+  all. Who runs triage on a target, and with which credential, is undecided; ADR-0020's
+  open item on Summarize and the classification touches it.
+- **[OPEN]** **The bundle pull request in phase 1.** Phase 1 ends with the bundle pull
+  request opened with the test only, but the bundle pull request, its body and its
+  required check are item 3 of phase 2, and delegation (item 6 there) lists the test-only
+  pull request again. Phase 1's graduation criteria do not mention it. Either that item
+  moves to phase 1, or phase 1 ends with the test recorded in the bundle and no pull
+  request.
