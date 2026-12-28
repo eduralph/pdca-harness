@@ -1214,8 +1214,10 @@ class NothingPlanted(_Case):
                     if killed:
                         self._killed(*args, code=code)
                         self.assertTrue((d / "signoff-decision").exists(), "no session ran")
-                        self.assertEqual((self._reads(), self._records()),
-                                         (state.AWAITING_SIGNOFF, []))
+                        # The session's own record, which took the place of the other (#1296).
+                        self.assertEqual(json.loads(self._record().read_bytes())["window"],
+                                         "sign-off")
+                        self.assertEqual(self._reads(), state.AWAITING_SIGNOFF)
                     got = self._pdca(*args, code=code)
                     self.assertEqual((self._reads(), self._records()), (state.DISCONTINUED, []),
                                      got.stderr)
