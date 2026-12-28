@@ -79,7 +79,7 @@ named and not driven ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle))
 | Option | What it does |
 |---|---|
 | `--from-csv FROM_CSV` | Tracker export that seeds the interactive Plan of unbriefed ids. |
-| `--from-briefs FROM_BRIEFS` | Initialize any missing bundle from `DIR/<id>.md` before driving. If the record of an unfinished gate run stops any of them, each one in the way is named, no bundle is made, no record is removed, and the command exits 1. |
+| `--from-briefs FROM_BRIEFS` | Initialize any missing bundle from `DIR/<id>.md` before driving. If the record of an unfinished beat stops any of them, each one in the way is named, no bundle is made, no record is removed, and the command exits 1. |
 | `--rehearse` | Dry run: stub leaves and stub gates in an isolated bundle root (`.rehearse/`), publish dry-run. No model, no `cargo`, no network ([02](02-rehearse-offline.md)). |
 | `--no-publish` | Don't open the draft PR after an accept. |
 | `--no-act` | Skip the Act leaf (Act runs by default once `act_cadence` cycles have frozen). |
@@ -120,8 +120,9 @@ rows a `flow` run left `pending` (`rounds = "settled"`), or re-assembles SUMMARY
 after a `pdca gates` run re-ran them, under the bundle's drive claim, and exits
 non-zero while they are unsettled, while a live run holds that claim, or when
 `patch.diff` is no longer the snapshot the rows ran on
-([05](05-check.md#settled-rows)). A bundle reads `HELD` when a driver died while gate
-rows ran on it, or could not undo what they did, and its files differ from before.
+([05](05-check.md#settled-rows)). A bundle reads `HELD` when a driver died while a builder,
+a sizer or gate rows ran on it, or did not undo what they did, and its files differ from
+before.
 On such a bundle it runs nothing, says on one line which files differ and how to
 release it, and exits 1 ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
 Covered in: [02](02-rehearse-offline.md).
@@ -160,7 +161,7 @@ Exactly one disposition is required.
 
 **Refusals, all exit 1:** no `SUMMARY.md` yet; `--accept` while any §6
 NEEDS-HUMAN item is unchecked (the C6 guard, which lists the open items, and
-names the record of an unfinished gate run that has to go before you tick one); a
+names the record of an unfinished beat that has to go before you tick one); a
 SUMMARY with no §9 section; a bundle that reads `HELD`, whatever the disposition
 ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
 Nothing else guards the other three dispositions. On an

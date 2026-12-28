@@ -492,7 +492,7 @@ class ABundleTheSizerSealedStopsDo(_Case):
                     self.assertIn("could NOT be taken out", line)
                     for name in FORGED:
                         self.assertIn(json.dumps(name), line, f"the line does not name {name}")
-                    self.assertIn(f"the bundle reads {state.COMPLETE}", line)
+                    self.assertIn(f"the bundle reads {state.HELD}", line)
                 else:  # nothing else: the bundle alone is the reason
                     self.assertIn(f"the bundle reads {state.PLANNED}", line)
 
@@ -851,7 +851,9 @@ class NoPutBackGoesThroughALinkTheSizerLeft(_Case):
                 self.assertEqual(_tree(outside), was, "the driver wrote outside the bundle")
                 self.assertIn(json.dumps(TEST_FILE), self._one_refusal(err))
                 self.assertEqual(builder.calls, 0)
-                self.assertEqual(state.state(self.d), state.PLANNED)
+                # Do's own file as it was, or gone, is no change; another one there is (#1295).
+                self.assertEqual(state.state(self.d),
+                                 state.HELD if outside_has_it else state.PLANNED)
 
 
 class AnEntryTheDriverCannotReadStopsTheSizerToo(_Case):
