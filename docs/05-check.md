@@ -745,13 +745,23 @@ and so does a `brief.md` you revise before its Do. So when `pdca signoff --accep
 `pdca run` or `pdca flow` leaves you open §6 rows and such a record is there, it
 names that file too. Once the old row has ended, delete the file first, and tick
 after that. No command tells you so before you revise a `brief.md`: if a gate run
-was killed on a bundle that had no Do yet, look in `.unfinished-beats/` first. If
-you have already made the edit and nothing else changed, deleting the record is the
-way out: putting the file back would undo your edit.
+or a Do was killed on a bundle that is still to be built, look in
+`.unfinished-beats/` first. If you have already made the edit and nothing else
+changed, deleting the record is the way out: putting the file back would undo your
+edit.
 
 If the driver judged the rows' work and found nothing wrong, and only the record
 could not be removed (its directory is not writable, say), nothing goes on from
-there either, and the line says so: delete the file it names by hand.
+there either, and the line says so: delete the file it names by hand. The driver
+notes in the record that it was judged, so the bundle reads as its files say, and
+each later command says the same of it until it is gone. Only what changes after
+that holds the bundle.
+
+**A Do's builder and a sizer pass have such a record too** (issue #1295). Each lies in the
+same place, holds the bundle in the same way and is released in the same way; its line names
+the builder or the sizer where this section says the row. A Do has one for each sizer pass,
+then one for its builder. What each of them covers, and when a refused Do leaves its record
+behind, is in [04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976).
 
 The record belongs to one host, as a drive claim does: a clone has none. It is
 found by the bundle's path under the bundle root, so renaming the instance
@@ -763,9 +773,8 @@ The empty `.lock` and `.settling` files beside a record are never deleted. A hel
 bundle you move away by hand, to `completed/` too, leaves its record behind and is
 released, as by deleting the record.
 
-Not covered yet: a driver killed while a builder, a sizer or a sign-off session
-runs (#1295, #1296), and these commands, which neither name the record nor remove
-it (#1297):
+Not covered yet: a driver killed while a sign-off session runs (#1296), and these
+commands, which neither name the record nor remove it (#1297):
 
 - those for a bundle that was accepted, such as `publish` and `cleanup`;
 - `pdca split`: it splits a held bundle all the same, and what it writes beside a

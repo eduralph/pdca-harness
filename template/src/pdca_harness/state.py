@@ -32,9 +32,9 @@ DISCONTINUED = "DISCONTINUED"  # sign-off chose discontinue — deliberately aba
 RESOLVED = "RESOLVED"  # briefless tracker bundle; notes.json records a terminal tracker resolution
 # Never read off the bundle's own files, which are no evidence then (`hold`): what a `pdca flow`
 # run reads for a bundle it holds because a Do of that run named it, or the bundle root, as
-# changed (#1127); and what every command reads for a bundle whose gate rows were not judged,
-# or left something in it that the driver could not undo, until a human puts that right (#1294,
-# `unfinished`).
+# changed (#1127); and what every command reads for a bundle whose gate rows, builder or sizer
+# were not judged, or left something in it that the driver did not undo, until a human puts
+# that right (#1294, #1295, `unfinished`).
 HELD = "HELD"
 
 # States where the driver does nothing (human work, or done).

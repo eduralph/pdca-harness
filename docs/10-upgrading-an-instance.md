@@ -122,6 +122,8 @@ time its summary is assembled: "no reviewer record goes with this review". Setti
 **A bundle whose gate run was killed can now read `HELD` (issue #1294)** if its files
 changed, whether a row did that or you did since then, by ticking a box in `SUMMARY.md`, say;
 [11](11-troubleshooting.md#a-bundle-stops-where-you-did-not-expect) says how to release it.
+So can one whose builder or sizer was killed, and one whose Do was refused with something
+left in it that was not undone, which a re-run used to build on or believe (issue #1295).
 Nothing needs migrating, but if you keep your own `.gitignore`, add `.unfinished-beats/`.
 
 **A codex Check leaf that turns its sandbox off is refused (issue #981).** The
