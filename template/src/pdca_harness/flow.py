@@ -29,6 +29,7 @@ import sys
 import threading
 from collections.abc import Collection, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, hold, integrate,
                lane, leaves, merge, merged, preflight, publish, queue, signoff, size_signal,
@@ -140,7 +141,7 @@ def _repair_unsignable(d: Path, *, action: str, today: str, why: str) -> str | N
     return REASSEMBLE if kept else None
 
 
-#: What :func:`_put_back_signoff` answers when §9 reads as it did before the sign-off session,
+#: What :func:`_put_back_all` answers when §9 reads as it did before the sign-off session,
 #: or there is no SUMMARY.md: the session's decision is applied as usual. Otherwise it is
 #: :data:`REASSEMBLE` (the file was moved aside) or :data:`UNRESTORED`.
 PUT_BACK = "put-back"
@@ -149,7 +150,9 @@ PUT_BACK = "put-back"
 UNRESTORED = "unrestored"
 #: :func:`_apply_decision` outcome meaning "nothing was recorded, and the decision stays on
 #: disk": the record of an unfinished gate run (#1294) kept the run from its first write to the
-#: bundle, and a line has said so. The run does not try again.
+#: bundle, and a line has said so. The run does not try again. So too where the record of the
+#: bundle's own sign-off session could not be written, or not removed (#1296); but with
+#: SUMMARY.md moved aside by then, the decision is gone with it (:func:`_end_signoff`).
 UNSETTLED = "unsettled"
 #: What a line about an outcome found in §9 after a session says of it.
 _NOT_BELIEVED = ("that outcome was not the driver's (only `signoff.record`, after the C6 guard, "
@@ -157,35 +160,153 @@ _NOT_BELIEVED = ("that outcome was not the driver's (only `signoff.record`, afte
                  "another shell while the session was open, sign off again")
 
 
-def _signoff_before(bundles: list[Path]) -> dict[str, str | None]:
-    """Each bundle's SUMMARY.md before a sign-off session, by name: what :func:`_put_back_all`
-    restores §9 from once it ends (#710). None: there was none to read, so nothing shows what §9
-    was."""
-    before: dict[str, str | None] = {}
+class _Offered(NamedTuple):
+    """One bundle that a sign-off session is offered (:func:`_open_signoff`)."""
+    names: tuple[Path, ...]              # what the session has it by: itself, and a link to it
+    before: str | None                   # its SUMMARY.md until then (:func:`_signoff_before`)
+    window: unfinished.Window | None     # the record of that on disk; None for a stub sign-off
+
+
+def _signoff_before(d: Path) -> str | None:
+    """``d``'s SUMMARY.md before a sign-off session: what :func:`_put_back_all` restores §9 from
+    once it ends (#710). None: there was none to read, so nothing shows what §9 was."""
+    with contextlib.suppress(Exception):
+        return (d / "SUMMARY.md").read_text(encoding="utf-8")
+    return None
+
+
+def _open_signoff(cfg: Config, bundles: list[Path], unsettled: set[str]
+                  ) -> tuple[list[Path], dict[str, _Offered]]:
+    """The last thing before a sign-off session over ``bundles``: record on disk, for each, what
+    its §9 was before (#1296, :func:`unfinished.open_window`), so that a later command holds the
+    bundle where this run dies before it has compared that itself. In one step that record takes
+    the place of one an unfinished beat left. Returns those that the session may be offered, and
+    by name what of each; the names of one bundle, as a link to it is one, share an entry. A bundle
+    for which that fails, in whatever way, is not among them: it has a line for each of its names,
+    and these go into ``unsettled``. The others go on. A stub sign-off starts no process, so there
+    it is only the leftover record that goes, before the stub writes (#1294).
+
+    An interrupt in here undoes it for all of them, as no session is started then: each record
+    goes, and what stood there before is put back."""
+    opened: list[unfinished.Window] = []
+    # The `try` is around one call, as CPython can miss a ^C that lands where a loop in it jumps
+    # back: what gets out of the loops in there lands here all the same.
+    try:
+        return _open_each(cfg, bundles, unsettled, opened)
+    except BaseException:
+        for window in opened:
+            window.undo()
+        raise
+
+
+def _open_each(cfg: Config, bundles: list[Path], unsettled: set[str],
+               opened: list[unfinished.Window]) -> tuple[list[Path], dict[str, _Offered]]:
+    """:func:`_open_signoff`, but for the interrupt: each window is in ``opened`` from before its
+    first record is written."""
+    same: dict[Path, list[Path]] = {}      # the directory they lead to → a bundle's names
     for d in bundles:
-        before[d.name] = None
-        with contextlib.suppress(Exception):
-            before[d.name] = (d / "SUMMARY.md").read_text(encoding="utf-8")
-    return before
+        same.setdefault(_real(d) or d, []).append(d)
+    offered: dict[str, _Offered] = {}
+    for names in same.values():
+        before, window = _signoff_before(names[0]), None
+        try:
+            if cfg.signoff.mode == "command":
+                window = unfinished.open_window(
+                    names[0], unfinished.signoff_entries(before), window=unfinished.SIGNOFF,
+                    also=names[1:], opened=opened)
+            elif not unfinished.may_write_all(names, "flow"):
+                continue
+        except Exception as exc:  # noqa: BLE001 — its own bundle's alone, as in `_isolate`
+            why = (str(exc) if isinstance(exc, unfinished.Unrecorded) else
+                   f"what its §9 is now could not be recorded on disk ({type(exc).__name__}: "
+                   f"{exc}), so no session is started over it")
+            for d in names:
+                print(f"flow: {d.name} — not offered for sign-off: {why}.", file=sys.stderr)
+            continue
+        offered.update(dict.fromkeys((d.name for d in names),
+                                     _Offered(tuple(names), before, window)))
+    # In here, so that nothing is left to do between the records and the session.
+    unsettled.update(d.name for d in bundles if d.name not in offered)
+    return [d for d in bundles if d.name in offered], offered
 
 
-def _put_back_all(bundles: list[Path], before: dict[str, str | None], *,
-                  today: str) -> dict[str, str]:
-    """:func:`_put_back_signoff` for each bundle a session covered, by name. Never raises: it
+def _put_back_all(offered: Mapping[str, _Offered], *, today: str) -> dict[str, str]:
+    """:func:`_end_signoff` for each bundle a session was ``offered``, by name. Never raises: it
     runs in a ``finally``, where a raise would replace the session's own exception."""
     out: dict[str, str] = {}
-    for d in bundles:
-        try:
-            out[d.name] = _put_back_signoff(d, before.get(d.name), today=today)
-        except Exception as exc:  # noqa: BLE001 — not shown to be as before: apply nothing
-            out[d.name] = _unrestored(d, f"{type(exc).__name__}: {exc}")
+    for one in offered.values():
+        if one.names[0].name not in out:     # not once more for a bundle's other name
+            out.update(dict.fromkeys((d.name for d in one.names), _end_signoff(one, today=today)))
     return out
 
 
-def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
+def _end_signoff(one: _Offered, *, today: str) -> str:
+    """The sign-off session over bundle ``one`` has ended: put §9 back
+    (:func:`_put_back_signoff`), and then end its window (:func:`_open_signoff`). Its record goes
+    once §9 reads as before or the file is aside, so before any decision is applied. It stays with
+    a bundle that is :data:`UNRESTORED`, and holds that for every later command too: whatever §9
+    reads then, unless §9 is all that is wrong (:func:`_only_section_9`). So is one in which it
+    shows a difference that :func:`signoff.put_back_signoff` did not: a process the session left
+    running can have written §9 once more, and in a bundle the session shut that one finds no
+    SUMMARY.md (``Path.exists`` from Python 3.14 on). Where nothing differs, but the record cannot
+    be removed, the run neither applies a decision nor reassembles the bundle beside it
+    (:data:`UNSETTLED`).
+
+    One answer for all the names of the bundle, with a line for each where the run stops at it:
+    what it may not do under one, it may not do under another. §9 is put back under each, as the
+    session can have made a link lead elsewhere."""
+    after, what = PUT_BACK, ""
+    for d in one.names:
+        try:
+            now, what = _put_back_signoff(d, one.before, today=today)
+        except Exception as exc:  # noqa: BLE001 — not shown to be as before: apply nothing
+            now, what = UNRESTORED, (f"could not {_PUTS_BACK} ({type(exc).__name__}: {exc}), nor "
+                                     "move the file aside")
+        after = after if now == PUT_BACK else now
+        if after == UNRESTORED:
+            break
+    stays = "" if one.window is None else one.window.close(
+        keep=after == UNRESTORED, only_9=lambda: _only_section_9(one, what))
+    if after != UNRESTORED:
+        if not stays:
+            return after
+        if one.window.stuck:
+            stops, then = (("does not reassemble the bundle", "the bundle reassembles then")
+                           if after == REASSEMBLE else
+                           ("applies nothing of it", "a decision it left is applied then"))
+            for d in one.names:
+                with contextlib.suppress(Exception):
+                    print(f"flow: {d.name} — the sign-off session has ended, and this run "
+                          f"{stops}.{stays} Then re-run: {then}.", file=sys.stderr)
+            return UNSETTLED
+        what = "SUMMARY.md §9 cannot be shown to read as it did before the sign-off session"
+        if len(one.names) > 1:
+            what += f" under each name of the bundle ({', '.join(d.name for d in one.names)})"
+    for d in one.names:
+        _unrestored(d, what, stays, kept=one.window is not None and d.name not in one.window.unkept)
+    return UNRESTORED
+
+
+def _only_section_9(one: _Offered, what: str) -> bool:
+    """Is §9 all that is wrong in SUMMARY.md, under each name of bundle ``one``, after the sign-off
+    session (:func:`signoff.only_signoff_differs`)? Not where ``what`` could not be done is to open
+    a §6 row again: one that the session moved into §9 went as that was put back, so SUMMARY.md
+    does not show it any more. Raises where one cannot be read."""
+    before = one.before
+    return before is not None and _OPENS_AGAIN not in what and all(
+        signoff.only_signoff_differs(before, (d / "SUMMARY.md").read_text(encoding="utf-8"))
+        for d in one.names)
+
+
+#: What :func:`_put_back_signoff` is to do, for a line that says it could not.
+_PUTS_BACK = "put SUMMARY.md §9 back as it was before the sign-off session"
+_OPENS_AGAIN = "open each §6 row again that the sign-off session hid"
+
+
+def _put_back_signoff(d: Path, before: str | None, *, today: str) -> tuple[str, str]:
     """Once a sign-off session over ``d`` has ended, however it ended, make §9 read as it did
     before the session (ADR-0025, #710); :data:`PUT_BACK`, :data:`REASSEMBLE` or
-    :data:`UNRESTORED`.
+    :data:`UNRESTORED`, the last with what could not be done.
 
     ``state.state`` reads COMPLETE straight from §9, and the session can write there. So an
     outcome it left in §9 — or one ``pdca signoff`` recorded from another shell while it was
@@ -193,10 +314,10 @@ def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
     ``signoff-decision`` is then applied by :func:`_apply_decision` exactly as it would have
     been, with every §6 row the session only hid open again for C6. When §9 cannot be shown to
     read as before, the file is moved aside so the bundle reassembles, its decision dropped; when
-    that fails too, the run holds the bundle.
+    that fails too, the caller holds the bundle (:func:`_unrestored`).
     """
     summary = d / "SUMMARY.md"
-    left, why, reopened = "", "", []
+    left, why, reopened, does = "", "", [], _PUTS_BACK
     changed: bool | None = None
     try:
         left = signoff.outcome_token(summary)
@@ -206,6 +327,7 @@ def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
         if changed is None:
             why = "it cannot be shown to read as it did"
         elif before is not None and summary.exists():
+            does = _OPENS_AGAIN
             reopened = signoff.reopen_hidden_rows(summary, before, after)
     except Exception as exc:  # noqa: BLE001 — not shown to be as before
         changed, why = None, f"{type(exc).__name__}: {exc}"
@@ -220,10 +342,10 @@ def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
         for row in reopened:
             print(f"flow: {d.name} — the sign-off session left this open §6 row where C6 does not "
                   f"read it, so it is open again: {row}", file=sys.stderr)
-        return PUT_BACK
+        return PUT_BACK, ""
     kept = _quarantine_summary(d, today)
     if kept is None:
-        return _unrestored(d, why)
+        return UNRESTORED, f"could not {does} ({why}), nor move the file aside"
     # The file is aside already, so a decision that cannot be removed is no reason to hold the
     # bundle: it reassembles, and C6 guards that decision like any other.
     decision = "the session's decision dropped"
@@ -233,26 +355,29 @@ def _put_back_signoff(d: Path, before: str | None, *, today: str) -> str:
         decision = (f"the session's {leaves.SIGNOFF_DECISION} could not be removed "
                     f"({type(exc).__name__}: {exc}), so remove it by hand or it is applied to "
                     f"the reassembled summary")
-    print(f"flow: {d.name} — could not put SUMMARY.md §9 back as it was before the sign-off "
-          f"session ({why}). SUMMARY.md kept as {kept.name}; {decision}; the bundle reassembles "
-          f"and is offered for sign-off again."
+    print(f"flow: {d.name} — could not {does} ({why}). SUMMARY.md kept as {kept.name}; {decision}; "
+          f"the bundle goes back to be reassembled and signed off again."
           + ("" if refused else f" If a §9 in it holds an outcome, {_NOT_BELIEVED}."),
           file=sys.stderr)
-    return REASSEMBLE
+    return REASSEMBLE, ""
 
 
-def _unrestored(d: Path, why: str) -> str:
-    """Hold ``d`` for the rest of the run: on disk its §9 may hold an outcome the driver did not
-    record. The line names the file to repair."""
+def _unrestored(d: Path, what: str, stays: str, *, kept: bool) -> None:
+    """Hold ``d`` for the rest of the run: on disk its SUMMARY.md may hold an outcome in §9 that the
+    driver did not record, or hide an open §6 row. The line says ``what`` went wrong and names the
+    file to repair, the record that holds the bundle for later commands too (#1296), and the ways
+    out; or, where none does or it was not ``kept`` as it was to be, what the end of its window said
+    (``stays``)."""
     summary = d / "SUMMARY.md"
-    hold.unrestored(d, summary)
+    # First, as the run's own hold line says whether a record is there for later commands.
+    held = kept and (unfinished.held_too(d) or stays)
+    hold.unrestored(d, summary, on_disk=bool(held))
     with contextlib.suppress(Exception):
-        print(f"flow: {d.name} — could not put SUMMARY.md §9 back as it was before the sign-off "
-              f"session ({why}), nor move the file aside: this run applies no decision to it "
-              f"and will not publish, fold or accept it. Repair {summary} by hand (put §9 back "
-              f"as the driver assembled it, or move the file away so the bundle reassembles) "
-              f"before any later command reads it.", file=sys.stderr)
-    return UNRESTORED
+        print(f"flow: {d.name} — {what}: this run applies no decision to it "
+              f"and will not publish, fold or accept it. Repair {summary} by hand"
+              + (f".{held or stays}" if held or stays else
+                 " (put §9 back as the driver assembled it, or move the file away so the bundle "
+                 "reassembles) before any later command reads it."), file=sys.stderr)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -874,17 +999,16 @@ def _signoff_and_apply(
     applied = _apply_recorded_decision(cfg, d, by=by, today=today, apply_now=apply_now)
     if applied not in (UNDECIDED, "blocked"):
         return applied
-    # A session has no record of its own on disk, so one an unfinished gate run left there goes
-    # first: it would take what the session writes for a row's (#1294).
-    if not unfinished.may_write(d, "flow"):
-        return UNSETTLED
     # What the session leaves in §9 is never believed (#710): §9 is put back however the
-    # session ends, a raise or ^C included, before anything reads it.
-    before = _signoff_before([d])
+    # session ends, a raise or ^C included, before anything reads it. If this run is killed
+    # first, the record of what §9 was says so (#1296); without that there is no session.
+    over, offered = _open_signoff(cfg, [d], set())
+    if not over:
+        return UNSETTLED
     try:
         leaves.run_signoff(d, cfg)
     finally:
-        after = _put_back_all([d], before, today=today)[d.name]
+        after = _put_back_all(offered, today=today)[d.name]
     if after != PUT_BACK:
         return after
     return _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
@@ -4368,9 +4492,15 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     drives it re-plans it before it sets that run's waves (:func:`_unpark`).
 
     ``unsettled`` (#1294): the run's names of bundles it may not write to because of the record
-    an unfinished gate run left. Each has had its line, and is not offered for sign-off again."""
+    an unfinished gate run left, or whose sign-off session has a record that could not be written
+    or removed (#1296). Each has had its line, which says what to do about it. It is not taken up
+    again, and the wave neither waits for it nor names it with the pass budget."""
     max_passes = cfg.max_passes if max_passes is None else max_passes
     unsettled = set() if unsettled is None else unsettled
+
+    def left(d: Path) -> bool:
+        return d.name in unsettled or _settled(d)
+
     names = {b.name for b in wave}
     _same_wave_starts(wave)
     used = 0
@@ -4389,7 +4519,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         # flag is this build-all's alone — no other Check reads it set.
         cfg.defer_settled_rows = cfg.auto_iterate
         try:
-            _build_all(cfg, [d for d in wave if not _replan_parked(d)])
+            _build_all(cfg, [d for d in wave if not _replan_parked(d) and d.name not in unsettled])
         finally:
             cfg.defer_settled_rows = False
         # Before the human sees the queue, take the bundles whose findings are purely
@@ -4400,8 +4530,9 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         auto_iterated = False
         if cfg.auto_iterate:
             for d in wave:
-                if _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
-                        cfg, d, by=by, today=today, apply_now=False)):
+                if d.name not in unsettled and _isolate(
+                        d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
+                            cfg, d, by=by, today=today, apply_now=False)):
                     auto_iterated = True
         # The settled round (#1040), whatever `cfg.auto_iterate` says now: a bundle that stops
         # for the human with gate rows still `pending` (or a settling run's marker, from a run
@@ -4411,8 +4542,8 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         # whose patch.diff is no longer the round's bytes, is named and left unsettled for this
         # run, never retried in it.
         for d in wave:
-            if (d.name in settle_failed or state.state(d) != state.AWAITING_SIGNOFF
-                    or not gates.unsettled(d)):
+            if (d.name in settle_failed or d.name in unsettled
+                    or state.state(d) != state.AWAITING_SIGNOFF or not gates.unsettled(d)):
                 continue
             if not _isolate(d, "settling the `pending` gate rows",
                             lambda d=d: driver.settle(d, cfg)):
@@ -4447,7 +4578,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 # Genuinely stuck (all terminal / planner declined an UNPLANNED) — but an
                 # ITERATE_* bundle here is progress the driver can no longer make. One the
                 # same-wave check settled is named with its own step instead (#782).
-                _warn_abandoned([d for d in wave if not _settled(d)],
+                _warn_abandoned([d for d in wave if not left(d)],
                                 why="a full pass made no progress")
                 _report_same_wave(wave)
                 return used
@@ -4473,12 +4604,10 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
             elif applied == UNSETTLED:
                 unsettled.add(d.name)
         for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
-            # As before a single sign-off (`_signoff_and_apply`): a record that cannot go keeps
-            # its bundle out of the session, and its line is out (#1294).
-            unsettled.update(d.name for d in chunk if not unfinished.may_write(d, "flow"))
-            chunk = [d for d in chunk if d.name not in unsettled]
-            before = _signoff_before(chunk)   # put back however the session ends (#710)
-            try:
+            # As before a single sign-off (`_signoff_and_apply`), with a record for each bundle
+            # (#1296): one that has none is kept out of the session, and its line is out.
+            chunk, offered = _open_signoff(cfg, chunk, unsettled)
+            try:   # §9 is put back however it ends (#710)
                 leaves.run_signoff_batch(cfg, chunk)
             except Exception as exc:  # noqa: BLE001 — a dropped session is not fatal
                 print(f"flow: sign-off session over {[b.name for b in chunk]} failed "
@@ -4491,13 +4620,15 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 for d in chunk:
                     _session_offered(d)
             finally:
-                after = _put_back_all(chunk, before, today=today)
+                after = _put_back_all(offered, today=today)
             for d in chunk:
-                if after[d.name] != PUT_BACK:
-                    continue   # moved aside, so it reassembles next pass, or held
-                _isolate(d, "sign-off", lambda d=d: _apply_decision(
-                    cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
-        if all(state.state(d) in _TERMINAL or _settled(d) for d in wave):
+                applied = after[d.name]   # or moved aside, so it reassembles next pass, or held
+                if applied == PUT_BACK:
+                    applied = _isolate(d, "sign-off", lambda d=d: _apply_decision(
+                        cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
+                if applied == UNSETTLED:
+                    unsettled.add(d.name)
+        if all(state.state(d) in _TERMINAL or left(d) for d in wave):
             _report_same_wave(wave)
             return used
     # Budget spent with work still in flight. An `iterate-do` recorded on the last allowed
@@ -4506,7 +4637,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     # left of the run's pool, and "exhausted after 1 pass(es); raise [driver].max_passes"
     # while that setting reads 20 is a contradiction to the operator it is addressed to.
     # A bundle the same-wave check settled is not waiting on the budget (#782).
-    _warn_abandoned([d for d in wave if not _settled(d)],
+    _warn_abandoned([d for d in wave if not left(d)],
                     why=f"pass budget exhausted after {max_passes} pass(es) — this "
                         f"wave's allowance out of the run's pool; raise "
                         f"[driver].max_passes / PDCA_MAX_PASSES / --max-passes")
@@ -4810,8 +4941,9 @@ def _drive_and_act(
     # their in-batch dependents and `Conflicts with` partners held by `_runnable`, as
     # `held_unpushed`'s are.
     held_conflict: dict[str, tuple[list[str], list[str]]] = {}
-    # Bundles the run stopped at because an unfinished gate run's record did not go (#1294):
-    # each is named on stderr with the file to delete.
+    # Bundles the run stopped at because an unfinished gate run's record did not go (#1294), or
+    # that of their own sign-off session could not be written or removed (#1296): each is named
+    # on stderr with what to do about it.
     unsettled: set[str] = set()
     accepted: list[Path] = []        # cumulative COMPLETE bundles, wave then name order
     integ: dict[tuple[str, str], str] = {}  # per-target (repo, base) → integration branch (#187)

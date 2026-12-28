@@ -50,11 +50,12 @@ reaches it — its lanes run under a copy of that context — and nothing of it 
 its files then stand.
 
 One hold outlives the run, and every command asks for it, in a run or outside one (#1294):
-gate rows, a builder or a sizer (#1295) ran on the bundle, the driver did not get to judge what
-they left, or did not undo all of it, and the bundle has not read as before since. That is on
-disk, beside the bundle (:mod:`unfinished`), and :func:`held` answers from it too
-(:data:`UNFINISHED`). It holds that bundle only, and nothing is held with it. The rest of this
-module speaks of the run alone:
+gate rows, a builder, a sizer (#1295) or a sign-off session (#1296) ran on the bundle, the driver
+did not get to judge what they left, or did not undo all of it, and the bundle has not read as
+before since. That is on disk, beside the bundle (:mod:`unfinished`), and :func:`held` answers
+from it too (:data:`UNFINISHED`). It holds that bundle only, and nothing is held with it. A bundle
+whose SUMMARY.md the run could not put right after a sign-off session is held both ways
+(:func:`unrestored`). The rest of this module speaks of the run alone:
 :func:`unheld` and :func:`holding` do not see that hold, and :func:`scheduled_conflicts` and
 :func:`scheduled_deps` have the brief of such a bundle read as it stands. A bundle the run
 holds itself is held for the run's own cause. Outside a run every function here but
@@ -87,12 +88,13 @@ NAMED_BY = "named by "
 #: The ``holds`` value of a bundle held because the run scheduled it to build on, or
 #: beside, a held bundle: ``held with issue_<B>``.
 HELD_WITH = "held with "
-#: The ``holds`` value of a bundle whose ``SUMMARY.md`` §9 the run could not put back after a
-#: sign-off session, nor move the file aside (#710, ``flow._put_back_signoff``): on disk it may
-#: read an outcome no ``signoff.record`` wrote.
+#: The ``holds`` value of a bundle whose ``SUMMARY.md`` the run could not put right after a
+#: sign-off session, nor move aside (#710, ``flow._put_back_signoff``): on disk its §9 may read an
+#: outcome no ``signoff.record`` wrote, or a §6 row that is still open be hidden from C6.
 UNRESTORED = "§9 not put back"
 #: The ``holds`` value of a bundle its record on disk holds (#1294, :mod:`unfinished`): gate
-#: rows, a builder or a sizer that ran on it were not judged, or not all they left was undone.
+#: rows, a builder, a sizer or a sign-off session (#1296) that ran on it were not judged, or not
+#: all they left was undone.
 UNFINISHED = "a beat on it was left unfinished"
 #: What :func:`held` answers for a bundle the run stopped but does not hold: its own Do named
 #: another bundle, the root, or the directory of the beats' records in it, and was refused. Never
@@ -171,7 +173,8 @@ class Run:
         self._everyone: set[str] = set()      # Dos that named the root (_ROOT: this record)
         # key → what its own Do named (_ROOT: the root; `unfinished.RECORD_DIR`: that directory)
         self._stopped: dict[str, set[str]] = {}
-        self._unrestored: dict[str, str] = {}   # key → its SUMMARY.md, §9 not put back (#710)
+        self._unrestored: dict[str, str] = {}   # key → its SUMMARY.md, not put right (#710)
+        self._on_disk: set[str] = set()       # …those their record holds after the run (#1296)
         # Each bundle the run scheduled → its edges as the run scheduled it: (its prerequisite
         # ids, its `Conflicts with` ids), or None where its brief did not read then. A key not
         # here was never on the run's schedule.
@@ -433,9 +436,9 @@ class Run:
                        or (why[len(HELD_WITH):], "it may depend on or `Conflicts with`"))
             return _held_line(name, on.rsplit("/", 1)[-1], how, pushed=pushed)
         if why == UNRESTORED:
-            return _line(key, f"its §9 could not be put back as it was before a sign-off "
-                              f"session, nor SUMMARY.md moved aside (#710), so "
-                              f"{self._unrestored[key]} is to be repaired", pushed=pushed)
+            return _line(key, f"its SUMMARY.md cannot be shown to be right again after a sign-off "
+                              f"session (#710), so {self._unrestored[key]} is to be repaired",
+                         pushed=pushed, on_disk=key in self._on_disk)
         if why == NOT_CHECKED:
             by = sorted(k for k in self._everyone if k and k != key)
             text = (f"{NOT_CHECKED}: this run could not work out what it holds, so it holds "
@@ -510,12 +513,18 @@ def _listing(root: str) -> list[str]:
     return sorted(keys)
 
 
-def _line(key: str, why: str, *, pushed: bool) -> str:
+def _line(key: str, why: str, *, pushed: bool, on_disk: bool = False) -> str:
     """The stderr line a bundle's hold begins with. It reads nothing of the bundle, so it
-    holds whatever state the Do left it in."""
+    holds whatever state the Do left it in. ``on_disk``: a record holds the bundle once the run
+    is over too, and the line that follows this one names it (``flow._unrestored``)."""
     name, iid = key.rsplit("/", 1)[-1], _id(key)
-    return (f"flow: {name} held — {why}: its state must not be trusted, so this run reads, "
-            f"builds, signs off, publishes, folds and reports nothing more from it (this run "
+    head = (f"flow: {name} held — {why}: its state must not be trusted, so this run reads, "
+            f"builds, signs off, publishes, folds and reports nothing more from it")
+    if on_disk:
+        return (f"{head}. Its record on disk holds it for later commands too; the next line says "
+                f"how to release it.{_stands(pushed)} `pdca sweep` reclaims any worktree this run "
+                f"left for it.")
+    return (f"{head} (this run "
             f"only: nothing on disk records the hold).{_stands(pushed)} Check it by hand before "
             f"any later command touches it, `pdca publish {iid}` included: each reads it as its "
             f"files now stand, so a later `pdca flow` may skip it as complete, build it from "
@@ -661,10 +670,11 @@ def named(d: Path, paths: Iterable[object]) -> None:
             run._stopped.setdefault(d.name, set()).add(_ROOT)
 
 
-def unrestored(d: Path, summary: Path) -> None:
+def unrestored(d: Path, summary: Path, *, on_disk: bool = False) -> None:
     """Hold bundle ``d`` for the rest of the current run, for :data:`UNRESTORED` (#710): its
-    line names ``summary``. Outside a run: nothing, the caller stops on its own. Never raises:
-    a bundle whose key cannot be worked out is held under its own name."""
+    line names ``summary``. ``on_disk``: its record holds it for later commands too (#1296), so
+    the line does not say otherwise. Outside a run: nothing, the caller stops on its own. Never
+    raises: a bundle whose key cannot be worked out is held under its own name."""
     run = _RUN.get()
     if run is None:
         return
@@ -673,6 +683,8 @@ def unrestored(d: Path, summary: Path) -> None:
         key = run._key(d) or key
     with run._lock:
         run._unrestored.setdefault(key, str(summary))
+        if on_disk:
+            run._on_disk.add(key)
     run.begin()
 
 
