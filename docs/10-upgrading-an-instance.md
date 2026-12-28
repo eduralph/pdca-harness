@@ -119,6 +119,11 @@ across the upgrade gets one §6 row that blocks accept, whatever the families, t
 time its summary is assembled: "no reviewer record goes with this review". Setting
 `family` does not clear it. Confirm by hand which vendors ran, then tick it.
 
+**A bundle whose gate run was killed can now read `HELD` (issue #1294)** if its files
+changed, whether a row did that or you did since then, by ticking a box in `SUMMARY.md`, say;
+[11](11-troubleshooting.md#a-bundle-stops-where-you-did-not-expect) says how to release it.
+Nothing needs migrating, but if you keep your own `.gitignore`, add `.unfinished-beats/`.
+
 **A codex Check leaf that turns its sandbox off is refused (issue #981).** The
 harness now runs a codex reviewer or `[[leaves.advisory]]` under a policy of its own,
 which keeps your credentials from the commands the leaf runs. The template's `argv`

@@ -73,12 +73,13 @@ is a single cycle; several ids run as [dependency waves](07-crosscutting.md#wave
 briefing any unbriefed id in one shared Plan session first; no ids plus
 `--from-csv` lets the planner pick the batch from the export. A split parent in
 the set hands its children to the run ([07](07-crosscutting.md#size--split)).
-Re-issuing the same command resumes a run that stopped.
+Re-issuing the same command resumes a run that stopped. A bundle that reads `HELD` is
+named and not driven ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
 
 | Option | What it does |
 |---|---|
 | `--from-csv FROM_CSV` | Tracker export that seeds the interactive Plan of unbriefed ids. |
-| `--from-briefs FROM_BRIEFS` | Initialize any missing bundle from `DIR/<id>.md` before driving. |
+| `--from-briefs FROM_BRIEFS` | Initialize any missing bundle from `DIR/<id>.md` before driving. If the record of an unfinished gate run stops any of them, each one in the way is named, no bundle is made, no record is removed, and the command exits 1. |
 | `--rehearse` | Dry run: stub leaves and stub gates in an isolated bundle root (`.rehearse/`), publish dry-run. No model, no `cargo`, no network ([02](02-rehearse-offline.md)). |
 | `--no-publish` | Don't open the draft PR after an accept. |
 | `--no-act` | Skip the Act leaf (Act runs by default once `act_cadence` cycles have frozen). |
@@ -119,7 +120,11 @@ rows a `flow` run left `pending` (`rounds = "settled"`), or re-assembles SUMMARY
 after a `pdca gates` run re-ran them, under the bundle's drive claim, and exits
 non-zero while they are unsettled, while a live run holds that claim, or when
 `patch.diff` is no longer the snapshot the rows ran on
-([05](05-check.md#settled-rows)). Covered in: [02](02-rehearse-offline.md).
+([05](05-check.md#settled-rows)). A bundle reads `HELD` when a driver died while gate
+rows ran on it, or could not undo what they did, and its files differ from before.
+On such a bundle it runs nothing, says on one line which files differ and how to
+release it, and exits 1 ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+Covered in: [02](02-rehearse-offline.md).
 
 ### `pdca init-issue` — seed a bundle from a brief you already wrote
 
@@ -154,8 +159,11 @@ Exactly one disposition is required.
 | `--no-publish` | Record the accept and stop at `COMPLETE`. |
 
 **Refusals, all exit 1:** no `SUMMARY.md` yet; `--accept` while any §6
-NEEDS-HUMAN item is unchecked (the C6 guard, which lists the open items); a
-SUMMARY with no §9 section. The other three dispositions are not guarded. On an
+NEEDS-HUMAN item is unchecked (the C6 guard, which lists the open items, and
+names the record of an unfinished gate run that has to go before you tick one); a
+SUMMARY with no §9 section; a bundle that reads `HELD`, whatever the disposition
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+Nothing else guards the other three dispositions. On an
 accept that publishes, the exit code is publish's. Covered in:
 [05](05-check.md#signing-off--the-four-dispositions), [05](05-check.md#the-c6-accept-guard).
 
@@ -218,7 +226,10 @@ One line per bundle, cheap-first: state, id, and markers — `[N NEEDS-HUMAN]`
 or `[cheap: confirm]` on a bundle awaiting sign-off, `[blocked-by: …]` for an
 unsatisfied `Depends on`, `[oversized]` from the size signal, and for a
 `COMPLETE` bundle `[PR <url>]` (with `↑<base>` when the PR is stacked),
-`[unpublished]`, or `[close: no PR]`. With an id, that bundle only. Exit 0.
+`[unpublished]`, or `[close: no PR]`. A bundle that reads `HELD` shows no marker,
+as none of its files is read: `pdca run <id>` prints which files differ and how to
+release it ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+With an id, that bundle only. Exit 0.
 Covered in: [index](README.md#the-whole-cycle-in-one-command), [05](05-check.md#publishing-the-accepted-change).
 
 ### `pdca queue` — the sign-off burn-down
@@ -291,7 +302,9 @@ CI step running `--working-tree` goes red on it too. After a Check round that
 deferred a `rounds = "settled"` row, a run on that bundle keeps the round's pin
 and cannot clear a refusal: accept waits for `pdca run <id>` to re-assemble
 SUMMARY from the rows it re-ran, and rows re-run on other bytes leave it refused
-until iterate-do ([05](05-check.md#settled-rows)). Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
+until iterate-do ([05](05-check.md#settled-rows)). On a bundle that reads `HELD` no
+row runs, one line says why, and the exit code is 1
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)). Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
 [05](05-check.md#the-gates-run-automatically).
 
 ### `pdca registry-check` — a manifest line must point at a touched path

@@ -32,7 +32,7 @@ from pathlib import Path
 
 from . import (act, assemble, autoiterate, brief, drive_claim, driver, gates, hold, integrate,
                lane, leaves, merge, merged, preflight, publish, queue, signoff, size_signal,
-               sources, split, state, sweep, waves)
+               sources, split, state, sweep, unfinished, waves)
 from .config import Config
 
 
@@ -130,6 +130,7 @@ def _repair_unsignable(d: Path, *, action: str, today: str, why: str) -> str | N
     runs out. Moving it aside drops the bundle to CHECKED, which the next beat rebuilds from
     the check artifacts.
     """
+    unfinished.before_write(d)   # (#1294)
     (d / leaves.SIGNOFF_DECISION).unlink(missing_ok=True)
     kept = _quarantine_summary(d, today)
     where = f"kept as {kept.name}" if kept else "could not be moved aside"
@@ -146,6 +147,10 @@ PUT_BACK = "put-back"
 #: Neither put back nor moved aside: the run applies, publishes, folds and accepts nothing of
 #: the bundle (#710), whatever ``state.state`` reads from disk.
 UNRESTORED = "unrestored"
+#: :func:`_apply_decision` outcome meaning "nothing was recorded, and the decision stays on
+#: disk": the record of an unfinished gate run (#1294) kept the run from its first write to the
+#: bundle, and a line has said so. The run does not try again.
+UNSETTLED = "unsettled"
 #: What a line about an outcome found in §9 after a session says of it.
 _NOT_BELIEVED = ("that outcome was not the driver's (only `signoff.record`, after the C6 guard, "
                  "records one), so it is not believed; if you recorded it with `pdca signoff` from "
@@ -270,6 +275,20 @@ def _apply_decision(
     cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
     same_wave: _SameWave | None = None,
 ) -> str | None:
+    """:func:`_record_decision`, with :data:`UNSETTLED` where the record of an unfinished gate
+    run stops the first write that makes to the bundle (#1294): the line is out."""
+    try:
+        return _record_decision(cfg, d, by=by, today=today, apply_now=apply_now,
+                                same_wave=same_wave)
+    except unfinished.Unsettled as exc:
+        print(f"flow: {exc}", file=sys.stderr)
+        return UNSETTLED
+
+
+def _record_decision(
+    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
+    same_wave: _SameWave | None = None,
+) -> str | None:
     """Record the bundle's written sign-off decision under the C6 guard.
 
     Reads the ``signoff-decision`` token a sign-off session (single or batch) left,
@@ -307,6 +326,7 @@ def _apply_decision(
     if not (d / "SUMMARY.md").exists():
         print(f"flow: {d.name} — decision '{action}' but no SUMMARY.md (bundle left "
               f"{state.state(d)}); skipping record, will re-drive", file=sys.stderr)
+        unfinished.before_write(d)
         (d / leaves.SIGNOFF_DECISION).unlink(missing_ok=True)
         return None
     # BEFORE the C6 guard, deliberately. `open_needs_human` is the lenient side of
@@ -593,7 +613,10 @@ def _failure(exc: BaseException) -> str:
 def _write_refusal(d: Path, record: dict) -> None:
     """Write bundle ``d``'s refused-accept record (#782, ``state.SAME_WAVE_REFUSAL``). One
     that cannot be written is left out: the bundle is then offered a session every pass, as
-    after a plain C6 refusal."""
+    after a plain C6 refusal. So is one an unfinished gate run's record would take for a row's
+    (#1294)."""
+    if not unfinished.may_write(d, "flow", only=(state.SAME_WAVE_REFUSAL,)):
+        return
     with contextlib.suppress(OSError):
         (d / state.SAME_WAVE_REFUSAL).write_text(json.dumps(record, indent=2) + "\n",
                                                  encoding="utf-8")
@@ -682,8 +705,10 @@ def _unpark(cfg: Config, d: Path) -> bool:
     before the re-open, a failed one left ``d`` ITERATE_PLAN with no marker, and the wave's
     build then re-planned and rebuilt it in a wave its OLD brief had set — what the park
     exists to prevent. A marker on a bundle that is no longer ITERATE_PLAN when the run takes
-    it on (its iterate-plan applied another way since) is just removed. The caller holds
-    ``d``'s claim (#565)."""
+    it on (its iterate-plan applied another way since) is just removed; nothing in a held
+    bundle is changed (#1294). The caller holds ``d``'s claim (#565)."""
+    if state.state(d) == state.HELD:
+        return False
     marker = d / state.SAME_WAVE_PARKED
     if not marker.exists():
         return False
@@ -849,6 +874,10 @@ def _signoff_and_apply(
     applied = _apply_recorded_decision(cfg, d, by=by, today=today, apply_now=apply_now)
     if applied not in (UNDECIDED, "blocked"):
         return applied
+    # A session has no record of its own on disk, so one an unfinished gate run left there goes
+    # first: it would take what the session writes for a row's (#1294).
+    if not unfinished.may_write(d, "flow"):
+        return UNSETTLED
     # What the session leaves in §9 is never believed (#710): §9 is put back however the
     # session ends, a raise or ^C included, before anything reads it.
     before = _signoff_before([d])
@@ -928,12 +957,15 @@ def _maybe_auto_iterate(
         return False
     try:
         autoiterate.write_decision(d, items)
-    except autoiterate.DeferredLedgerUnreadable as exc:
+    except (autoiterate.DeferredLedgerUnreadable, unfinished.Unsettled) as exc:
         # Raised before any budget is spent or decision written. Rebuilding now would
         # archive this SUMMARY while the ledger could not record its HUMAN findings, so hand
         # over instead. The unreadable-ledger row blocks accept: assembly renders it, and
-        # `accept_blockers` adds it if the ledger broke after assembly.
-        print(f"flow: {d.name} — not auto-iterating: {exc}", file=sys.stderr)
+        # `accept_blockers` adds it if the ledger broke after assembly. (Or an unfinished gate
+        # run's record keeps the run from writing to the bundle, #1294. The sign-off that comes
+        # next then names it, once. A bundle that is held gets none, so its line is said here.)
+        if not isinstance(exc, unfinished.Unsettled) or state.state(d) == state.HELD:
+            print(f"flow: {d.name} — not auto-iterating: {exc}", file=sys.stderr)
         return False
     impl = sum(1 for item in items if item.kind == assemble.IMPL)
     held = len(autoiterate.deferrable(items))
@@ -1046,7 +1078,7 @@ def flow(
             continue
         if applied == UNRESTORED:
             return state.HELD   # on disk it may read COMPLETE: nothing below reads it (#710)
-        if applied in (None, "blocked"):
+        if applied in (None, "blocked", UNSETTLED):
             break
         if state.state(d) == state.COMPLETE:
             break
@@ -3812,6 +3844,8 @@ def _has_plan_artifact(cfg: Config, d: Path) -> bool:
               f"{d.name}/brief.md (slug, success criterion, repo + branch target), then "
               f"`pdca flow {iid}`", file=sys.stderr)
         return False
+    if not unfinished.may_write(d, "flow"):   # an unfinished gate run's record (#1294)
+        return False
     text = split._split_parent_brief(d, plan, [cfg.bundle(c).name for c in children])
     tmp = d / ".brief.md.rebuild"
     try:
@@ -3835,8 +3869,9 @@ def _has_plan_artifact(cfg: Config, d: Path) -> bool:
 def _admit(cfg: Config, d: Path, claims: drive_claim.Run | None) -> bool:
     """:func:`_has_plan_artifact` for one intake path, letting go of the claim on a bundle
     it keeps out — this run will not drive it, so the ``pdca flow <id>`` it was told to run
-    must not be refused by this very run (#565)."""
-    if _has_plan_artifact(cfg, d):
+    must not be refused by this very run (#565). Before that, a bundle the record of an
+    unfinished gate run holds is kept out with its line (#1294): nothing in it is read."""
+    if not unfinished.stopped(d, "flow") and _has_plan_artifact(cfg, d):
         return True
     if claims is not None:
         claims.release(d)
@@ -4293,7 +4328,8 @@ def _pass_pool(allowance: int, wave_list: list[list[Path]]) -> int:
 
 @hold.drives
 def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
-                max_passes: int | None = None, same_wave: _SameWave | None = None) -> int:
+                max_passes: int | None = None, same_wave: _SameWave | None = None,
+                unsettled: set[str] | None = None) -> int:
     """Drive ONE wave's bundles to all-terminal (COMPLETE / DISCONTINUED) with iteration,
     then the cheap-first sign-off restricted to the wave. Publishing and folding are the
     caller's. The pass loop mirrors the prior single-batch driver: build-all
@@ -4329,8 +4365,12 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
     one. A plain C6 refusal has no such record and is offered a session every pass, as
     before. An iterate-plan its session records instead is parked to the next run
     (:func:`_park_replan`): the wave neither builds nor waits on it, and the next run that
-    drives it re-plans it before it sets that run's waves (:func:`_unpark`)."""
+    drives it re-plans it before it sets that run's waves (:func:`_unpark`).
+
+    ``unsettled`` (#1294): the run's names of bundles it may not write to because of the record
+    an unfinished gate run left. Each has had its line, and is not offered for sign-off again."""
     max_passes = cfg.max_passes if max_passes is None else max_passes
+    unsettled = set() if unsettled is None else unsettled
     names = {b.name for b in wave}
     _same_wave_starts(wave)
     used = 0
@@ -4377,6 +4417,8 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
             if not _isolate(d, "settling the `pending` gate rows",
                             lambda d=d: driver.settle(d, cfg)):
                 settle_failed.add(d.name)
+                if state.state(d) == state.HELD:   # the line above says why, and what to do
+                    continue
                 why = "; ".join(gates.settle_blockers(d)) or "its settled round did not finish"
                 print(f"flow: {d.name} is not offered for sign-off: its gate rows (rounds = "
                       f"\"settled\") are not settled — {why}. Once this run has ended, `pdca "
@@ -4389,7 +4431,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
         # still owes its settled round (#1040): no session is opened over `pending` rows.
         pending = [e.bundle for e in queue.awaiting_signoff(cfg)
                    if e.bundle.name in names and not _parked(e.bundle)
-                   and not gates.unsettled(e.bundle)]
+                   and e.bundle.name not in unsettled and not gates.unsettled(e.bundle)]
         if not pending:
             # A fired auto-iterate IS progress, even though it leaves the bundle in the state
             # the pass began in (PR #270 review). A bundle already ITERATE_DO gets rebuilt by
@@ -4428,7 +4470,13 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                                    same_wave=same_wave))
             if applied in (UNDECIDED, "blocked"):
                 needing_session.append(d)
+            elif applied == UNSETTLED:
+                unsettled.add(d.name)
         for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
+            # As before a single sign-off (`_signoff_and_apply`): a record that cannot go keeps
+            # its bundle out of the session, and its line is out (#1294).
+            unsettled.update(d.name for d in chunk if not unfinished.may_write(d, "flow"))
+            chunk = [d for d in chunk if d.name not in unsettled]
             before = _signoff_before(chunk)   # put back however the session ends (#710)
             try:
                 leaves.run_signoff_batch(cfg, chunk)
@@ -4762,6 +4810,9 @@ def _drive_and_act(
     # their in-batch dependents and `Conflicts with` partners held by `_runnable`, as
     # `held_unpushed`'s are.
     held_conflict: dict[str, tuple[list[str], list[str]]] = {}
+    # Bundles the run stopped at because an unfinished gate run's record did not go (#1294):
+    # each is named on stderr with the file to delete.
+    unsettled: set[str] = set()
     accepted: list[Path] = []        # cumulative COMPLETE bundles, wave then name order
     integ: dict[tuple[str, str], str] = {}  # per-target (repo, base) → integration branch (#187)
     # Per-target (repo, base) → the tip this run's last fold pushed (None in a dry-run), so
@@ -4979,6 +5030,17 @@ def _drive_and_act(
                 raise PreflightError(
                     f"lane preflight failed for a lanes={cfg.lanes} batch — not fanning out "
                     "(fix the per-lane resources above, then re-run)")
+        # The stack base below is the first thing the run writes to a bundle of the wave. The
+        # record of an unfinished gate run stays until the bundle's own next beat writes, so it
+        # is told to leave those files out; a bundle whose record cannot be is not driven, and
+        # its line is out (#1294).
+        if cfg.wave_mode != "none":
+            stuck = {d.name for d in runnable if not unfinished.may_write(
+                d, "flow", only=(publish.STACK_BASE_FILE, publish.STACK_BASE_TIP_FILE))}
+            unsettled |= stuck
+            runnable = [d for d in runnable if d.name not in stuck]
+            if not runnable:
+                continue
         # Reconcile each runnable bundle's stack base with this run's integration state:
         # point it at its OWN (repo, base) target's branch, and the line commit it builds on
         # (#593), or clear a stale marker a prior/resumed run left so it builds off its own
@@ -5034,7 +5096,8 @@ def _drive_and_act(
                      if (k < len(wave_list) - 1 and do_publish and cfg.wave_mode == "stack"
                          and cfg.publisher.mode != "stub") else None)
         spent += _drive_wave(cfg, runnable, by=by, today=today,
-                             max_passes=min(allowance, budget - spent), same_wave=same_wave)
+                             max_passes=min(allowance, budget - spent), same_wave=same_wave,
+                             unsettled=unsettled)
         # A bundle that SPLIT during this wave hands its children back to the run that
         # caused the split (#469), spliced into the waves AFTER this one — instead of
         # ending with the parent terminal, the children PLANNED, and the operator
@@ -5226,6 +5289,7 @@ def _drive_and_act(
     # exactly as `results` is, so each held id is a key of the map returned beside it.
     # A late rewrite ("rewritten", or "unchecked" for a branch the check could not judge)
     # fails the run (exit 1, `cli._results_rc`), so it is written last: it outranks a hold.
+    # So does a bundle the run stopped at for its record (#1294), whatever state it reads.
     if holds is not None:
         holds.update({n.replace("issue_", ""): "unpushed" for n in sorted(held_unpushed)})
         _no_pr_holds(holds, no_pr)
@@ -5233,6 +5297,7 @@ def _drive_and_act(
         holds.update({n.replace("issue_", ""): "base" for n in sorted(held_base)})
         holds.update({n.replace("issue_", ""): UNMERGED_HOLD
                       for n in sorted(unmerged_holds or {})})
+        holds.update({n.replace("issue_", ""): hold.UNFINISHED for n in sorted(unsettled)})
         holds.update({n.replace("issue_", ""): why for n, why in late.items()})
     return results
 
@@ -5342,12 +5407,21 @@ def flow_batch(
     leaves the ordinary per-bundle claims to refuse or exclude correctly, exactly as before.
 
     ``holds`` is handed to :func:`_drive_and_act` unchanged (#693).
+
+    Raises :class:`unfinished.Unsettled`, before the Plan session, when a record an unfinished
+    gate run left for a bundle that session may write cannot be removed (#1294); it names every
+    such record, and none is gone then.
     """
     today = today or datetime.date.today().isoformat()
     marker = drive_claim.sweep_marker(cfg) if claims is not None else None
     if claims is not None:
         claims.take(marker)   # best-effort (#566): informational only, see above.
     try:
+        # The planner picks its bundles itself and has no record of its own on disk, so one that
+        # an unfinished gate run left would take the brief it writes, or revises, for a row's
+        # (#1294). A finished bundle, or one another live run drives, is none of this run's.
+        unfinished.before_session(cfg.bundle_root, leave=lambda d: (
+            state.state(d) in (state.COMPLETE, state.DISCONTINUED) or drive_claim.held(cfg, d)))
         leaves.do_plan_batch(cfg, csv)
         # Resume set: every bundle with a brief that isn't finished. UNPLANNED (skipped /
         # un-briefed), COMPLETE (done), DISCONTINUED (deliberately abandoned) and RESOLVED
@@ -5380,11 +5454,12 @@ def flow_batch(
         bundles = _replan_unparked(cfg, bundles, csv=csv, claims=claims)
         # After the claim, never in the state filter above (#565): a briefless bundle past Do
         # is given its brief or named and left out — never written while another run holds
-        # it, and never driven without one (#597).
+        # it, and never driven without one (#597). So is one that the record of an unfinished
+        # gate run holds, whatever its files read (#1294).
         bundles = [d for d in bundles if _admit(cfg, d, claims)]
         if not bundles:
-            print("flow: nothing to drive — no in-flight bundle has a brief.md (each is "
-                  "named above).", file=sys.stderr)
+            print("flow: nothing to drive — every in-flight bundle is held or has no brief.md "
+                  "(each is named above).", file=sys.stderr)
             return {}
         # Resume tolerance (#191): the sweep pulls in EVERY in-flight bundle, so a stale /
         # misconfigured `Depends on` in an unrelated leftover must not abort the whole run.
@@ -5519,8 +5594,11 @@ def flow_ids(
     # Optional Plan pre-pass (#65): brief the UNPLANNED ids in one shared session, before
     # the drive set is filtered, so the un-briefed ones become drivable. A csv enables it too.
     if plan_missing or csv:
+        # Not one where an unfinished gate run's record would take the brief for a row's, and
+        # cannot be removed (#1294): a bundle that stood there before can have left it.
         plan_targets = [iid for iid in ids
-                        if state.state(cfg.bundle(iid)) == state.UNPLANNED]
+                        if state.state(cfg.bundle(iid)) == state.UNPLANNED
+                        and unfinished.may_write(cfg.bundle(iid), "flow")]
         if plan_targets:
             for iid in plan_targets:
                 cfg.bundle(iid).mkdir(parents=True, exist_ok=True)

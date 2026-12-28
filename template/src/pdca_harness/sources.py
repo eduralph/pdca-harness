@@ -40,6 +40,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import unfinished
 from .config import Config
 
 
@@ -192,6 +193,8 @@ def clear_resolved_marker(d: Path) -> bool:
     notes = d / "notes.json"
     if not notes.exists():
         return True
+    if not unfinished.may_write(d, "sources"):   # an unfinished gate run's record (#1294)
+        return False
     aside = d / "notes.superseded-by-reopen.json"
     n = 2
     while aside.exists():
