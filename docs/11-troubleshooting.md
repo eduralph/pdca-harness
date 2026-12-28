@@ -51,15 +51,19 @@ an iterate is the same guard firing on the way back to Do.
 
 **A bundle reads `HELD`**, and `pdca run`, `gates`, `signoff` or `flow` says
 **`<bundle> is held — gate rows ran on it, and the driver died before it could check
-what that left, or could not undo all of it or remove its record afterwards: …`**.
-The files the line names read otherwise than before a gate run. The driver was killed
-while the rows ran (out of memory, a closed terminal, a reboot), or an earlier line
-said that something could not be put back. A row made the change, or you did since then:
-a box ticked in `SUMMARY.md` or a revised `brief.md` counts too. None of those files is
-evidence, and nothing was run.
+what that left, or did not undo all of it or remove its record afterwards: …`**. Where
+a Do was not finished it says `a builder ran on it`, or `a sizer ran on it`.
+The files the line names read otherwise than before that ran. The driver was killed
+meanwhile (out of memory, a closed terminal, a reboot), or an earlier line, a
+`Do refused` say, named something that could not be put back, or a Check or sign-off
+file that the builder had written and Do left where it was. A row, the builder or the
+sizer made the change, or you did since then: a box ticked in `SUMMARY.md` or a revised
+`brief.md` counts too. None of those files is evidence, and nothing was run. If the line says
+instead that the driver `found nothing wrong in what that left, but could not remove its
+record. Since then, …`, only what it names changed, and after that beat.
 
-1. Make sure that the row the killed driver had started has ended (`ps -ef`), as it can
-   still write to the bundle.
+1. Make sure that the row, builder or sizer the killed driver had started has ended
+   (`ps -ef`), as it can still write to the bundle.
 2. Look at each file the line names. Put it right (take out what appeared, restore what
    changed or went), or delete the record the line names
    (`<bundle root>/.unfinished-beats/<bundle>-….json`) to accept the bundle as it stands.
@@ -73,15 +77,20 @@ evidence, and nothing was run.
 Moving a held bundle away by hand, to `completed/` too, releases it as deleting the
 record does, so look at its files first. The record stays behind: a bundle you then make by
 hand at the old path is held while it differs from that record, until you delete it
-([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle); for a Do,
+[04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).
 
 **`… left the record "…", which could not be removed`** (or `could not be rewritten`), with
 **`Delete that file by hand`**. Nothing was seen to be wrong in the bundle. But the driver
 could not lock the record or write in `<bundle root>/.unfinished-beats/`, and whatever it
-wrote to the bundle next would later read as a change a gate row made, so it stopped. A
-command for several bundles (`pdca flow` with `--from-csv` or `--from-briefs`) names each
-such record, and has removed none of the others. Delete every file the line names, make that
-directory and the files in it writable for the user the driver runs as, and re-run.
+wrote to the bundle next would later read as a change a row, builder or sizer made, so it
+stopped. `an unfinished Do left the record` (or gate run, or sizer pass) means that its driver
+was killed before it could check what that left. `a Do that was judged, with nothing found
+wrong, left the record` means that the driver did check, and only the record could not be
+removed: what that Do copied into the bundle is not at fault, so leave it there. A command for
+several bundles (`pdca flow` with `--from-csv` or `--from-briefs`) names each such record, and
+has removed none of the others. Delete every file the line names, make that directory and the
+files in it writable for the user the driver runs as, and re-run.
 
 If the line says **`another command is settling it`**, or a refused gate run says **`another
 command is just comparing the bundle with it`**, nothing is wrong: let that command finish,

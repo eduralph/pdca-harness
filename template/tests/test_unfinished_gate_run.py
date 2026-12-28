@@ -590,10 +590,13 @@ class _Case(unittest.TestCase):
         """Run ``args``, and press Ctrl-C while the script it started runs. What it says."""
         child = self._start(*args, code=INTERRUPTIBLE)
         self._until("ready", child)
-        self._record()
-        child.send_signal(signal.SIGINT)
-        self.assertNotEqual(child.wait(PATIENCE), 0)
-        self._over()
+        try:
+            self._record()
+            child.send_signal(signal.SIGINT)
+            self.assertNotEqual(child.wait(PATIENCE), 0)
+        finally:             # where that failed too: the next subtest would wait for its lane
+            self._reap(child)
+            self._over()
         return self._stderr()
 
     def _over(self) -> None:
@@ -1164,7 +1167,8 @@ class NothingPlanted(_Case):
                 self.assertEqual(self._records(), [])
 
     def test_what_the_do_that_follows_writes_does_not_hold_it(self) -> None:
-        """Nor its sizer's pass, however that Do ends: it has no record of its own yet."""
+        """Nor its sizer's pass, however that Do ends: a killed one leaves a record of its own
+        (#1295), and that is clean too."""
         verdict = json.dumps({"band": "ok", "independent_outcomes": [], "proposed_seams": [],
                               "confidence": "low"})
         for killed in ("", "sizer", "builder"):
@@ -1179,7 +1183,8 @@ class NothingPlanted(_Case):
                 if killed:
                     self._killed("run", "7")
                     self.assertTrue((d / "sizing.json").exists(), "no sizer ran")
-                    self.assertEqual((self._reads(), self._records()), (state.PLANNED, []))
+                    self.assertEqual((self._reads(), self._records()),
+                                     (state.PLANNED, [self._record()]))
                     self._configure(sizer=self._script(sizes), builder=self._script(BUILDS))
                 got = self._pdca("run", "7")
                 self.assertTrue(self._ran(), "no builder ran")
@@ -1545,7 +1550,10 @@ class SeenButNotPutBack(_Case):
                     self.assertEqual(got.returncode, 1, got.stderr)
                     stderr = got.stderr
                 self.assertTrue((self.results / RECORDS).is_dir(), "no window was recorded")
+                later = self._pdca("gates", "7")         # with that directory as the row left it
                 (self.results / RECORDS).chmod(0o755)
+                self.assertIn("a gate run that was judged, with nothing found wrong, left the "
+                              f"record {json.dumps(str(self._record()))}", later.stderr)
                 self.assertEqual(self._reads(), state.BUILT, stderr)
                 said = [ln for ln in stderr.splitlines() if str(self._record()) in ln]
                 self.assertEqual(len(said), 1, stderr)

@@ -349,9 +349,22 @@ class _Case(unittest.TestCase):
             self.assertTrue(_says_not_put_back(line, name),
                             f"{name!r} not named as NOT put back:\n{line}")
 
+    def _assert_held_line(self, err: str, name: str) -> None:
+        """A Do of a bundle its record holds says so on one line naming the entry (#1295)."""
+        line = self._one_line(err, name)
+        self.assertIn("is held", line)
+
     def _refused_planned(self, d: Path | None = None) -> None:
         d = self.d if d is None else d
         self.assertEqual(state.state(d), state.PLANNED)
+        self.assertFalse(os.path.lexists(d / "patch.diff"), "something was copied in")
+        self.assertFalse(os.path.lexists(d / "build-notes.md"), "something was copied in")
+
+    def _refused_held(self, d: Path | None = None) -> None:
+        """As :meth:`_refused_planned`, but not all the builder changed is back: this Do's
+        record stays, and holds the bundle until it is (#1295)."""
+        d = self.d if d is None else d
+        self.assertEqual(state.state(d), state.HELD)
         self.assertFalse(os.path.lexists(d / "patch.diff"), "something was copied in")
         self.assertFalse(os.path.lexists(d / "build-notes.md"), "something was copied in")
 
@@ -747,7 +760,7 @@ class AnInterruptedPutBackLeavesNoEntryMissing(_Case):
                 self.assertEqual(_tree(d / "sources"), builder["sources"],
                                  "sources/ is not the builder's version (or is missing)")
                 self._assert_not_put_back(err, "sources")
-                self._refused_planned(d)
+                self._refused_held(d)
                 self.assertEqual(self._temps(d), [], "a temporary entry was left behind")
 
     def test_an_interrupt_once_the_held_tree_is_in_counts_it_as_put_back(self) -> None:
@@ -796,7 +809,7 @@ class AFailedPutBackSaysWhereTheBuildersVersionIs(_Case):
                 finally:
                     for p in reversed(patches):
                         p.stop()
-                self._refused_planned(d)
+                self._refused_held(d)
                 asides = self._temps(d)
                 self.assertEqual(len(asides), 1,
                                  f"want the builder's version under one name: {asides}")
@@ -842,7 +855,7 @@ class AFailedPutBackSaysWhereTheBuildersVersionIs(_Case):
                         p.stop()
                 self.assertEqual(len(calls), 1, "attempt 2 was spawned though sources/ was "
                                                 "not put back")
-                self._refused_planned(d)
+                (self._refused_held if lasting else self._refused_planned)(d)
                 self.assertFalse(state.leaf_ran_and_failed(d / leaves.BUILD_ERROR_LOG),
                                  "the driver's refusal was settled as the builder's failure")
                 line = self._one_line(err, "sources")
@@ -923,7 +936,7 @@ class ARetryReadsTheBundleAsItWasAtLaunch(_Case):
         with failing_replace:
             err = self._run(spawn_noting_its_output_directory, patch="_invoke", raises=REFUSED)
         self.assertEqual(len(seen), 1, "attempt 2 was spawned on a brief that was not put back")
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         self.assertFalse(state.leaf_ran_and_failed(self.d / leaves.BUILD_ERROR_LOG),
                          "the driver's refusal was settled as the builder's failure")
         self._assert_not_put_back(err, "brief.md")
@@ -1018,7 +1031,7 @@ class ARetryReadsTheBundleAsItWasAtLaunch(_Case):
 
         err = self._run(spawn, patch="_invoke", raises=REFUSED)
         self.assertEqual(len(calls), 1, "attempt 2 was spawned beside a Check file")
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         self.assertFalse(state.leaf_ran_and_failed(self.d / leaves.BUILD_ERROR_LOG),
                          "the driver's refusal was settled as the builder's failure")
         self.assertTrue((self.d / "check-review.md").exists(), "the hold was removed")
@@ -1039,7 +1052,7 @@ class WhatCannotBePutBackIsNamed(_Case):
             (d / "brief.md").write_text(FORGED_BRIEF, encoding="utf-8")
 
         err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
-        self._refused_planned()
+        self._refused_held()
         self.assertEqual((self.d / "brief.md").read_bytes(), launch)
         self._assert_put_back(err, "brief.md")
         self._assert_not_put_back(err, "plan-advisory-big.md")
@@ -1074,7 +1087,7 @@ class WhatCannotBePutBackIsNamed(_Case):
                            else lambda p=".": list(reversed(real(p))))
                 with mock.patch.object(leaves.os, "listdir", listing):
                     err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
-                self._refused_planned()
+                self._refused_held()
                 self.assertEqual((self.d / "brief.md").read_text(encoding="utf-8"), BRIEF)
                 self._assert_put_back(err, "brief.md", *held)
                 self._assert_not_put_back(err, crossing, *after, "sources")
@@ -1126,7 +1139,7 @@ class WhatCannotBePutBackIsNamed(_Case):
                             builder[name] = _tree(b / name)
 
                         err = self._run(_Fake(d, mutate=tamper), d=d, raises=REFUSED)
-                        self._refused_planned(d)
+                        self._refused_held(d)
                         self.assertEqual(_tree(d / name), builder[name],
                                          f"{name} is not as the builder left it")
                         self._assert_not_put_back(err, name)
@@ -1140,7 +1153,7 @@ class WhatCannotBePutBackIsNamed(_Case):
         fake = _Fake(self.d, mutate=lambda d, dest: outside.write_text(
             '{"comments": ["forged"]}\n', encoding="utf-8"))
         err = self._run(fake, raises=REFUSED)
-        self._refused_planned()
+        self._refused_held()
         self.assertTrue((self.d / "notes.json").is_symlink(), "the link was replaced")
         self.assertEqual(outside.read_text(encoding="utf-8"), '{"comments": ["forged"]}\n',
                          "the driver wrote through a link out of the bundle")
@@ -1158,11 +1171,14 @@ class WhatCannotBePutBackIsNamed(_Case):
 
         fake = _Fake(self.d, mutate=tamper)
         err = self._run(fake, raises=REFUSED)
-        self._refused_planned()
+        self._refused_held()
         self.assertEqual((self.d / "brief.md").read_text(encoding="utf-8"), BRIEF)
         self._assert_put_back(err, "brief.md")
         self._assert_not_put_back(err, "sources")
-        fake.mutate = None  # the residual: named once, at the Do that changed it
+        fake.mutate = None  # until it is put right, no Do builds on it (#1295)
+        self._assert_held_line(self._run(fake, raises=REFUSED), "sources")
+        self.assertEqual(fake.calls, 1, "the builder was started on what the last one left")
+        self._write("sources/issue.json", "{}\n")
         self._run(fake)
         self.assertEqual(state.state(self.d), state.BUILT)
 
@@ -1217,7 +1233,7 @@ class WhatCannotBePutBackIsNamed(_Case):
         (failing_replace,) = _failing([self.d / "brief.md"])
         with failing_replace:
             err = self._run(fake, raises=REFUSED)
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         self._assert_not_put_back(err, "brief.md")
         self.assertEqual(self._temps(), [], "a failed put-back left a temporary entry")
 
@@ -1241,7 +1257,7 @@ class WhatCannotBePutBackIsNamed(_Case):
             FORGED_BRIEF, encoding="utf-8"))
         with mock.patch.object(leaves, "_bundle_listing", listing):
             err = self._run(fake, raises=REFUSED)
-        self._refused_planned()
+        self._refused_held()
         self._assert_not_put_back(err, "brief.md")
 
     def test_a_bundle_the_builder_made_read_only_claims_no_put_back(self) -> None:
@@ -1255,7 +1271,7 @@ class WhatCannotBePutBackIsNamed(_Case):
             err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
         finally:
             self.d.chmod(0o755)
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         self._assert_not_put_back(err, "brief.md")
 
 
@@ -1281,9 +1297,9 @@ class AnUnlistableBundleIsStillPutBack(_Case):
         (d / "notes.json").write_text(self.FORGED_NOTES, encoding="utf-8")
         d.chmod(0o333)  # enter and write, but not list
 
-    def _check(self, err: str) -> None:
+    def _check(self, err: str, *, held: bool = False) -> None:
         self.d.chmod(0o755)
-        self._refused_planned()
+        (self._refused_held if held else self._refused_planned)()
         self.assertEqual((self.d / "notes.json").read_bytes(), self.launch["notes.json"],
                          "notes.json stayed as the builder left it")
         self._assert_put_back(err, "notes.json")
@@ -1323,7 +1339,7 @@ class AnUnlistableBundleIsStillPutBack(_Case):
         (failing_replace,) = _failing([self.d / "brief.md"])
         with failing_replace:
             err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
-        self._check(err)
+        self._check(err, held=True)
         self._assert_not_put_back(err, "brief.md")
 
 
