@@ -115,7 +115,8 @@ from .leaf_confine import (_CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS
                            _CREDENTIAL_ENV_PATHS, _CREDENTIAL_HOME_PATHS, _CodexPolicy,
                            _Confinement,
                            _DENIED_ENV_VARS, _KUBECONFIG_VAR, _Kept, _LEAF_VALUE_KEYS,
-                           _LeafNotSpawned, _NAME_UNSAFE, _NOT_CLAUDE_FAMILIES, _PATH_GLOB,
+                           _LeafNotSpawned, _LeafUnaccepted, _NAME_UNSAFE,
+                           _NOT_CLAUDE_FAMILIES, _PATH_GLOB,
                            _PROC_READ_DENY, _REFUSED_ENV, _SEEDED_NETWORK_KEYS,
                            _allow_spellings, _as_named, _at_or_under, _carry_operator_denies,
                            _check_leaf_confinement, _claude_config_dirs, _claude_config_entries,
@@ -126,7 +127,8 @@ from .leaf_confine import (_CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS
                            _entry_read_rules, _harness_read_denies, _holds, _linked_out,
                            _meets, _missing_value,
                            _names_claude_code, _not_allowed, _note_ignored_overrides,
-                           _operator_denies, _physical_twin, _quoted, _reaches, _read_rule,
+                           _operator_denies, _physical_twin, _posture_reason, _quoted,
+                           _reaches, _read_rule,
                            _read_rules_around, _resolves, _rule_name, _rule_path, _sandbox_argv,
                            _seed_plan_sandbox_settings, _seed_sandbox_agents,
                            _seed_sandbox_gate_logs, _seed_sandbox_settings,
@@ -933,7 +935,8 @@ def _invoke(
     command that could not be started (not installed, not executable, a script whose ``#!``
     interpreter is not there, or whose ``#!/usr/bin/env`` line names a command the run's
     ``PATH`` lacks: :func:`_env_shebang_missing`), which raises as the spawn would (#1052).
-    Do's builder uses it to tell a launch that never happened from one whose builder ran.
+    Do's builder uses it to tell a launch that never happened from one whose builder ran, and so
+    does a Check leaf that runs unconfined (:class:`_Unconfined`, #982).
     Under a memory bound the process spawned is the wrapper, which starts whether the leaf's
     command can be executed or not, so with ``on_spawn`` given the wrapper runs that command
     through a probe that says whether its exec succeeded (:func:`_exec_watched`). A wrapper
@@ -943,7 +946,8 @@ def _invoke(
 
     ``preflight``, when given, is called right before the spawn, on every attempt, with the cwd
     and the environment the leaf is about to get (None: this process's). It raises to refuse the
-    spawn: a codex Check leaf's shows there that codex puts its policy in force (#981).
+    spawn: a codex Check leaf's shows there that codex puts its policy in force (#981), and that
+    of one the harness does not confine puts on record that it is about to run (#982).
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     prompt_prefix = _role_injection(cfg, leaf, profile)[1]
@@ -1424,9 +1428,14 @@ class _LeafHarvest:
         by hand. Returns whether it filed the live attempt's artifact — False means the
         placeholder is what the bundle holds."""
         self._error_log = error_log
+        account = kw.get("preflight")
+        if isinstance(account, _Unconfined):   # also told of the start, and of the end (#982)
+            kw["on_spawn"] = account.started
         err = _invoke_leaf_resilient(leaf, workdir, prompt, error_log=error_log,
                                      harvest=self, **kw)
-        if isinstance(err, _LeafNotSpawned):   # refused by its preflight (#981)
+        if isinstance(account, _Unconfined):
+            account.over(err)
+        if isinstance(err, _LeafNotSpawned):   # refused by its preflight (#981, #982)
             self._unavailable(_not_spawned_reason(err), _FAIL_STARTUP)
             return False
         if err is not None:
@@ -6514,37 +6523,134 @@ def review_never_ran(d: Path) -> bool:
 
 def _not_spawned_reason(exc: _LeafNotSpawned) -> str:
     """Why the harness did not spawn a Check leaf, as its placeholder and error log say it."""
-    return (f"{exc}; so the harness did NOT spawn the leaf: it would have re-run the "
-            "bundle's code outside the sandbox policy that keeps your credentials from it"
+    return (f"{exc}; so the harness did NOT spawn the leaf: {exc.otherwise}"
             ).replace("<!--", "<! --")
 
 
 def _not_spawned_record(reason: str) -> str:
     """The error log's record of a leaf not spawned for ``reason``, before it is settled."""
-    return ("----- not spawned: the harness could not confine the leaf to the sandbox policy "
-            f"it must run under -----\n{state.neutralize_leaf_text(reason)}\n\n")
+    return ("----- not spawned: the harness did not start the leaf -----\n"
+            f"{state.neutralize_leaf_text(reason)}\n\n")
+
+
+#: The records of leaves that ran unconfined which an earlier Check left and this round's fresh
+#: one could not remove (``gates.drop_unconfined_records``, #982), by name, with why. A leaf is
+#: not spawned while its own is among them: §6 would tell this Check's leaf from it. Set by
+#: :func:`run_check_leaves`; each leaf of a concurrent round runs in a copy of its context.
+_STUCK_RECORDS: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
+    "stuck_records", default={})
+
+
+class _Unconfined:
+    """What the bundle says of ONE Check leaf the harness spawns without confining it (#982): its
+    entry in the leaf's record (:func:`state.unconfined_record`), which §6 has its row from
+    (``assemble.unconfined_items``). It never says more than the harness knows, so a launch that
+    was only about to happen is not told as one that did:
+
+    * called as the spawn's ``preflight`` (:func:`_invoke`), it writes the entry before each
+      spawn, ``started`` false. A leaf it cannot write one for is not spawned;
+    * :meth:`started`, the spawn's ``on_spawn``: the leaf's process is there, so ``started`` is
+      true. A driver killed before that leaves it false, and §6 says that the leaf may have run;
+    * :meth:`over`, once its attempts are: a command that could not be started ran nothing, so
+      its entry goes, and §6 says "leaf did not run" alone.
+
+    The record is a list, as ``[[leaves.advisory]]`` tables can share an id, and with it this
+    file: ``family`` and ``nth`` (:func:`_nth_alike`) tell their entries apart, and they never run
+    at once (:func:`_check_width`). Another leaf's entry stays as it is. So does a start of this
+    leaf's that an interrupted run of this Check recorded (#369), until it has started again."""
+
+    def __init__(self, error_log: Path, family: str, nth: int, reason: str) -> None:
+        self._record = state.unconfined_record(error_log)
+        self._mine = {"family": family, "nth": nth, "posture_reason": reason, "started": False}
+        self._found: list[dict] | None = None   # what the record held before the first spawn
+
+    def __call__(self, _cwd: Path, _env: dict[str, str] | None) -> None:
+        try:
+            if self._found is None:
+                self._found = state.unconfined_runs(self._record)
+            self._put(self._runs())
+        except (OSError, ValueError) as exc:
+            raise _LeafNotSpawned(
+                "the harness cannot confine the leaf, and could not record in the bundle's "
+                f"{self._record.name} that it runs unconfined ({exc})",
+                "it would have run with nothing in the bundle to say how") from exc
+
+    def started(self) -> None:
+        self._mine["started"] = True
+        self._update(self._runs())
+
+    def over(self, err: Exception | None) -> None:
+        """The leaf's attempts are over; ``err`` is how the last one failed, None for exit 0."""
+        if self._found is None:
+            return   # it never came to a spawn, or its record could not be read: nothing written
+        if err is None:
+            self._mine["started"] = True   # it ran, even if its runner reported no start
+        if self._mine["started"]:
+            self._update(self._runs())   # once more: the leaf could write this file as it ran
+        elif _failure_class(err) == _FAIL_STARTUP:
+            self._update(self._found)
+
+    def _runs(self) -> list[dict]:
+        """The entries found, with this leaf's own in place of what they said of it."""
+        mine = self._mine
+        return [*(run for run in self._found
+                  if (run["family"], run["nth"]) != (mine["family"], mine["nth"])
+                  or (run["started"] and not mine["started"])), mine]
+
+    def _put(self, runs: list[dict]) -> None:
+        if runs:
+            _replace_record(self._record, json.dumps(runs, indent=2) + "\n")
+        else:
+            self._record.unlink(missing_ok=True)
+
+    def _update(self, runs: list[dict]) -> None:
+        """:meth:`_put` once the leaf may have run, when a write that fails can refuse nothing."""
+        try:
+            self._put(runs)
+        except OSError as exc:
+            print(f"{progress.line_prefix()}leaves: could not update {self._record.name} "
+                  f"({exc}); §6 will go by what it says now", file=sys.stderr)
+
+
+def _nth_alike(cfg: Config, spec: dict, leaf_id: str) -> int:
+    """Which of the ``[[leaves.advisory]]`` tables with this id and ``spec``'s family it is, from
+    1 (:class:`_Unconfined`)."""
+    def family(s: dict) -> str:
+        return str(s.get("family") or "").strip()
+    alike = [s for s in cfg.advisory_leaves
+             if (s.get("id") or "advisory") == leaf_id and family(s) == family(spec)]
+    return next((n for n, s in enumerate(alike, 1) if s is spec), 1)
 
 
 def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: Path,
-                      unavailable: Callable[[str, str], None]):
+                      unavailable: Callable[[str, str], None], nth: int = 1):
     """Both Check sites' one reading of ``leaf`` (#936): seed ``sandbox`` and return the leaf to
-    spawn, the profile it spawns with, its sandbox flags and its ``preflight`` (:func:`_invoke`;
-    None but for codex); or ``None`` when it is NOT spawned.
+    spawn, the profile it spawns with, its sandbox flags and its ``preflight`` (:func:`_invoke`:
+    a codex leaf's proof, #981; the :class:`_Unconfined` of one that is not confined, ``nth`` of
+    its id and family, #982; None for any other); or ``None`` when it is NOT spawned.
     That is filed as a leaf that never ran: ``_FAIL_STARTUP`` through the site's own
     ``unavailable``, as a spawn's ``OSError`` is (:func:`_failure_class`), never
     ``_FAIL_SANDBOX`` (only the vendor's evidence sets it), the error log written FIRST and
     SETTLED, so ``review_never_ran``, the CHECKED-resume skip and the §6 placeholder take
-    their existing routes; a stale memory log is cleared, as the retry loop does. A codex leaf
-    whose preflight refuses it (#981) is filed the same way, by that loop and
-    :meth:`_LeafHarvest.run`: in the same words, settled, ``_FAIL_STARTUP``."""
+    their existing routes; a stale memory log is cleared, as the retry loop does. A leaf whose
+    preflight refuses it is filed the same way, by that loop and :meth:`_LeafHarvest.run`: in the
+    same words, settled, ``_FAIL_STARTUP``. No refusal removes a record of an earlier spawn."""
     try:
+        record = state.unconfined_record(error_log).name
+        if why := _STUCK_RECORDS.get().get(record):
+            raise _LeafNotSpawned(
+                f"the harness could not remove {record}, an earlier Check's record of this leaf "
+                f"({why})", "§6 would have shown that record as this Check's (remove it by "
+                "hand, then re-run)")
         confine = _check_leaf_confinement(cfg, leaf)
         seeded = _seed_sandbox_settings(cfg, sandbox, confine.profile, confined=confine.confined,
                                         deny_always=confine.deny_always)
         if confine.codex is not None:
             return confine.leaf, confine.profile, confine.codex.argv(), confine.codex.prove
+        preflight = None if confine.confined else _Unconfined(
+            error_log, leaf.family.strip(), nth, confine.accepted)
         return leaf, confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
-                                                    confined=confine.confined), None
+                                                    confined=confine.confined), preflight
     except _LeafNotSpawned as exc:
         reason = _not_spawned_reason(exc)
     memory_log = _memory_log_for(error_log)
@@ -6642,7 +6748,9 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             stream_json=True,  # Tier 3 (no-op unless the reviewer family has a stream)
             env=env, extra_argv=extra_argv, cfg=cfg, on_event=bash,
             profile=profile,   # the pinned built-in one for a confined leaf (#936)
-            preflight=preflight,   # a codex leaf's: its policy is in force, or it is refused
+            # A codex leaf's: its policy is in force, or it is refused. One that is not
+            # confined: the bundle says so first, or it is refused (#982).
+            preflight=preflight,
         )
 
 
@@ -6763,7 +6871,9 @@ def _unavailable_classification(failure: str, error_log: Path | None) -> str:
                 "launched at all (the binary is absent, or not executable), or the harness did "
                 "not launch it: the harness could not write the sandbox policy the leaf must "
                 "run under, or the leaf's command is not one the harness can confine, or codex "
-                "did not keep to that policy when the harness tried it (the error "
+                "did not keep to that policy when the harness tried it, or no recorded reason "
+                "accepts running this leaf unconfined, or the harness could not keep the "
+                "bundle's record of which leaves run unconfined (the error "
                 "log names which). Either way nothing reviewed the diff — this is NOT an empty "
                 "verdict. A plain re-run will fail the same way: fix the leaf's `argv` / PATH, "
                 "or what the error log names, first (`pdca doctor` checks each command leaf's "
@@ -7079,7 +7189,8 @@ def _check_width(cfg: Config, n: int, advisory_ids: list[str]) -> tuple[int, str
       round, a resumed one that does not run the reviewer included;
     * two advisory leaves with one id (``advisory_ids``) share one artifact, error log and
       memory log (:func:`advisory_artifact`), and each run starts by unlinking that log — run
-      one after another, the last one's account wins, as it always has.
+      one after another, the last one's account wins, as it always has. They also write one
+      record of how they ran, when they are not confined (:class:`_Unconfined`, #982).
 
     One rule for both of its readers. The runner (:func:`run_check_leaves`) asks it of a
     round's selected leaves. ``pdca doctor``'s memory budget asks it of the leaves that
@@ -7135,7 +7246,21 @@ def run_check_leaves(d: Path, cfg: Config, *, resume: bool = False,
 
     At a width above 1 the leaves run in :func:`_run_pooled`. Each reads the same frozen
     inputs into its own sandbox and writes only its own artifact and logs, so concurrency
-    changes timing, never outcomes."""
+    changes timing, never outcomes.
+
+    A fresh round starts with no record of a leaf an earlier Check ran unconfined (#982): its
+    gate run dropped them, and what would not go is tried again here. A leaf whose own stays is
+    not spawned (:data:`_STUCK_RECORDS`). A resume keeps them: they are this Check's own."""
+    token = _STUCK_RECORDS.set({} if resume else gates.drop_unconfined_records(d))
+    try:
+        _run_round(d, cfg, resume, before_advisory)
+    finally:
+        _STUCK_RECORDS.reset(token)
+
+
+def _run_round(d: Path, cfg: Config, resume: bool,
+               before_advisory: Callable[[], None] | None) -> None:
+    """:func:`run_check_leaves`'s round, one leaf after another or pooled."""
     review_due = not resume or review_never_ran(d)
     if _configured_width(cfg) != 1:
         picks, lapse = (_advisory_picks(d, cfg, only_missing=resume)
@@ -7307,7 +7432,8 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
         def unavailable(reason: str, failure: str) -> None:
             _advisory_unavailable(d, leaf_id, reason, failure=failure, error_log=error_log)
 
-        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable)) is None:
+        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable,
+                                     nth=_nth_alike(cfg, spec, leaf_id))) is None:
             return
         leaf, profile, flags, preflight = got
         # Same #419 shape as _run_review_sandboxed: a bundle with a patch gets a

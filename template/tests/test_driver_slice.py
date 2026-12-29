@@ -2290,12 +2290,13 @@ class AdvisoryReviewResilience(unittest.TestCase):
 
     def _unchanged_rows(self) -> dict:
         """(leaf, its final argv on the base, whether a piece of its argv names Claude Code).
-        Spawned exactly as before: no seed, no refusal. codex leaves were here until #981; they
+        Spawned exactly as before under a recorded reason (#982): no seed, no refusal. Without
+        one: test_unconfined_check_leaf.py. codex leaves were here until #981; they
         run under a policy of their own now, or are refused (test_codex_check_leaf_confine.py)."""
         leaf = self._leaf
         return {
             "family gemini, gemini -p": (leaf(["gemini", "-p"], "gemini"), ["gemini", "-p"], False),
-            # Mislabelled: taken at its word as its family says, but warned about (round 7).
+            # Mislabelled: judged as its family says, but warned about (round 7).
             "family gemini, claude -p": (leaf(["claude", "-p"], "gemini"), ["claude", "-p"], True),
         }
 
@@ -2360,6 +2361,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
                         self.assertNotIn(secret, got["log"] + got["artifact"] + got["stderr"])
                     if site == "review":
                         self.assertFalse(leaves.review_never_ran(got["d"]))
+        self.cfg.leaf_posture_reason = "accepted for these rows"
         for case, (leaf, argv, names) in self._unchanged_rows().items():
             for site in sites:
                 with self.subTest(table="unchanged", case=case, site=site):
@@ -2414,8 +2416,10 @@ class AdvisoryReviewResilience(unittest.TestCase):
         # exemption set, one with no scope flag gets the deny alone too, no grant, nothing on, no
         # flag (round 9), while gemini keeps its seed ((g)) and the scoped family the base's
         # fail-closed one and its flag (round 8). Red on the base for the first two rows, and
-        # for the write failure below. (codex was the (g) row until #981 confined it.)
+        # for the write failure below. (codex was the (g) row until #981 confined it.) Each runs
+        # only under a recorded reason (#982).
         self._fake_host()
+        self.cfg.leaf_posture_reason = "accepted for these rows"
         npx, scope = ["npx", "@anthropic-ai/claude-code", "-p"], ["--setting-sources", "project"]
         mine = self._leaf(npx, "mine"), {"mine": {"settings_scope_argv": scope}}
         net, plain = {"network": {"allowLocalBinding": True}}, ["my-reviewer", "--flag"]

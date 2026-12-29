@@ -229,7 +229,8 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
     none when the record it replaces lost the pin — and, over the record SUMMARY was assembled
     from, writes :data:`SETTLE_MARKER` first, so accept waits for SUMMARY to be re-assembled
     from its rows (``driver.settle``). A snapshot no record or SUMMARY used is a round that died
-    before writing its record: a fresh Check drops it.
+    before writing its record: a fresh Check drops it, as it drops an earlier Check's records of
+    the leaves that ran unconfined (:func:`_start_afresh`, #982).
 
     Only what the driver captured from this run's commands is evidence (issue #909). A fresh
     run does not start beside a later beat's file it cannot have written
@@ -242,9 +243,14 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
     settled = _settled_ids(cfg)
     _refuse_held(d, unfinished.stop_line(d))
     _refuse_leftovers(d)   # before anything is written or removed (#909)
-    # What this writes before the rows; the record of an unfinished run stays until the watch's
-    # own takes its place (#1294).
-    _refuse_held(d, unfinished.settle(d, only=(SETTLE_PATCH, SETTLE_MARKER)))
+    # A run over a record is no new Check: what its leaves recorded stays (#982).
+    earlier = [] if os.path.exists(d / GATES_JSON) else [
+        p.name for p in state.unconfined_records(d)]
+    # What this writes or removes before the rows; the record of an unfinished run stays until
+    # the watch's own takes its place (#1294).
+    _refuse_held(d, unfinished.settle(d, only=(SETTLE_PATCH, SETTLE_MARKER, *earlier)))
+    if earlier:
+        _start_afresh(d)
     if not (d / GATES_JSON).exists() and not (d / "SUMMARY.md").exists():
         with contextlib.suppress(OSError):
             (d / SETTLE_PATCH).unlink(missing_ok=True)
@@ -521,8 +527,9 @@ def run_close_gates(d: Path, cfg: Config) -> dict:
     A close / no-fix bundle (issue #60) has no patch.diff, so every gate element is
     N/A: there is nothing to verify. No gate command is executed — the gate
     *definitions* are unchanged (C4-verify is simply inapplicable). The human confirms
-    the close at sign-off, not a gate.
+    the close at sign-off, not a gate. No leaf is run either, so none runs unconfined (#982).
     """
+    _start_afresh(d)
     return _finalize(_close_matrix_rows(), name=d.name, write_to=d)
 
 
@@ -974,7 +981,8 @@ _LEFTOVERS_KEPT = frozenset({SETTLE_PATCH, SETTLE_MARKER, state.DEPENDENCY_ADJUD
 def _refuse_leftovers(d: Path) -> None:
     """Refuse a fresh gate run — one with no ``check-gates.json`` to re-run over — in a bundle
     that already holds a Check or sign-off file this run cannot have written (#909): what
-    :func:`state.later_beat_evidence` names, bar :data:`_LEFTOVERS_KEPT`. A run that died
+    :func:`state.later_beat_evidence` names, bar :data:`_LEFTOVERS_KEPT` and the records a fresh
+    Check drops before its rows (:func:`_start_afresh`, #982). A run that died
     before its clean-up leaves such a plant, and one clean run would make it the bundle's
     state: an accepted ``SUMMARY.md`` beside a new record reads COMPLETE. No row is run and
     nothing is written or removed: what is there is the human's to inspect. Raises
@@ -982,7 +990,8 @@ def _refuse_leftovers(d: Path) -> None:
     if os.path.exists(d / GATES_JSON):   # as `state.state` reads it: a re-run over a record
         return
     try:
-        left = [n for n in state.later_beat_evidence(d) if n not in _LEFTOVERS_KEPT]
+        dropped = {p.name for p in state.unconfined_records(d)}
+        left = [n for n in state.later_beat_evidence(d) if n not in _LEFTOVERS_KEPT | dropped]
     except OSError as exc:
         raise _refusal(d, f"cannot list the bundle ({json.dumps(str(exc))}), so it cannot be "
                           "shown to hold no Check or sign-off file this run could not have "
@@ -996,6 +1005,28 @@ def _refuse_leftovers(d: Path) -> None:
                           "and nothing was written or removed; the bundle reads "
                           f"{_state_of(d)}. Inspect each of them, remove it from "
                           f"{json.dumps(str(d))} by hand, then re-run.")
+
+
+def drop_unconfined_records(d: Path) -> dict[str, str]:
+    """Remove what an EARLIER Check of bundle ``d`` recorded of the leaves it ran unconfined
+    (:func:`state.unconfined_records`, #982): §6 would show it as this one's. Returns each that
+    would not go, by name, with why; the rest are gone. Raises ``OSError`` when the bundle
+    cannot be listed."""
+    stuck = {}
+    for record in state.unconfined_records(d):
+        try:
+            record.unlink(missing_ok=True)
+        except OSError as exc:
+            stuck[record.name] = exc.strerror or type(exc).__name__
+    return stuck
+
+
+def _start_afresh(d: Path) -> None:
+    """:func:`drop_unconfined_records` as a Check of bundle ``d`` starts, before anything of its
+    own is there. One that stays stops no row: ``leaves.run_check_leaves`` does not run its leaf."""
+    for name, why in drop_unconfined_records(d).items():
+        print(f"gates: {d.name} — could not remove {name}, which an earlier Check left of a "
+              f"leaf that ran unconfined ({why}); §6 will show it", file=sys.stderr, flush=True)
 
 
 def _gate_inputs(d: Path) -> list[str]:

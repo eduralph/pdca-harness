@@ -245,10 +245,11 @@ its `argv`: the builder as
 describes; a Claude reviewer always in [the leaf sandbox](05-check.md#the-leaf-sandbox);
 a Codex one, like Wyrd's, in Codex's own sandbox under
 [a policy the harness gives it](05-check.md#the-codex-leafs-own-policy) and tries
-before each run. The harness does not check that a Gemini reviewer switched its
-sandbox on. `pdca doctor` tells you before a run when a host
-cannot start a sandbox, and reports a reviewer whose posture is weaker than the
-harness's own.
+before each run. The harness cannot check that a Gemini reviewer switched its
+sandbox on, so it runs one only once you
+[record why you accept that](05-check.md#a-leaf-the-harness-does-not-confine).
+`pdca doctor` tells you before a run when a host cannot start a sandbox, and
+reports a reviewer whose posture is weaker than the harness's own.
 
 Two details of Wyrd's shape are worth copying. `model` and `effort` are harness
 keys, not decoration: the driver records them per attempt in the bundle's

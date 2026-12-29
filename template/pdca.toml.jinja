@@ -846,7 +846,9 @@ argv = []
 #   effort = "high"       # → the profile's effort_argv mapping
 #
 # Example: a Gemini CLI advisory reviewer (grounded via --include-directories, role
-# prompt inlined — no claude machinery needed):
+# prompt inlined — no claude machinery needed). The harness cannot confine a gemini leaf, so
+# Check runs this one only once `[leaves.sandbox] posture_reason` below says why you accept
+# that, and §6 then says it ran unconfined (#982, docs 05):
 # [[leaves.advisory]]
 # id = "gemini"
 # role = "correctness bugs introduced by the patch"
@@ -1025,10 +1027,13 @@ argv = []
 # "reviewer sandbox posture" row, judged as the run spawns it. A leaf the harness does not
 # confine (gemini, an argv shape docs 05 does not list), or one either key above widens,
 # is a REQUIRED failure there until this records why; the row is then a WARN quoting it, which
-# `doctor --strict` still fails on. One reason for the whole instance. A leaf the harness will
-# not spawn stays required whatever it says, and so does a claude plan advisory while the flow's
-# environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs 05). A non-string or blank value
-# counts as absent.
+# `doctor --strict` still fails on. Check goes by it too (#982): a reviewer or advisory the
+# harness does not confine is NOT RUN without it. With it the leaf runs with everything you can
+# read in reach, and each Check adds an open §6 row that says so and quotes this. One reason for
+# the whole instance, so one written for a key above accepts such a leaf as well. A claude or
+# codex leaf the harness refuses to spawn stays required whatever it says, and so does a claude
+# plan advisory while the flow's environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs
+# 05). A non-string or blank value counts as absent.
 #
 # ONE table, ALL its keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
 # makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver
@@ -1037,7 +1042,7 @@ argv = []
 # [leaves.sandbox]
 # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
 # network_access = true                                                                    # codex
-# posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor
+# posture_reason = "Docker conformance gate needs the socket; see ADR-0007"                # doctor, Check
 
 # Doctor rows (`{{ cli_name }} doctor`) — optional. The doctor derives its main checks from
 # this file (every command leaf's CLI + auth, gh, bundle root, notes_cmd); declare

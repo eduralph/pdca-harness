@@ -86,8 +86,9 @@ depends on a maintainer remembering to ask for it on any given contribution:
   starts without the forge and git logins the driver knows to remove
   ([step 03](03-plan.md#stop-discipline)), and a Claude or Codex Check leaf's
   sandboxed commands are denied the credential locations its policy names while
-  it re-runs the contribution's code; a Gemini one relies on its own sandbox for
-  now ([step 05](05-check.md#the-leaf-sandbox));
+  it re-runs the contribution's code; one the harness cannot confine, such as a
+  Gemini one, runs only if you accept that in writing
+  ([step 05](05-check.md#the-leaf-sandbox));
 - decorrelate the reviewer from the builder — a different model family, no
   visibility into the builder's notes — so review isn't the same blind spot
   checking itself ([step 05](05-check.md));

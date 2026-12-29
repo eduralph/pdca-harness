@@ -388,12 +388,29 @@ sandbox.** That is by design: a confined codex leaf is granted no escalation.
 For Docker or `api.github.com` set `[leaves.sandbox] network_access = true`
 ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)).
 
+**§6 says a gemini, generic or custom-family Check leaf did not run, and its
+error log says "the harness cannot confine a leaf of family".** It would have
+re-run the bundle's code with your credentials in reach, and nothing records
+that you accept that. Run it as a claude or codex leaf, or set
+`[leaves.sandbox] posture_reason`, then re-run
+([05](05-check.md#a-leaf-the-harness-does-not-confine)). A log that says the
+harness "could not record" in a `check-unconfined-*.json`, or "could not
+remove" one, gives the cause, usually a permission. Fix that, remove the file,
+then re-run.
+
+**§6 says a Check leaf "ran unconfined".** The harness could not confine it,
+and your `posture_reason`, which the row quotes, accepted that. Check that the
+reason holds for this patch, then tick the row. It comes back in every Check
+until that leaf is a claude or codex one
+([05](05-check.md#a-leaf-the-harness-does-not-confine)). "May have run
+unconfined" means that Check recorded that it was about to start the leaf, and
+nothing says whether it did. "Its confinement is not known" means that the
+leaf's record could not be read. Read both as a leaf that ran unconfined.
+
 **A Check leaf runs Claude Code but is not confined.** Under `generic`,
 `other` or a family name of your own, the harness detects only the shapes
-docs 05 lists. An unlisted wrapper around Claude Code is not detected: it
-runs as before, seeded the credential deny but no grant and no
-`--setting-sources`, unless your `[families.<name>]` table sets a
-`settings_scope_argv`, which keeps the grants and flag it had before. A
+docs 05 lists. An unlisted wrapper around Claude Code is not one, so without a
+`posture_reason` the leaf is refused, and with one it runs unconfined. A
 stderr warning says so when its `argv` names Claude Code. Set
 `family = "claude"` on it, or drop its `family`
 ([05](05-check.md#the-leaf-sandbox)).
