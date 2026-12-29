@@ -124,6 +124,12 @@ changed, whether a row did that or you did since then, by ticking a box in `SUMM
 [11](11-troubleshooting.md#a-bundle-stops-where-you-did-not-expect) says how to release it.
 So can one whose builder or sizer was killed, and one whose Do was refused with something
 left in it that was not undone, which a re-run used to build on or believe (issue #1295).
+Every command respects that now (issue #1297). `pdca flow` drives none of the ids if one of
+them is held. `publish`, `revert`, `revalidate`, `split`, `try`, `waves` and `cleanup` refuse
+such a bundle and exit 1. In merge and none mode, one held bundle keeps the others from being
+published until you release it. And `publish` sends only the commit message and the PR body that
+passed your contribution check (T4): one that rewrites either of them every time it runs now
+stops the publish, so let it leave a text alone that is in order.
 Nothing needs migrating, but if you keep your own `.gitignore`, add `.unfinished-beats/`.
 
 **A codex Check leaf that turns its sandbox off is refused (issue #981).** The

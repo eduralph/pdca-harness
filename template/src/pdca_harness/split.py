@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import state
+from . import state, unfinished
 
 PROPOSAL = "split-proposal.md"
 
@@ -892,7 +892,13 @@ def accept(parent: Path, ids: list[str], cfg) -> list[Path]:
     Each child also gets a `LINEAGE` record naming this parent, its siblings and its
     depth, and this parent's own record gains `children` — so the split's edges are on
     disk, not only in the filed tracker issue's body.
+
+    A parent that the record of an unfinished beat holds is refused before anything of it is
+    read (#1297): neither the proposal nor what it is a split of is evidence then.
     """
+    stop = unfinished.stop_line(parent)
+    if stop:
+        raise SplitError(stop)
     proposal = parent / PROPOSAL
     if not proposal.exists():
         raise SplitError(f"{parent.name} has no {PROPOSAL} — run `pdca split "
@@ -937,6 +943,13 @@ def accept(parent: Path, ids: list[str], cfg) -> list[Path]:
     plan = _parent_plan(parent, cfg)
     new_brief = (None if plan is None else
                  _split_parent_brief(parent, plan, [cfg.bundle(i).name for i in ids]))
+
+    # Nothing else is left that refuses, and the first write is next. The record that an
+    # unfinished beat left of the parent, or of a bundle that stood where a child is made, would
+    # hold what is written here: each goes now, or none does and nothing is written (#1297).
+    stops = unfinished.settle_all([parent, *(cfg.bundle(i) for i in ids)])
+    if stops:
+        raise SplitError("\nsplit: ".join(stops))
 
     staging = parent / ".split-staging"
     shutil.rmtree(staging, ignore_errors=True)
@@ -1260,6 +1273,11 @@ def file_children(parent: Path, children: list[Child], cfg, *,
     already created spelled out, and the caller prints the exact ``--ids`` command that
     resumes from there. The failure mode this forbids is the silent one — issues created
     for children whose bundles never appeared, with nothing on screen naming them.
+
+    Before the first one the parent is judged once more, and its leftover record, if there is
+    one, shown to be one that :func:`accept` can remove (#1297): held then, nothing is filed.
+    Held once one is filed, the rest are filed all the same, as this reads the bundle no more;
+    `accept` refuses, and the caller names every id.
     """
     ok, why = can_file(cfg)
     if not ok:
@@ -1286,6 +1304,9 @@ def file_children(parent: Path, children: list[Child], cfg, *,
                      "children WITHOUT them; set them on the tracker by hand")
     body_head = (f"Child slice of #{parent_no}, split during Plan.\n\n"
                  if parent_no else "Child slice, split during Plan.\n\n")
+    stop = unfinished.settle(parent, only=())
+    if stop:
+        raise SplitError(stop)
     created: list[str] = []
     for child in children:
         try:

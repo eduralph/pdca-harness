@@ -19,9 +19,17 @@ One contribution is one directory, `results/issue_<id>/`. Its artifacts — `bri
 `publish.json` and the iteration archives — are the whole state (ADR-0003).
 
 Every bundle file has exactly one owner: Plan, Do, the driver, Check or sign-off
-(`state.EVIDENCE_OWNERS`, `state.py:228`). A file counts as evidence only if its owner wrote
-it. **[OPEN]** the owner is enforced around Do and the sizer only; the files themselves carry
-no provenance yet (#854, 0.61).
+(`state.EVIDENCE_OWNERS`, `state.py:257`). A file counts as evidence only if its owner wrote
+it. The driver enforces that around the four processes that can write a bundle and are not the
+driver: the builder, a sizer pass, the gate rows, and the sign-off session for §9. Each has a
+record on disk while its comparison is owed, and a bundle that changed meanwhile is held for every
+command (ADR-0026, #1294 to #1297).
+
+**[OPEN]** The files carry no provenance of their own, so these stay open: a write after the
+driver's last comparison (#1289); a write into another bundle than the one the process was started
+for, unless an unconfined builder made it and the Do lived to see it (#1038); a gate row that
+rewrites or removes the record, as rows run as the driver's own user; and who approved a §6 tick or
+a decision that a session wrote.
 
 ## 8.2 Beats and leaves
 
@@ -233,9 +241,12 @@ The sign-off session can edit §9, but what it leaves there is never believed: t
 §9 back once the session ends, and only `signoff.record`, after C6, records an outcome
 (ADR-0025, #710).
 
+A driver killed outright during the session cannot put §9 back. The record it wrote before the
+session then holds the bundle for every later command, if §9 changed (ADR-0026, #1296).
+
 **[OPEN]** known gaps: the interactive leaves have no OS sandbox (#551); a gemini, antigravity
 or custom-family Check leaf is not confined by the harness (#982); bundle files carry no
-provenance, and a driver killed outright during a sign-off session cannot put §9 back (#854).
-All but #551 are on 0.61; proposal 0006 (draft) gives each agent its own least-privilege
+provenance, with what that leaves open in [§8.1](#81-the-bundle) (#1289).
+Proposal 0006 (draft) gives each agent its own least-privilege
 identity. A codex Check leaf is not given the read denies the operator wrote into their own
 codex or Claude Code configuration (docs 05).

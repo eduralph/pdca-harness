@@ -24,7 +24,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from . import gates, state
+from . import gates, state, unfinished
 from .config import Config
 
 
@@ -33,7 +33,9 @@ def revalidate(cfg: Config, d: Path, date: str) -> dict:
 
     Returns the revalidation result and writes ``revalidation-<date>.json`` into the
     bundle — additive (one stamp per date, never overwriting a prior one) and never
-    touching the frozen ``check-gates.json`` / ``check-gates.md`` / §9.
+    touching the frozen ``check-gates.json`` / ``check-gates.md`` / §9. Raises
+    :class:`unfinished.Unsettled` instead, with no stamp, where the record of an unfinished
+    beat stands in the way of it (#1297).
     """
     frozen = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
     # A close-disposition bundle (issue #60) was frozen with the N/A matrix and has no
@@ -84,6 +86,7 @@ def revalidate(cfg: Config, d: Path, date: str) -> dict:
                                  for k, r in zip(keys, rows)),
         "rows": rows,
     }
+    unfinished.before_write(d)
     (d / f"revalidation-{date}.json").write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8")
     if result["changed"]:
