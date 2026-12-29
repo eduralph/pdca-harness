@@ -14,8 +14,10 @@ the run scheduled that bundle with (:func:`capture`). So it holds a bundle that 
 schedule after the naming (an adopted split child), and one the run accepted or pushed in an
 earlier wave, as it holds one still to be built. The bundle whose own Do named them is not
 held, but the run stops it: that Do was refused, and another launch of its builder could
-write into them again. The run reaches a held or stopped bundle no more, and it reaches a
-bundle in these ways, each asking here once:
+write into them again. No bundle is held for a Do that named only the directory in which beats
+keep their records (:mod:`unfinished`, #1295), as that says nothing of any: its own is stopped.
+The run reaches a held or stopped bundle no more, and it reaches a bundle in these ways, each
+asking here once:
 
 * its schedule — the drive set, the waves, the wave being judged or driven, the bundles it
   accepted, the finished ids it carries and its adoption seeds (:func:`schedule`,
@@ -48,10 +50,11 @@ reaches it — its lanes run under a copy of that context — and nothing of it 
 its files then stand.
 
 One hold outlives the run, and every command asks for it, in a run or outside one (#1294):
-gate rows ran on the bundle, the driver did not get to judge what they left, or could not undo
-all of it, and the bundle has not read as before those rows since. That is on disk, beside the
-bundle (:mod:`unfinished`), and :func:`held` answers from it too (:data:`UNFINISHED`). It holds
-that bundle only, and nothing is held with it. The rest of this module speaks of the run alone:
+gate rows, a builder or a sizer (#1295) ran on the bundle, the driver did not get to judge what
+they left, or did not undo all of it, and the bundle has not read as before since. That is on
+disk, beside the bundle (:mod:`unfinished`), and :func:`held` answers from it too
+(:data:`UNFINISHED`). It holds that bundle only, and nothing is held with it. The rest of this
+module speaks of the run alone:
 :func:`unheld` and :func:`holding` do not see that hold, and :func:`scheduled_conflicts` and
 :func:`scheduled_deps` have the brief of such a bundle read as it stands. A bundle the run
 holds itself is held for the run's own cause. Outside a run every function here but
@@ -89,11 +92,13 @@ HELD_WITH = "held with "
 #: read an outcome no ``signoff.record`` wrote.
 UNRESTORED = "§9 not put back"
 #: The ``holds`` value of a bundle its record on disk holds (#1294, :mod:`unfinished`): gate
-#: rows that ran on it were not judged, or not all they left could be undone.
-UNFINISHED = "a gate run on it was left unfinished"
+#: rows, a builder or a sizer that ran on it were not judged, or not all they left was undone.
+UNFINISHED = "a beat on it was left unfinished"
 #: What :func:`held` answers for a bundle the run stopped but does not hold: its own Do named
-#: another bundle, or the root, and was refused. Never a ``holds`` value.
-STOPPED = "stopped: its own Do named another bundle, or the bundle root"
+#: another bundle, the root, or the directory of the beats' records in it, and was refused. Never
+#: a ``holds`` value.
+STOPPED = ("stopped: its own Do named another bundle, the bundle root, or the directory in it "
+           "where beats keep their records")
 
 #: :func:`scheduled_conflicts`' answer for a held bundle whose brief did not read when the
 #: run scheduled it: unknown, so it is taken to conflict with every bundle it is asked about.
@@ -162,8 +167,10 @@ class Run:
         except Exception:  # noqa: BLE001 — no alias is matched then; names still are
             self._root_real = None
         self._named: dict[str, str] = {}      # key → the Do that named it ("issue_A")
+        self._recorded: set[str] = set()      # …those named by the record of a beat only (#1295)
         self._everyone: set[str] = set()      # Dos that named the root (_ROOT: this record)
-        self._stopped: dict[str, set[str]] = {}   # key → what its own Do named (_ROOT: root)
+        # key → what its own Do named (_ROOT: the root; `unfinished.RECORD_DIR`: that directory)
+        self._stopped: dict[str, set[str]] = {}
         self._unrestored: dict[str, str] = {}   # key → its SUMMARY.md, §9 not put back (#710)
         # Each bundle the run scheduled → its edges as the run scheduled it: (its prerequisite
         # ids, its `Conflicts with` ids), or None where its brief did not read then. A key not
@@ -284,21 +291,34 @@ class Run:
 
     def name(self, by: Path, paths: Iterable[object]) -> None:
         """What #1038 named in the Do of bundle ``by``: each changed bundle, or the root. A
-        path this cannot place names the root: all of it. ``by`` is stopped from then on."""
+        path this cannot place names the root: all of it. The record of a beat (#1295) names the
+        bundle it is of, and the directory of the records itself names none. ``by`` is stopped
+        from then on."""
         with self._lock:
             mine = by.name
             with contextlib.suppress(Exception):
                 mine = self._key(by) or mine
             said: set[str] = set()
             for p in paths:
+                record = False
                 try:
                     key = self._key(p)
+                    if key == unfinished.RECORD_DIR:
+                        name = os.path.basename(os.fspath(p))
+                        if name == key:
+                            said.add(key)
+                            continue
+                        record, key = True, unfinished.whose(name)   # None: it does not tell
                 except Exception:  # noqa: BLE001 — cannot place it: all of it
                     key = None
                 if key is None or key == "" or key == "completed":
                     self._everyone.add(mine)   # the root, or a path it cannot place: all of it
                     said.add(_ROOT)
                 elif key != mine:
+                    if not record:
+                        self._recorded.discard(key)
+                    elif key not in self._named:
+                        self._recorded.add(key)
                     self._named.setdefault(key, mine)
                     said.add(key)
             if said:
@@ -402,7 +422,7 @@ class Run:
         for key in sorted(self._stopped):   # a stopped one that is held has its hold's line
             if key not in self._said and key not in self._begun and self._cause(key) is None:
                 self._said.add(key)
-                stops.append(_stop_line(key, self._stopped[key], self._root))
+                stops.append(_stop_line(key, self._stopped[key], self._root, self._recorded))
         return direct + withs + stops
 
     def _hold_line(self, key: str, why: str) -> str:
@@ -424,7 +444,9 @@ class Run:
                          f"root {self._root} once its builder stopped, so every bundle under "
                          f"it but that Do's own counts as named")
         else:
-            text = f"{why}'s Do as changed while its builder ran unconfined"
+            text = (f"{why}'s Do, as the record of a beat on it changed while its builder ran "
+                    "unconfined" if key in self._recorded else
+                    f"{why}'s Do as changed while its builder ran unconfined")
         return _line(key, text, pushed=pushed)
 
     def _prune(self) -> None:
@@ -516,11 +538,19 @@ def _stands(pushed: bool) -> str:
             if pushed else "")
 
 
-def _stop_line(key: str, said: Collection[str], root: str) -> str:
-    """The stderr line of a bundle the run stops because its own Do named ``said``."""
+def _stop_line(key: str, said: Collection[str], root: str, recorded: Collection[str]) -> str:
+    """The stderr line of a bundle the run stops because its own Do named ``said``: those of
+    ``recorded`` by the record of a beat on them only, and the directory of the records itself."""
     name, iid = key.rsplit("/", 1)[-1], _id(key)
-    others = sorted(k for k in said if k != _ROOT)
+    others = sorted(k for k in said if k not in (_ROOT, unfinished.RECORD_DIR)
+                    and k not in recorded)
     what = [f"named {', '.join(others)} as changed"] if others else []
+    records = sorted(k for k in said if k in recorded)
+    if records:
+        what.append(f"named the record of a beat on {', '.join(records)} as changed")
+    if unfinished.RECORD_DIR in said:
+        what.append(f"named {os.path.join(root, unfinished.RECORD_DIR)}, the directory in which "
+                    "beats keep their records, as changed")
     if _ROOT in said:
         what.append(f"could not check the bundle root {root} once the builder stopped")
     return (f"flow: {name} is not driven again in this run — its Do, whose builder ran "

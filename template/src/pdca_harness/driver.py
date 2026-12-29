@@ -38,11 +38,15 @@ DOWNSTREAM_GLOBS = state.DOWNSTREAM_GLOBS
 def advance(d: Path, cfg: Config) -> None:
     """Run the one beat the bundle's current state calls for.
 
-    A record that an unfinished gate run left there (#1294) and that holds nothing goes right
+    A record that an unfinished beat left there (#1294) and that holds nothing goes right
     before this beat's first write, so not when there is nothing to do; the leaf or the gate run
     of a beat that has one settles it itself. Raises :class:`unfinished.Unsettled`, with nothing
-    written, when the bundle turns out to be held then, or the record cannot be removed."""
+    written, when the bundle turns out to be held then, or the record cannot be removed. For a
+    bundle its record holds already there is no beat, and where its files alone call for Do,
+    that Do is refused as any other is (:class:`leaves.DoRefused`, #1295)."""
     s = state.state(d)
+    if s == state.HELD and (stop := unfinished.stop_line(d)) and state._state(d) == state.PLANNED:
+        raise leaves._refuse(d, stop)
     close = _close_class(d, cfg)
     # Pre-dispatch policy (#321). Evaluated here because every path into Do converges on
     # this function — single flow, the zero-id sweep, explicit ids, and `pdca run` — and
@@ -213,7 +217,7 @@ def run_issue(d: Path, cfg: Config) -> str:
     it is held in, so the caller gets a NON-halted state back and must not read it as
     completion. :func:`held` answers that question for callers that care (``pdca run``
     exits non-zero on it, so automation does not read a blocked run as a success). So does a
-    beat that may not write to the bundle because of an unfinished gate run's record (#1294).
+    beat that may not write to the bundle because of an unfinished beat's record (#1294).
     That line, and the one for a bundle such a record holds, are printed here, once.
     """
     told = False
@@ -238,7 +242,7 @@ def held(final: str) -> bool:
     """True if ``final`` came back from :func:`run_issue` without the bundle finishing.
 
     A non-halted state can ONLY mean that the loop stopped early, for a policy hold or for an
-    unfinished gate run's record that could not be removed (#1294) — so this is the one
+    unfinished beat's record that could not be removed (#1294) — so this is the one
     predicate a caller needs to tell "stopped for a human" from "done". (A bundle such a record
     holds reads :data:`state.HELD`, which is halted, and its line says all there is to say.)
     """
@@ -263,7 +267,7 @@ def settle(d: Path, cfg: Config) -> bool:
     bytes the round's rows ran on (``gates.snapshot_mismatch``): settling the owed rows on
     other bytes would attest a patch the rest of the matrix never saw. Nor is anything
     assembled from a ``check-gates.json`` that cannot be read; accept stays refused on both.
-    Raises :class:`unfinished.Unsettled` when an unfinished gate run's record stops the next
+    Raises :class:`unfinished.Unsettled` when an unfinished beat's record stops the next
     write (#1294)."""
     owed, mismatch = gates.settle_due(d)   # one read of check-gates.json
     if not owed or state.state(d) != state.AWAITING_SIGNOFF or mismatch:

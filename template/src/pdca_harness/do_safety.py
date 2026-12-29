@@ -42,6 +42,7 @@ import shutil
 import stat
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -50,6 +51,7 @@ from . import hold
 from . import lane
 from . import rubric as rubric_mod
 from . import state
+from . import unfinished
 from . import worktree
 from .config import Config
 
@@ -553,10 +555,12 @@ class _Hold:
     moved the builder's version and could not move it back from — kept, however many times
     the entry is settled again, until it is back. ``stopped``: an interrupt that landed
     inside a put-back; once the line naming what is left is out, the caller raises it
-    (:meth:`raise_stopped`)."""
+    (:meth:`raise_stopped`). ``window``: the record on disk that the builder could write the
+    bundle and was not judged yet (#1295, :mod:`unfinished`), once it is open."""
 
     def __init__(self, held: dict[str, list[_HeldNode]]) -> None:
         self.held = held
+        self.window: unfinished.Window | None = None
         self.restored: list[str] = []
         self.lost: list[str] = []
         self.removed: list[str] = []
@@ -597,6 +601,14 @@ class _Hold:
             # Else nothing was stranded this time (with the entry missing, nothing is moved
             # aside): an earlier put-back's aside, if any, still holds the builder's version
             # and stays named.
+
+    def judged(self, copied: Iterable[str] = ()) -> str:
+        """The driver has judged what the builder left, and put back what it could: its record
+        goes, or stays and holds the bundle from here on when not all of it reads as at launch
+        (#1295, :meth:`unfinished.Window.close`). To be called before the line about it reads the
+        bundle's state. ``copied``: what the driver itself copied in and read back. Returns what
+        that line is to add for a record that stays, "" for none; the same each time."""
+        return "" if self.window is None else self.window.close(left_out=copied)
 
     def raise_stopped(self) -> None:
         """Raise the interrupt that landed inside a put-back, if one did (#920)."""
@@ -708,6 +720,16 @@ def _take_hold(d: Path, before: dict[str, tuple], owned: list[str], *,
     return _Hold(held)
 
 
+def _open_window(d: Path, window: str, entries: dict[str, tuple],
+                 owned: list[str]) -> unfinished.Window:
+    """Record on disk that the leaf about to run can write bundle ``d`` (#1295): ``entries`` as
+    its hold was taken with, of which Do's own paths and the rubric snapshot may go, as the next
+    Do makes them again. The last thing before that leaf starts. Raises
+    :class:`unfinished.Unrecorded`, and it may not be started then."""
+    return unfinished.open_window(d, entries, window=window, may_go=[
+        *(n for n in owned if _mine(n)), *(n for n in entries if _is_snapshot(n))])
+
+
 def _put_back_said(hold: _Hold, who: str = "builder") -> list[str]:
     """The clauses naming each entry there at launch that the builder — or ``who``, the leaf
     that ran in the bundle (the sizer, #918) — changed or removed: put back as it was
@@ -723,9 +745,7 @@ def _put_back_said(hold: _Hold, who: str = "builder") -> list[str]:
     lost = [n for n in hold.lost if not _is_snapshot(n)]
     if lost:
         said.append(f"{json.dumps(lost)}, there when the {who} started, changed or went "
-                    "while it ran and could NOT be put back: put those right by hand now — the "
-                    "next Do, which a `pdca flow` run can start by itself in its next round, "
-                    "builds on them as they are and does not flag them again")
+                    "while it ran and could NOT be put back: put those right by hand now")
     for name, aside in hold.stranded.items():
         said.append(f"to put {json.dumps(name)} back, the {who}'s version of it was moved to "
                     f"{json.dumps(aside)} in the bundle and could not be moved back: it is "
@@ -744,7 +764,9 @@ def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck:
     not — what was there at launch was then read by its name (:func:`_audit_known`), but
     nothing shows what else is there. Every name goes through ``json.dumps``, so a newline or
     terminal escape in one cannot split the line; the state is read, not assumed, and the
-    next step given is the true one."""
+    next step given is the true one: where this Do's record now holds the bundle (#1295), by
+    what its files alone read as, and the line ends with the ways out of that hold."""
+    stays = hold.judged()   # before the state is read
     said = []
     if unlisted is not None:
         said.append(f"the bundle could not be listed ({json.dumps(repr(unlisted))}), so it "
@@ -764,12 +786,16 @@ def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck:
         said.append(f"{json.dumps(stale)}, in the bundle from before this Do, has no copy in "
                     "the builder's output directory, so it is not this Do's")
     try:
-        now = state.state(d)
+        now = files = state.state(d)
+        on_record = bool(stays) and now == state.HELD
+        if on_record:
+            files = state._state(d)
     except Exception:  # noqa: BLE001 — this line must still be printed
-        now = "unreadable"
-    if now != state.PLANNED:  # only what the builder did can do that (an unwritable bundle)
-        nxt = ("do NOT trust that state, which only what the builder did gives it: put right "
-               "by hand every file this line names before anything else runs on it.")
+        now, files, on_record = "unreadable", "unreadable", False
+    if files != state.PLANNED:  # only what the builder did can do that (an unwritable bundle)
+        nxt = (f"do NOT trust {f'the {files} its files read as' if on_record else 'that state'}"
+               ", which only what the builder did gives it: put right by hand every file this "
+               "line names before anything else runs on it.")
     elif held:
         nxt = (f"a re-run is refused until {json.dumps(held)} are moved out of "
                f"{json.dumps(str(d))}.")
@@ -778,14 +804,17 @@ def _planted_line(d: Path, how: str, held: list[str], removed: list[str], stuck:
     elif unlisted is not None:
         nxt = (f"before a re-run, make {json.dumps(str(d))} listable again and look in it by "
                "hand for anything the builder added.")
-    elif any(not _is_snapshot(n) for n in hold.lost):
+    elif on_record:
+        nxt = "a re-run is refused until that is put right."
+    elif any(not _is_snapshot(n) for n in hold.lost):   # only their permission bits differ
         nxt = "a re-run is not refused for them."
     elif hold.restored or hold.lost:
-        nxt = "a plain re-run builds on the bundle as it was before this Do."
+        nxt = ("a plain re-run builds on the bundle as it was before this Do"
+               f"{', once the record named here is gone' if stays else ''}.")
     else:
         nxt = f"a builder writes its outputs only to ${DO_OUTPUT_ENV}."
     return (f"after the builder {how}, {'; '.join(said)}. Nothing was copied in and the "
-            f"bundle reads {now}; {nxt}")
+            f"bundle reads {now}; {nxt}{stays}")
 
 
 def _dest_refusal(d: Path, name: str) -> str | None:
@@ -880,30 +909,32 @@ def _new_copy(src: Path, where: Path) -> Path:
     return tmp
 
 
+class _NotCopied(Exception):
+    """Why :func:`_copy_in` copied nothing, as a clause for the caller's refusal line."""
+
+
 def _copy_in(d: Path, staging: Path, owned: list[str],
              copied: list[str]) -> tuple[list[_CopiedIn], list[Path]]:
     """Copy the names of ``owned`` from the output directory ``staging`` (its real path, read
     before launch) into bundle ``d``, in that order, ``patch.diff`` LAST. Fail-closed: each
     source must be a regular file whose real path is its own place under ``staging`` (no
     link on the way, ``staging`` itself included) and each destination pass
-    :func:`_dest_refusal`, or nothing is copied. Each file goes to a temporary name, then is
-    renamed into place; a file it replaces is moved aside. A failure part-way undoes it all
-    — temporary files, files, then directories — and re-raises. ``copied`` collects the
-    names renamed in."""
+    :func:`_dest_refusal`, or nothing is copied (:class:`_NotCopied`). Each file goes to a
+    temporary name, then is renamed into place; a file it replaces is moved aside. A failure
+    part-way undoes it all — temporary files, files, then directories — and re-raises.
+    ``copied`` collects the names renamed in."""
     plan: list[tuple[str, Path, Path]] = []
     for name in owned:
         src, dest = staging / name, d / name
         if not os.path.lexists(src):
             continue  # a bundle copy of a Do-owned name with none staged refused before
         if not stat.S_ISREG(os.lstat(src).st_mode) or os.path.realpath(src) != str(src):
-            raise _refuse(d, f"the builder's {json.dumps(name)} is not a regular file inside "
-                             f"its output directory {json.dumps(str(staging))}; nothing was "
-                             f"copied in and the bundle stays {state.PLANNED}.")
+            raise _NotCopied(f"the builder's {json.dumps(name)} is not a regular file inside "
+                             f"its output directory {json.dumps(str(staging))}")
         why = _dest_refusal(d, name)
         if why:
-            raise _refuse(d, f"{why}, so the builder's {json.dumps(name)} cannot be copied "
-                             f"there; nothing was copied in and the bundle stays "
-                             f"{state.PLANNED}.")
+            raise _NotCopied(f"{why}, so the builder's {json.dumps(name)} cannot be copied "
+                             "there")
         plan.append((name, src, dest))
     temps: list[Path] = []
     undo: list[_CopiedIn] = []
@@ -979,7 +1010,11 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
     from before) has no copy in the output directory to replace it. Otherwise copy-in, then
     the read-back, which takes the copy-in out again. A bundle that cannot be listed fails
     closed: what was there at launch is still read by its name and put back, and Do
-    refuses, naming it (#920)."""
+    refuses, naming it (#920).
+
+    The record of this Do on disk goes only once all of that is over and the bundle reads as at
+    launch, bar what copy-in brought in; else it stays, the bundle is held by it, and Do
+    refuses, whatever else it found (#1295, :meth:`_Hold.judged`)."""
     audit, unlisted = _audit_or_known(d, before, owned)
     odd = _odd_past_plan(d, [*audit.planted, *audit.direct])
     removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
@@ -1003,19 +1038,28 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
                                        unlisted)) from unlisted
     if refuse_with:
         raise _refuse(d, f"{refuse_with}. Nothing was copied in; the builder's output stays in "
-                         f"{json.dumps(str(staging))}.")
+                         f"{json.dumps(str(staging))}.{hold.judged()}")
     if no_patch:
         try:
             kept = "which is kept" if _builder_left(staging, seed) else (
                 "which held nothing of the builder's and is removed")
         except OSError:
             kept = "which is kept"
-        print(f"leaves: {d.name} — the builder exited 0 but left no patch.diff in its "
-              f"output directory {staging}, {kept}; nothing was copied in and the "
-              f"bundle stays {state.PLANNED}.", file=sys.stderr)
+        none = (f"the builder exited 0 but left no patch.diff in its output directory "
+                f"{staging}, {kept}; nothing was copied in")
+        stays = hold.judged()
+        if stays:
+            raise _refuse(d, f"{none}.{stays}")
+        print(f"leaves: {d.name} — {none} and the bundle stays {state.PLANNED}.",
+              file=sys.stderr)
         return False
     copied: list[str] = []
-    undo, made = _copy_in(d, staging, owned, copied)
+    try:
+        undo, made = _copy_in(d, staging, owned, copied)
+    except _NotCopied as exc:
+        stays = hold.judged()
+        raise _refuse(d, f"{exc}; nothing was copied in" + (
+            f".{stays}" if stays else f" and the bundle stays {state.PLANNED}.")) from None
     try:
         unsafe = _copy_in_left_unsafe(d, before, owned, copied)
     except BaseException:
@@ -1028,14 +1072,16 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         again = _audit_or_known(d, before, owned)[0]
         left += _scrub_planted(d, [*again.planted, *again.direct])[1]
         hold.settle(d, before, again.changed)
+        stays = hold.judged()
         undone = ("what copy-in had added, and anything that had appeared, was taken out "
                   "again" if not left else
                   f"{json.dumps(sorted(set(left)))} could NOT be taken out again; move those "
                   "out by hand")
         undone += "".join(f"; {s}" for s in _put_back_said(hold))
         raise _refuse(d, f"{unsafe}; {undone}. The builder's output stays in "
-                         f"{json.dumps(str(staging))}. Move any Check or sign-off file out "
-                         f"of {json.dumps(str(d))}, then re-run.")
+                         f"{json.dumps(str(staging))}.{stays} Move any Check or sign-off file "
+                         f"out of {json.dumps(str(d))}, then re-run.")
+    stays = hold.judged(copied)   # what copy-in brought is Do's own; nothing else may differ
     for _name, _dest, backup in undo:
         if backup is not None:
             with contextlib.suppress(OSError):
@@ -1044,6 +1090,9 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         print(f"leaves: {d.name} — the builder also wrote {json.dumps(replaced)} straight "
               "into the bundle; taken out again, and the copies from its output directory "
               "were brought in instead.", file=sys.stderr)
+    if stays:   # nothing goes on over a record that stays
+        raise _refuse(d, "the builder's output was copied in and read back, and is Do's own, but "
+                         f"nothing goes on from it yet.{stays}")
     return True
 
 
@@ -1066,14 +1115,19 @@ def _after_builder_line(d: Path, before: dict[str, tuple], owned: list[str], how
     """:func:`_clean_after_builder`'s clean-up; returns its one line, or ``None`` when the
     builder left nothing to name — in any attempt of this Do (``hold`` carries those). A
     bundle that cannot be listed is read by name (:func:`_audit_known`), so what was there
-    at launch is still put back, and the line says the bundle could not be listed."""
-    audit, unlisted = _audit_or_known(d, before, owned)
-    removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
-    removed += [n for n in hold.removed if n not in removed]  # taken out before a retry
-    hold.settle(d, before, audit.changed)
+    at launch is still put back, and the line says the bundle could not be listed. However this
+    ends, what is not back by then holds the bundle (#1295, :meth:`_Hold.judged`)."""
+    try:
+        audit, unlisted = _audit_or_known(d, before, owned)
+        removed, stuck = _scrub_planted(d, [*audit.planted, *audit.direct])
+        removed += [n for n in hold.removed if n not in removed]  # taken out before a retry
+        hold.settle(d, before, audit.changed)
+    finally:
+        stays = hold.judged()
     if unlisted is not None or audit.held or removed or stuck or hold.restored or hold.lost:
         return _planted_line(d, how, audit.held, removed, stuck, hold, unlisted=unlisted)
-    return None
+    return (f"after the builder {how}, the driver found nothing in the bundle to take out or put "
+            f"back.{stays}" if stays else None)
 
 
 # ----------------------------------------------------------------------------
