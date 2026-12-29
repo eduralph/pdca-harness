@@ -266,12 +266,19 @@ status: active
   integration line, or left with no PR for its accepted patch; one not built yet is held
   because its base could not be built or, under `wave_mode = "none"`, its prerequisite has
   not merged. The run goes on with the rest, names the bundle and the way out, and exits 3
-  unless another bundle failed ([09](09-parallel-lanes.md)).
+  unless another bundle failed ([09](09-parallel-lanes.md)). A bundle that reads **`HELD`**
+  is another thing: its files changed while a beat was left unfinished in it (the driver was
+  killed, say), so none of them is evidence, in this run or a later one. Every command
+  refuses it, and `pdca flow` drives nothing when it was named one, until a human puts the
+  files right or deletes the record beside the bundle
+  ([03](03-cycle-automation.md#evidence-is-owned-by-the-beat-that-wrote-it--built)).
 - **Flow exit status** — `0` every bundle finished and none was held (with a single id, a
   stop for sign-off counts as finished, so 0 is no proof of an accept) · `1` a bundle did not
-  finish and was not held, or a branch the run carried was rewritten after its last fold or
-  could not be checked for that (this wins over 3) · `2` bad input · `3` every bundle finished or
-  was held, and at least one was held.
+  finish and was not held; or an id the run was given reads `HELD`, the run had to stop at a
+  bundle for the record of an unfinished beat, or one of its bundles reads `HELD` at its end;
+  or a branch the run carried was rewritten after its last fold or could not be checked for
+  that (each of these wins over 3) · `2` bad input · `3` every bundle finished or was held, and
+  at least one was held.
 - **Batch** — N issues processed together: scrape → draft briefs → one human Plan session →
   `pdca flow <ids…>` (unattended Do+Check) → `pdca queue` (cheap-first sign-off).
 - **Batch selection** — the deliberate, Plan-front choice of *which* issues go in a batch:

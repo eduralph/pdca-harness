@@ -32,8 +32,8 @@ asking here once:
   every reader of another bundle's branch or PR goes through: a held one has none;
 * a scan over the bundle root that reads each bundle's files without asking its state
   first: a Plan session's brief snapshot (:func:`unheld`, a held bundle is not among what
-  it visits); publish's base guards, which read no record at all while the run holds a
-  bundle, and refuse (``publish.held_base_refusal``); the end-of-run sweep, which leaves a
+  it visits); publish's base guards, which read no record at all while any bundle under the
+  root is held, and refuse (``publish.held_base_refusal``); the end-of-run sweep, which leaves a
   lane a held or stopped bundle owns to ``pdca sweep`` (``sweep``);
 * the checkouts a publisher session can reach, by the briefs of the scheduled bundles
   (:func:`scheduled`, ``checkout_baseline``);
@@ -52,19 +52,20 @@ its files then stand.
 One hold outlives the run, and every command asks for it, in a run or outside one (#1294):
 gate rows, a builder, a sizer (#1295) or a sign-off session (#1296) ran on the bundle, the driver
 did not get to judge what they left, or did not undo all of it, and the bundle has not read as
-before since. That is on disk, beside the bundle (:mod:`unfinished`), and :func:`held` answers
-from it too (:data:`UNFINISHED`). It holds that bundle only, and nothing is held with it. A bundle
-whose SUMMARY.md the run could not put right after a sign-off session is held both ways
-(:func:`unrestored`). The rest of this module speaks of the run alone:
-:func:`unheld` and :func:`holding` do not see that hold, and :func:`scheduled_conflicts` and
-:func:`scheduled_deps` have the brief of such a bundle read as it stands. A bundle the run
+before since. That is on disk, beside the bundle (:mod:`unfinished`), and :func:`held` and
+:func:`unheld` answer from it too (:data:`UNFINISHED`, #1297). It holds that bundle only, and
+nothing is held with it. A bundle whose SUMMARY.md the run could not put right after a sign-off
+session is held both ways (:func:`unrestored`). The rest of this module speaks of the run alone:
+:func:`holding` and :func:`scheduled` do not see that hold, and :func:`scheduled_conflicts` and
+:func:`scheduled_deps` have the brief of such a bundle read as it stands. Only where it does not
+read is the first asked for the edges the run scheduled it with (``unread``). A bundle the run
 holds itself is held for the run's own cause. Outside a run every function here but
-:func:`held` answers "not held" and records nothing.
+:func:`held` and :func:`unheld` answers "not held" and records nothing.
 
-Asking whether a bundle is held (:func:`held`, :func:`holding`, :func:`scheduled_conflicts`,
-:func:`scheduled_deps`) has no side effect: the lines are printed when a hold begins, or by the
-command a record on disk stops, never from a query. A question that cannot be answered answers
-"held", and nothing here raises.
+Asking whether a bundle is held (:func:`held`, :func:`unheld`, :func:`holding`,
+:func:`scheduled_conflicts`, :func:`scheduled_deps`) has no side effect: the lines are printed
+when a hold begins, or by the command a record on disk stops, never from a query. A question that
+cannot be answered answers "held", and nothing here raises.
 """
 
 from __future__ import annotations
@@ -584,12 +585,11 @@ def held(d: object) -> str | None:
 
 
 def unheld(paths: Iterable[Path]) -> list[Path]:
-    """``paths`` — what a scan of the bundle root found — without each one the current run
-    holds or stopped; all of them outside a run. No side effect, never raises for a path:
-    one whose hold cannot be answered is left out."""
-    run = _RUN.get()
-    found = list(paths)
-    return found if run is None else [p for p in found if run.cause(p) is None]
+    """``paths`` — what a scan of the bundle root found — without each one that :func:`held`
+    answers for: the current run holds or stopped it, or its record on disk holds it, in a run
+    or outside one (#1297). No side effect, never raises for a path: one whose hold cannot be
+    answered is left out."""
+    return [p for p in paths if held(p) is None]
 
 
 def holding() -> list[str]:
@@ -600,21 +600,25 @@ def holding() -> list[str]:
 
 def scheduled() -> list[Path]:
     """Every bundle on the current run's schedule that it neither holds nor stopped; ``[]``
-    outside a run. No side effect."""
+    outside a run. One that its record on disk holds is among them: the run scheduled it.
+    No side effect."""
     run = _RUN.get()
     if run is None:
         return []
     with run._lock:
         members = run._members()
-    return unheld(members)
+    return [d for d in members if run.cause(d) is None]
 
 
-def scheduled_conflicts(d: Path) -> list[str] | tuple[str, ...] | None:
+def scheduled_conflicts(d: Path, *, unread: bool = False
+                        ) -> list[str] | tuple[str, ...] | None:
     """For a bundle the current run holds or stopped, the ``Conflicts with`` ids it was
     scheduled with (none if it never was; :data:`ANY` when its brief did not read then);
-    None — read its brief — for any other bundle, or outside a run. No side effect."""
+    None — read its brief — for any other bundle, or outside a run. ``unread``: that brief was
+    to be read and cannot be, so these ids are given for a bundle the run does not hold too: one
+    that its record on disk holds (#1297). No side effect."""
     run = _RUN.get()
-    if run is None or run.cause(d) is None:
+    if run is None or not unread and run.cause(d) is None:
         return None
     try:
         edges = run.edges(d)

@@ -23,7 +23,7 @@ import os
 import subprocess
 import sys
 
-from . import lane, state, worktree
+from . import lane, state, unfinished, worktree
 from .config import Config
 
 
@@ -31,12 +31,15 @@ def launch(cfg: Config, issue_id: str) -> int:
     """Launch the patched build for bundle ``issue_id`` for hands-on manual testing.
 
     Returns the launch command's own exit code on success, or a nonzero operator-error
-    code: ``1`` (no such bundle / no built patch / no patched worktree on disk), ``2``
+    code: ``1`` (no such bundle / one that the record of an unfinished beat holds / no built
+    patch / no patched worktree on disk), ``2``
     (``[manual_test].cmd`` unset). Never mutates bundle or worktree state.
     """
     d = cfg.bundle(issue_id)
     if not d.exists():
         print(f"no such bundle: {d}", file=sys.stderr)
+        return 1
+    if unfinished.stopped(d, "try"):   # its patch.diff may be what a row planted (#1297)
         return 1
 
     # Gate on a real built patch rather than a state allowlist: this admits BUILT / CHECKED /

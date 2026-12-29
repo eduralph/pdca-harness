@@ -1217,7 +1217,7 @@ def flow(
         # is LOUD (#97) — never silently leave a COMPLETE bundle unpublished.
         rc = publish.publish(cfg, issue_id, dry_run=cfg.publisher.mode == "stub",
                              by=by, today=today, skip_if_no_target=True)
-        if rc:
+        if rc and not unfinished.said(d, rc):   # by publish's own line (#1297)
             print(f"flow: issue_{issue_id} is COMPLETE but publish did not complete "
                   f"(rc {rc}) — NOT published; run `pdca publish {issue_id}`.", file=sys.stderr)
     _sweep_quietly(cfg, [d])  # publish/freeze boundary — reclaim footprint (#297)
@@ -1376,12 +1376,35 @@ def _sweep_quietly(cfg: Config, bundles: list[Path]) -> None:
               "run `pdca sweep` manually", file=sys.stderr)
 
 
+def _publish_said(d: Path, unsettled: set[str] | None, *, rc: int = 1,
+                  pushed: bool = False) -> bool:
+    """Whether publish did not complete for bundle ``d`` (``rc``) with the record of an unfinished
+    beat in its way, whatever it stopped for, or with a push that it could not record
+    (``unfinished.said``, #1297). The line for that is then out, and sends nobody to `pdca publish`:
+    that refuses until the bundle is released, and the push can be done. ``d`` joins ``unsettled``,
+    so it fails the run whatever state it reads: it does not only wait for a publish, as one on no
+    PR does."""
+    if not unfinished.said(d, rc):
+        return False
+    if unsettled is not None:
+        unsettled.add(d.name)
+    why = ("its branch was pushed, but publish.json could not be written"
+           if rc == unfinished.UNWRITTEN else
+           "the record of an unfinished beat is in the way of its publish, and its branch was "
+           f"{'' if pushed else 'not '}pushed")
+    print(f"flow: {d.name}{unfinished.short(d)} — {why}; see its `publish:` line above.",
+          file=sys.stderr)
+    return True
+
+
 def _publish_bundle(cfg: Config, d: Path, *, by: str, today: str,
-                    texts_prevalidated: bool = False) -> bool:
+                    texts_prevalidated: publish.Texts | bool = False,
+                    unsettled: set[str] | None = None) -> bool:
     """Publish one COMPLETE bundle (Check's closing step), isolated so a single failure
     can't abort the batch (testbed #3); a non-zero return is loud, never silent (#97).
     ``texts_prevalidated`` (#295 review): the wave pre-pass already drafted + T4-gated
-    the texts, so publish runs mechanics-only (no second T4 run mid-wave).
+    the texts, so publish runs mechanics-only (no second T4 run mid-wave), on those it
+    passed (#1297).
 
     Returns whether this call pushed the bundle's branch, so the wave fold has it to merge
     (#593). Read off ``publish.json``: both publish paths write it only once every step,
@@ -1389,13 +1412,20 @@ def _publish_bundle(cfg: Config, d: Path, *, by: str, today: str,
     iterated bundle whose old draft PR is still open), and that pushed branch is folded. So
     True iff, after the call, the record exists and either did not exist before it or its
     ``st_mtime_ns`` changed. An earlier run's record, which an iterate keeps, never counts,
-    nor does a call that raised (``_isolate`` logged it): that errs toward holding."""
+    nor does a call that raised (``_isolate`` logged it): that errs toward holding. Nor does
+    a push whose record could not be written, as no fold finds its branch (#1297).
+
+    ``unsettled``: the run's names of bundles that it had to stop at for the record of an
+    unfinished beat, to which this adds ``d`` where publish did (:func:`_publish_said`)."""
     before = _record_mtime(d)
     rc = _isolate(d, "publish", lambda: publish.publish(
         cfg, d.name.removeprefix("issue_"),
         dry_run=cfg.publisher.mode == "stub", by=by, today=today, skip_if_no_target=True,
         texts_prevalidated=texts_prevalidated))
-    if rc not in (0, None):  # None ⇒ _isolate already logged an exception
+    after = _record_mtime(d)
+    pushed = after is not None and after != before and rc != unfinished.UNWRITTEN
+    # rc None ⇒ _isolate already logged an exception
+    if rc not in (0, None) and not _publish_said(d, unsettled, rc=rc, pushed=pushed):
         iid = d.name.removeprefix("issue_")
         # A bundle none mode refuses (an edge that can never land on its base, #844, or a
         # target base another bundle's record names, #927) is refused again by a bare re-run,
@@ -1411,8 +1441,7 @@ def _publish_bundle(cfg: Config, d: Path, *, by: str, today: str,
                 else f"run `pdca publish {iid}`")
         print(f"flow: {d.name} is COMPLETE but publish did not complete (rc {rc}) — NOT "
               f"published; {step}.", file=sys.stderr)
-    after = _record_mtime(d)
-    return rc is not None and after is not None and after != before
+    return rc is not None and pushed
 
 
 def _record_mtime(d: Path) -> int | None:
@@ -1822,21 +1851,27 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
         for msg in hold_lines + fail_lines:
             print(msg, file=sys.stderr)
         if unmet:
+            waiting, release = _naming_held(cfg, unmet)
             print(f"flow: {d.name} skipped — prerequisite(s) not ready "
-                  f"({', '.join(unmet)}); not built on a base missing them.", file=sys.stderr)
+                  f"({waiting}); not built on a base missing them.{release}"
+                  f"{' Then re-run.' if release else ''}", file=sys.stderr)
         if partners:
             ids = " ".join(p.removeprefix("issue_") for p in partners)
             into = f" into {base} ({repo})" if repo and base else ""
+            # A held one can have pushed, but nothing in it is evidence of that (#1297).
+            named, release = _naming_held(cfg, partners)
+            why = "with no branch on record" if release else "which pushed no branch this run"
+            first = f"{release} Then" if release else " To build it,"
             if in_merge_mode:   # merge mode has no line (#864): a wave boundary held them
-                print(f"flow: {d.name} held — it `Conflicts with` {', '.join(partners)}, "
-                      f"which pushed no branch this run, so no PR of this run carries that "
-                      f"work; not built on a base missing it. To build it, publish them "
+                print(f"flow: {d.name} held — it `Conflicts with` {named}, "
+                      f"{why}, so no PR of this run carries that "
+                      f"work; not built on a base missing it.{first} publish them "
                       f"(`pdca publish <id>` for {ids}) and let a merge-mode run merge them, "
                       f"or merge by hand{into}, then re-run.", file=sys.stderr)
             else:
-                print(f"flow: {d.name} held — it `Conflicts with` {', '.join(partners)}, "
-                      f"which pushed no branch this run, so no line of this run holds that "
-                      f"work; not built on a base missing it. To build it, publish them "
+                print(f"flow: {d.name} held — it `Conflicts with` {named}, "
+                      f"{why}, so no line of this run holds that "
+                      f"work; not built on a base missing it.{first} publish them "
                       f"(`pdca publish <id>` for {ids}) and wait until their PR "
                       f"merges{into}, then re-run.", file=sys.stderr)
         for p in clashed:
@@ -1863,6 +1898,15 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
         elif hold_lines and not others and unmerged_holds is not None:
             unmerged_holds[d.name] = held_on   # every cause is a wait for a merge (#844)
     return runnable
+
+
+def _naming_held(cfg: Config, names: Collection[str]) -> tuple[str, str]:
+    """The bundles ``names``, each by its id or name, as another bundle's line names them: one that
+    is held by its record with that record. And how each of those is released, as sentences that
+    begin with a space, or "": no run finishes one before (#1297)."""
+    told = [(n, *unfinished.told(cfg.find_bundle(n.removeprefix("issue_")))) for n in names]
+    return (", ".join(f"{n}{by}" for n, by, _ in told),
+            "".join(f" {release}." for *_, release in told if release))
 
 
 def _none_prereqs(cfg: Config, d: Path, deps: list[str], merged_deps: Collection[str],
@@ -2267,12 +2311,20 @@ def _closure_members(cfg: Config, d: Path, *, built: Mapping[str, tuple[Path, in
     patch, directly or through more with no patch (#728, :func:`_reached`, as the carry
     walks it); a member pointed at a seam itself (``seams``). A finished id with no patch
     that reaches none adds nothing to any line, so an edge to it, or a ``Conflicts with``
-    one, is no seam and adds no member."""
-    bare = {n: p for n, p in finished.items() if not integrate._has_patch(p)}
+    one, is no seam and adds no member.
+
+    Of a bundle that is held by now (``hold.held``) no brief is read, nor of one that is gone,
+    and what a held one says of its patch and target decides nothing (#1297), or ``d`` could be
+    built without its work. Reached, it is a member, with which no base is built
+    (:func:`integrate.build_bundle_base`); a finished one is on the line, as the carry read it."""
+    bare = {n: p for n, p in finished.items()
+            if not integrate._has_patch(p) and hold.held(p) is None}
     found: set[str] = set()
     todo = [d]
     while todo:
         m = todo.pop()
+        if hold.held(m) is not None or not m.is_dir():
+            continue
         bp = m / "brief.md"
         legacy = next((f for f, on in (("Stacks on", brief.stacks_on(bp)),
                                        ("Onto branch", brief.onto_branch(bp))) if on), None)
@@ -2301,7 +2353,8 @@ def _closure_members(cfg: Config, d: Path, *, built: Mapping[str, tuple[Path, in
                 continue               # a partner built after m: m's base did not hold it
             found.add(n)
             todo.append(built[n][0])
-    members = [p for n, (p, _w) in built.items() if n in found and n in on_target]
+    members = [p for n, (p, _w) in built.items()
+               if n in found and (n in on_target or hold.held(p) is not None)]
     seam = next((m.name for m in members if m.name in seams), None)
     return f"{seam} was pointed at a seam itself" if seam else members
 
@@ -2842,7 +2895,9 @@ def _merge_way_out(cfg: Config, name: str, dependent: str, repo: str, base: str)
     p = cfg.find_bundle(iid)
     st = state.state(p)
     if st != state.COMPLETE:
-        return f"it is {st}, not COMPLETE; finish its cycle, merge its PR, then re-run"
+        by, release = unfinished.told(p)     # its own files say nothing then (#1297)
+        first = f"{by}. {release}, then" if by else ";"
+        return f"it is {st}, not COMPLETE{first} finish its cycle, merge its PR, then re-run"
     rec = publish._publish_record(p)
     rec = rec if isinstance(rec, dict) else {}
     own = _own_target(p)
@@ -2889,13 +2944,30 @@ def _merge_way_out(cfg: Config, name: str, dependent: str, repo: str, base: str)
     return f"let a merge-mode run merge it (it is marked), or {by_hand}"
 
 
-def _unpushed_way_out(d: Path) -> str:
+def _no_branch(d: Path, unsettled: Collection[str]) -> str:
+    """Why a wave's fold or merge leaves bundle ``d`` out, as a clause: this run pushed no branch
+    of it (#593, #864). One that is held by now says nothing of that, and the push of one in
+    ``unsettled`` can be done with no record of it (#1297)."""
+    if hold.held(d) is not None:
+        return f"is held by now{unfinished.short(d)}"
+    return ("has no branch of this run on record" if d.name in unsettled else
+            "pushed no branch this run")
+
+
+def _unpushed_way_out(d: Path, unsettled: Collection[str]) -> str:
     """The way out for merge-mode bundle ``d``, held out of a wave boundary because this run
     pushed no branch of it (#864), worded as :func:`_merge_way_out` words the same records. A
     brief with no usable target comes first: publish skips it, so no record will ever name a
     PR. A record with a PR is an earlier attempt's, and ``gh pr create`` fails while that PR is
-    open (the record would then name no PR at all), so it is closed before the re-publish."""
+    open (the record would then name no PR at all), so it is closed before the re-publish. In a
+    bundle that the record of an unfinished beat holds, neither is evidence (#1297); and of one in
+    ``unsettled`` the lines that are out say what to do first."""
     iid = d.name.removeprefix("issue_")
+    if d.name in unsettled:
+        return "do what its lines above say, merge its PR by hand, then re-run"
+    if held := unfinished.short(d):
+        return (f"release it{held}, publish it (`pdca publish {iid}`), merge the PR by hand, "
+                f"then re-run")
     repo, base = publish._resolve_target(d)[:2]
     if not (repo and base):
         return (f"its brief names no usable `Repo + branch target`; fix the "
@@ -3632,6 +3704,10 @@ def _no_pr(cfg: Config, d: Path, *, pushed: Collection[str] | None = None,
         return f"Publish it with {_publish_cmd(cfg, d, target)}, then re-run."
 
     if base is None:
+        by, release = unfinished.told(cfg.find_bundle(parent))
+        if by:       # that record is no evidence then, whatever it names (#1297)
+            return (f"its brief stacks it on {parent}{by}, so the base its PR belongs on is "
+                    f"not known. {release}, then re-run.")
         lost = (f"its brief stacks it on {parent} (`Stacks on`), but no publish record of "
                 f"{parent} names a branch, so the base its PR belongs on is not known")
         return (f"{lost}, and publish refuses it. Publish {parent} (or restore its "
@@ -3744,12 +3820,14 @@ def _warn_abandoned(bundles: list[Path], *, why: str) -> None:
           file=sys.stderr)
     for d, st in stranded:
         issue_id = d.name.removeprefix("issue_")
+        held = unfinished.short(d)   # by its record: a `pdca flow` alone resumes nothing (#1297)
         # …"once this run has ended" (#565): the run still HOLDS every bundle it names here
         # — it walked away from driving them, not from the run — and goes on to sweep,
         # publish and Act. A second `pdca flow` over one of them, typed while this run is
         # alive, is refused; the command is the right one, its time is after this run.
-        print(f"flow:   {d.name} [{st}] — resume with `pdca flow {issue_id}` once this run "
-              f"has ended (it still holds this bundle)", file=sys.stderr)
+        print(f"flow:   {d.name} [{st}]{held} — {'release it, then ' if held else ''}resume "
+              f"with `pdca flow {issue_id}` once this run has ended (it still holds this "
+              f"bundle)", file=sys.stderr)
 
 
 def _report_held(held: dict[str, str]) -> None:
@@ -3850,11 +3928,19 @@ def _real(p: Path) -> Path | None:
 
 def _child(cfg: Config, cid: str) -> Path | None:
     """The bundle a split's lineage names as its child ``cid`` (``cfg.bundle``), or None
-    when this run holds that bundle (#1127, :mod:`hold`): the one way a lineage walk reaches
-    a child, so no walk adopts, walks through, reads or names a held one. Its own hold line
-    already says what it is."""
+    when that bundle is held (:mod:`hold`), by this run (#1127) or by its record on disk
+    (#1294): the one way a lineage walk reaches a child, so no walk adopts, walks through or
+    reads a held one. What it is, its own hold line has said for the first; for the second the
+    walk says it (:func:`_held_on_disk`, #1297)."""
     d = cfg.bundle(cid)
     return None if hold.held(d) is not None else d
+
+
+def _held_on_disk(cfg: Config, cid: str) -> Path | None:
+    """The bundle that a split's lineage names as its child ``cid`` where its record on disk is
+    what holds it (#1297), so that a walk :func:`_child` keeps from it can name it; else None."""
+    d = cfg.bundle(cid)
+    return d if _PLAIN_ID.fullmatch(cid) and hold.held(d) == hold.UNFINISHED else None
 
 
 def _inside_bundle_root(cfg: Config, d: Path) -> bool:
@@ -3994,12 +4080,26 @@ def _admit(cfg: Config, d: Path, claims: drive_claim.Run | None) -> bool:
     """:func:`_has_plan_artifact` for one intake path, letting go of the claim on a bundle
     it keeps out — this run will not drive it, so the ``pdca flow <id>`` it was told to run
     must not be refused by this very run (#565). Before that, a bundle the record of an
-    unfinished gate run holds is kept out with its line (#1294): nothing in it is read."""
+    unfinished beat holds is kept out with its line (#1294): nothing in it is read. The run was
+    not given its name, or it was not held when the run began (:func:`unfinished_named`), so the
+    rest goes on."""
     if not unfinished.stopped(d, "flow") and _has_plan_artifact(cfg, d):
         return True
     if claims is not None:
         claims.release(d)
     return False
+
+
+def unfinished_named(cfg: Config, ids: list[str]) -> list[str]:
+    """Which of ``ids``, that the operator named, are bundles that the record of an unfinished
+    beat holds (#1297). Each one's line is out, and the run then drives none of ``ids``, as for a
+    bundle that another run drives (#565): asked for by name, it is not to be left out in
+    passing."""
+    lines = {iid: line for iid in dict.fromkeys(ids)
+             if (line := unfinished.stop_line(cfg.bundle(iid)))}
+    for line in lines.values():
+        print(f"flow: {line} No bundle was driven.", file=sys.stderr)
+    return list(lines)
 
 
 def _adoptable(cfg: Config, parent: Path, *, known: set[str],
@@ -4031,7 +4131,8 @@ def _adoptable(cfg: Config, parent: Path, *, known: set[str],
     bundle that does not exist or has no brief, and one already terminal, is named and
     dropped. An id LISTED TWICE yields one child, and an id that is not a plain tracker id
     (:data:`_PLAIN_ID`) or whose bundle is not really inside the bundle root
-    (:func:`_inside_bundle_root`) is dropped as well — the record is a file an operator can
+    (:func:`_inside_bundle_root`) is dropped as well, and so, with its line, is one that the
+    record of an unfinished beat holds (#1297) — the lineage record is a file an operator can
     hand-edit, and ``cfg.bundle`` would happily build a path outside the root (the hazard
     ``split.validate`` guards at write time, ``split.py:297-311``) or the same bundle twice
     (which would enter the wave computation, the drive set and the announcement twice over).
@@ -4097,6 +4198,11 @@ def _adoptable(cfg: Config, parent: Path, *, known: set[str],
     for cid in ids:
         d = _child(cfg, cid)
         if d is None:
+            held = _held_on_disk(cfg, cid)
+            if held is not None and held.name not in seen:
+                seen.add(held.name)
+                print(f"flow: {unfinished.stop_line(held)} As a child of {parent.name} it was "
+                      "NOT adopted.", file=sys.stderr)
             continue
         if d.name in seen:
             # One bundle, one adoption. A hand-edited record listing a child twice (or twice
@@ -4661,7 +4767,12 @@ def _split_marked(d: Path) -> bool:
     are materialised on disk the moment :func:`split.accept` returns, well before any
     confirmation — an orphaned, undriven bundle is exactly what this reports, so it must
     not wait on a confirmation nothing in this run will ever produce.
+
+    Not a held one: its marker and the children it names are no evidence (#1297), and once it is
+    released a re-run names them.
     """
+    if hold.held(d) is not None:
+        return False
     try:
         return (d / state.CLOSE_MARKER).read_text(
             encoding="utf-8").strip() == SPLIT_DISPOSITION
@@ -4714,7 +4825,8 @@ def _warn_stranded_split_children(cfg: Config, bundles: list[Path],
         if parent.name in reported or not _split_marked(parent):
             continue
         reported.add(parent.name)
-        stranded: list[str] = []
+        stranded: list[str] = []     # as the line names them
+        ids: list[str] = []          # as the command takes them
         to_examine = [parent]
         examined = {parent.name}
         while to_examine:
@@ -4724,7 +4836,15 @@ def _warn_stranded_split_children(cfg: Config, bundles: list[Path],
                 if not _PLAIN_ID.fullmatch(cid):
                     continue
                 cd = _child(cfg, cid)
-                if cd is None or cd.name in examined:
+                if cd is None:
+                    # In flight, whatever its files read, where its record holds it (#1297).
+                    held = _held_on_disk(cfg, cid)
+                    if held is not None and held.name not in examined | driven:
+                        examined.add(held.name)
+                        stranded.append(f"{cid}{unfinished.short(held)}")
+                        ids.append(cid)
+                    continue
+                if cd.name in examined:
                     continue
                 real = _real(cd)
                 if real is None or not _inside_bundle_root(cfg, cd) or not cd.exists():
@@ -4746,13 +4866,15 @@ def _warn_stranded_split_children(cfg: Config, bundles: list[Path],
                     # is already done.
                     continue
                 stranded.append(cid)
+                ids.append(cid)
         if stranded:
             # "did not drive ALL of its children", not "its children were not driven": the
             # list is now the in-flight ones only, so the old preamble asserted something
             # untrue about the finished siblings it no longer names.
+            released = ", once each held one is released," if stranded != ids else ""
             print(f"flow: {parent.name} split; this run did not drive all of its children "
-                  f"— {', '.join(stranded)} left in-flight; drive them with `pdca flow "
-                  f"{' '.join(stranded)}`", file=sys.stderr)
+                  f"— {', '.join(stranded)} left in-flight; drive them{released} with `pdca flow "
+                  f"{' '.join(ids)}`", file=sys.stderr)
 
 
 def _offered_by_seeds(cfg: Config, seeds: list[Path]) -> frozenset[str]:
@@ -4942,8 +5064,9 @@ def _drive_and_act(
     # `held_unpushed`'s are.
     held_conflict: dict[str, tuple[list[str], list[str]]] = {}
     # Bundles the run stopped at because an unfinished gate run's record did not go (#1294), or
-    # that of their own sign-off session could not be written or removed (#1296): each is named
-    # on stderr with what to do about it.
+    # that of their own sign-off session could not be written or removed (#1296), or at which
+    # publish stopped for one or could not write its own, or that one holds as the run ends
+    # (#1297): each is named on stderr with what to do about it.
     unsettled: set[str] = set()
     accepted: list[Path] = []        # cumulative COMPLETE bundles, wave then name order
     integ: dict[tuple[str, str], str] = {}  # per-target (repo, base) → integration branch (#187)
@@ -5262,19 +5385,20 @@ def _drive_and_act(
             # Validation-only (draft=False, #295 review round 4): a text missing HERE
             # means a later leaf deleted it — re-drafting would invoke a publisher
             # leaf mid-validation, reopening the mutation window; fail that bundle.
-            ready = {d.name: bool(drafted.get(d.name))
-                             and bool(_isolate(d, "validate publish texts (T4)",
-                                               lambda d=d: publish.draft_texts(
-                                                   cfg, d, draft=False)))
+            ready = {d.name: drafted.get(d.name)
+                             and _isolate(d, "validate publish texts (T4)",
+                                          lambda d=d: publish.draft_texts(cfg, d, draft=False))
                      for d in to_publish}
             for d in to_publish:
-                if ready.get(d.name):
+                if texts := ready.get(d.name):
                     # Mechanics-only: the pre-pass drafted AND T4-gated the texts — a
                     # second T4 run here could transiently fail AFTER siblings pushed,
-                    # recreating the half-published wave (#295 review).
-                    if _publish_bundle(cfg, d, by=by, today=today, texts_prevalidated=True):
+                    # recreating the half-published wave (#295 review). They go along, as
+                    # the bundle's files can hold others by now (#1297).
+                    if _publish_bundle(cfg, d, by=by, today=today, texts_prevalidated=texts,
+                                       unsettled=unsettled):
                         pushed.add(d.name)   # its branch is this run's to fold (#593)
-                else:
+                elif not _publish_said(d, unsettled):
                     print(f"flow: {d.name} — publish texts not ready (draft/T4 failed); "
                           f"NOT published this run; fix and run `pdca publish "
                           f"{d.name.removeprefix('issue_')}`.", file=sys.stderr)
@@ -5307,11 +5431,11 @@ def _drive_and_act(
                             continue
                         if d.name not in held_unpushed:
                             held_unpushed.add(d.name)
-                            print(f"flow: {d.name} pushed no branch this run, so this wave "
+                            print(f"flow: {d.name} {_no_branch(d, unsettled)}, so this wave "
                                   f"boundary did not ready or merge it and its PR (if any) is "
                                   f"left as it is; bundles that depend on it or are its "
                                   f"`Conflicts with` partners are held this run; "
-                                  f"{_unpushed_way_out(d)}.", file=sys.stderr)
+                                  f"{_unpushed_way_out(d, unsettled)}.", file=sys.stderr)
                 if merge.merge_wave(cfg, attempt, dry_run=dry, method=cfg.merge_method,
                                     pushed=pushed):
                     print(f"flow: wave {k} did not merge; STOPPING — later waves not run.",
@@ -5329,7 +5453,7 @@ def _drive_and_act(
                     for d in integrate.unpublished(accepted, pushed=pushed):
                         if d.name not in held_unpushed:
                             held_unpushed.add(d.name)
-                            print(f"flow: {d.name} pushed no branch this run — left out "
+                            print(f"flow: {d.name} {_no_branch(d, unsettled)} — left out "
                                   f"of the integration fold; bundles that depend on it or "
                                   f"are its `Conflicts with` partners are held this run.",
                                   file=sys.stderr)
@@ -5402,7 +5526,9 @@ def _drive_and_act(
     # wave. One the fold already held "unpushed" keeps that one hold and its one line.
     if no_pr is not None:
         for d in accepted:
-            if d.name not in held_unpushed:
+            # What publish stopped for is named already, with the way out, and fails the run by
+            # itself (#1297).
+            if d.name not in held_unpushed and d.name not in unsettled:
                 _check_no_pr(cfg, d, no_pr, pushed=pushed)
     # A carried branch rewritten after the run's last fold read it (#695) — after Act on
     # purpose, so the window covers it too (Act never re-decides a bundle's disposition).
@@ -5416,6 +5542,8 @@ def _drive_and_act(
     late = (_report_late_rewrites(cfg, accepted, carried_heads, run_batch, bases=taken[0],
                                   line_prs=taken[1])
             if carried_heads and not line_stopped else {})
+    # Last of all the checks, so that nothing between the sweep and here is missed.
+    _report_held_by_now(bundles, results, unsettled)
     # The run's holds, for the caller's exit code (#693): a bundle a fold held reads COMPLETE
     # above, and one held before it was built (#738) reads as it was left (PLANNED). Keyed
     # exactly as `results` is, so each held id is a key of the map returned beside it.
@@ -5432,6 +5560,27 @@ def _drive_and_act(
         holds.update({n.replace("issue_", ""): hold.UNFINISHED for n in sorted(unsettled)})
         holds.update({n.replace("issue_", ""): why for n, why in late.items()})
     return results
+
+
+def _report_held_by_now(bundles: list[Path], results: dict[str, str],
+                        unsettled: set[str]) -> None:
+    """At the end of the run, one stderr line per bundle of it that the record of an unfinished
+    beat holds by now, with that record and the way out (#1297). What outlived such a beat can write
+    at any time, so a bundle that read COMPLETE when the last wave ended can be held since, by the
+    sweep or while Act ran. It then fails the run, and reads ``HELD`` in ``results``, and no other
+    line says why. One that was held before that is named again, as its line can be far up. Not one
+    that the run itself holds: the run's own cause was given (``hold.held``). One that ``results``
+    has as held, but that was released since, counts as what it reads now."""
+    for d in bundles:
+        iid = d.name.replace("issue_", "")
+        by, release = (unfinished.told(d) if hold.held(d) == hold.UNFINISHED else ("", ""))
+        if by:
+            unsettled.add(d.name)
+            results[iid] = state.HELD
+            print(f"flow: {d.name} reads {state.HELD} at the end of this run{by}, so the run "
+                  f"fails. {release}, then re-run.", file=sys.stderr)
+        elif results[iid] == state.HELD:
+            results[iid] = state.state(d)
 
 
 def _report_late_rewrites(cfg: Config, accepted: list[Path], carried: Mapping[str, str],
@@ -5699,8 +5848,18 @@ def flow_ids(
     :func:`_terminal_hint`, written to ``holds`` with the run's other no-PR holds
     (:func:`_no_pr_holds`). So the same ``pdca flow <ids>`` that left it there exits 3 on
     every re-run until it is published.
+
+    Where the record of an unfinished beat holds one of ``ids``, none is driven and nothing is
+    written (:func:`unfinished_named`, #1297): the map then has that one as ``HELD``, and the
+    others as they stand.
     """
     today = today or datetime.date.today().isoformat()
+
+    # Before the first write below (#1297). The CLI has asked already; a caller of its own has
+    # not, and another gate run can have been killed over one of them since.
+    held = unfinished_named(cfg, ids)
+    if held:
+        return {iid: state.HELD if iid in held else state.state(cfg.bundle(iid)) for iid in ids}
 
     # A cached RESOLVED marker may be stale (#302 review round 5): revalidate the
     # explicitly listed ids against the live tracker, exactly like the single-id CLI

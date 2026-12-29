@@ -1615,6 +1615,7 @@ pdca cleanup --apply    # execute the matched actions below
 
 | Local state | Remote state | Action |
 |---|---|---|
+| `HELD` | not asked | **report only** — the line says why, and how to release the bundle ([05](05-check.md#what-commands-do-with-a-held-bundle)) |
 | briefless (notes-only) | issue CLOSED | writes `notes.json`'s `resolved` record → bundle reads `RESOLVED` ([step 00](00-introduction.md)) |
 | `AWAITING_SIGNOFF` | issue CLOSED | records §9 `discontinue` (the same primitive as `pdca signoff --discontinue`) |
 | mid-flight (`PLANNED`/`BUILT`/`CHECKED`/iterating) | issue CLOSED | **report only** — fabricating a §9 for in-flight work isn't auditable |

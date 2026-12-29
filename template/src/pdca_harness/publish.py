@@ -29,9 +29,12 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
-from . import brief, gates, hold, leaves, merged, progress, signoff, state, waves, worktree
+from . import (brief, gates, hold, leaves, merged, progress, signoff, state, unfinished, waves,
+               worktree)
 # Aliased: `publish()` builds a local `record = {...}` (its publish.json payload,
 # below) that would shadow the module name at the #317 call-in.
 from . import record as record_mod
@@ -59,8 +62,28 @@ STACK_BASE_TIP_FILE = "stack-base-tip"
 HOST_CI_JSON = "host-ci.json"
 
 
+class Texts(NamedTuple):
+    """A bundle's two contribution texts as the T4 gate passed them (:func:`_through_t4`). These are
+    committed and sent, whatever the bundle's files hold by then: what outlived an unfinished beat
+    can write there at any time (#1297)."""
+    commit_msg: bytes
+    pr_body: bytes
+
+
+#: Of a bundle that had nothing to publish when :func:`draft_texts` looked: T4 passed no text of it.
+_NO_TEXTS = Texts(b"", b"")
+
+
 def _has_texts(d: Path) -> bool:
     return (d / COMMIT_MSG).is_file() and (d / PR_BODY).is_file()
+
+
+def _read_texts(d: Path) -> Texts | None:
+    """What the bundle's files hold now, or None where one of the two cannot be read."""
+    try:
+        return Texts((d / COMMIT_MSG).read_bytes(), (d / PR_BODY).read_bytes())
+    except OSError:
+        return None
 
 
 def _ensure_texts(cfg: Config, d: Path, *, dry_run: bool = False) -> bool:
@@ -83,6 +106,11 @@ def _ensure_texts(cfg: Config, d: Path, *, dry_run: bool = False) -> bool:
                 return True
         else:
             try:
+                # The leaf writes the two, and nothing else is left out of an unfinished beat's
+                # record: that stays until the push is done and the PR is open, and either can
+                # fail yet (#1297).
+                if not unfinished.may_write(d, "publish", only=(COMMIT_MSG, PR_BODY)):
+                    return False
                 leaves.run_publish(d, cfg)
             finally:
                 checkout_baseline.after_session(cfg, d, dry_run=dry_run)
@@ -92,7 +120,8 @@ def _ensure_texts(cfg: Config, d: Path, *, dry_run: bool = False) -> bool:
     return True
 
 
-def draft_texts(cfg: Config, d: Path, *, run_t4: bool = True, draft: bool = True) -> bool:
+def draft_texts(cfg: Config, d: Path, *, run_t4: bool = True, draft: bool = True
+                ) -> Texts | bool:
     """Pre-pass (issue #295): make bundle ``d`` text-ready for publishing — NO git/gh.
 
     Drafts the two contribution artifacts (``commit-msg.txt`` / ``pr-description.md``)
@@ -112,22 +141,23 @@ def draft_texts(cfg: Config, d: Path, *, run_t4: bool = True, draft: bool = True
     window the phase split closes (in a ≥3-bundle wave, the re-draft can mutate a
     bundle T4 already passed). Validation fails on missing files instead.
 
-    Returns True when the phase succeeded — including the cases where there is
-    legitimately nothing to draft (not COMPLETE, a close/no-fix empty patch, no usable
-    target): :func:`publish`'s own guards re-decide and report those with their richer
+    Returns True when the draft-only phase succeeded, and once T4 ran the :class:`Texts` it
+    passed, for :func:`publish` to take. Where there is legitimately nothing to draft (not
+    COMPLETE, a close/no-fix empty patch, no usable target), those are empty, which is no
+    failure either: :func:`publish`'s own guards re-decide and report those with their richer
     messages. False = drafting or T4 failed: do not enter the mechanics loop. (The
     ``--no-issue``/pending-id narrow T4 mode stays exclusive to :func:`publish` — the
     flow never publishes pending-id, so this pre-pass always gates in the default
     id-known mode.)
     """
     if state.state(d) != state.COMPLETE:
-        return True
+        return _NO_TEXTS
     patch = d / "patch.diff"
     if not patch.is_file() or not patch.read_text(encoding="utf-8").strip():
-        return True                                  # close/no-fix: nothing to contribute
+        return _NO_TEXTS                             # close/no-fix: nothing to contribute
     repo_spec, base, _slug = _resolve_target(d)
     if not repo_spec or not base:
-        return True                                  # non-contributing cycle
+        return _NO_TEXTS                             # non-contributing cycle
     if draft:
         if not _ensure_texts(cfg, d):
             return False
@@ -136,11 +166,7 @@ def draft_texts(cfg: Config, d: Path, *, run_t4: bool = True, draft: bool = True
               "a later draft removed them? NOT re-drafting mid-validation; the bundle "
               "is not ready.", file=sys.stderr)
         return False
-    if run_t4 and not _t4_passes(cfg, d):
-        print(f"publish: T4 contribution gate FAILED on {COMMIT_MSG} / {PR_BODY} for "
-              f"{d.name} — fix them and retry", file=sys.stderr)
-        return False
-    return True
+    return (_through_t4(cfg, d) or False) if run_t4 else True
 
 
 def publish(
@@ -153,9 +179,10 @@ def publish(
     today: str | None = None,
     skip_if_no_target: bool = False,
     pending_id: bool = False,
-    texts_prevalidated: bool = False,
+    texts_prevalidated: Texts | bool = False,
 ) -> int:
-    """Contribute an accepted bundle's fix as a draft PR. Return a process code.
+    """Contribute an accepted bundle's fix as a draft PR. Return a process code, or
+    ``unfinished.UNWRITTEN``: its branch is pushed, but ``publish.json`` could not be written.
 
     ``skip_if_no_target`` (set by the flow): a bundle whose brief names no upstream
     ``Repo + branch target`` is a non-contributing cycle (e.g. an internal fix) —
@@ -176,10 +203,16 @@ def publish(
     mechanics-only. Skipping the second T4 run matters beyond cost: a transient or
     stateful T4 command that passed the pre-pass but failed here would recreate the
     half-published wave the pre-pass exists to prevent. Direct ``pdca publish`` never
-    sets it, keeping the lazy draft+gate path self-contained.
+    sets it, keeping the lazy draft+gate path self-contained. What is committed and sent is
+    the :class:`Texts` that call returned; True has none, so the bundle's files are read now.
     """
     d = cfg.bundle(issue_id)
     today = today or datetime.date.today().isoformat()
+
+    # Before anything of it is read: what an unfinished beat left in it is no evidence (#1297).
+    # A record that holds nothing stays until the first write below, behind every refusal.
+    if unfinished.stopped(d, "publish"):
+        return 1
 
     # Guard — publish is Check's CLOSING act: only on an accepted bundle.
     s = state.state(d)
@@ -221,6 +254,9 @@ def publish(
     # fail mid-wave AFTER siblings pushed, recreating the half-published state the
     # pre-pass exists to prevent. The lazy path keeps direct `pdca publish`
     # self-contained, and is idempotent — only-if-missing.
+    # From here on `texts` is what T4 passed, and the bundle's own files are not read again: what
+    # else can write there may do so once T4 is over (#1297).
+    texts = texts_prevalidated if isinstance(texts_prevalidated, Texts) else None
     if not texts_prevalidated:
         if not _ensure_texts(cfg, d, dry_run=dry_run):
             return 1
@@ -235,15 +271,23 @@ def publish(
         # the push. The bundle is still recorded id_pending so the human adds the id
         # and re-gates T4 before ready. A dry run whose session could not start has no texts
         # to gate (:func:`_ensure_texts`).
-        if (_has_texts(d) or not dry_run) and not _t4_passes(cfg, d, pending_id=pending_id):
-            print(f"publish: T4 contribution gate FAILED on {COMMIT_MSG} / {PR_BODY} — "
-                  "fix them and retry", file=sys.stderr)
-            return 1
-    elif not ((d / COMMIT_MSG).is_file() and (d / PR_BODY).is_file()):
+        if _has_texts(d) or not dry_run:
+            texts = _through_t4(cfg, d, pending_id=pending_id)
+            if texts is None:
+                return 1
+    elif texts is None:
         # Defensive: prevalidated promises the texts exist; a vanished artifact means
         # the promise no longer holds — refuse rather than push without a commit message.
-        print(f"publish: {COMMIT_MSG} / {PR_BODY} missing despite prevalidation — "
-              "aborting", file=sys.stderr)
+        texts = _read_texts(d)
+        if texts is None:
+            print(f"publish: {COMMIT_MSG} / {PR_BODY} missing despite prevalidation — "
+                  "aborting", file=sys.stderr)
+            return 1
+    if texts is not None and not texts.commit_msg.strip():
+        # `_NO_TEXTS`: what there is to publish by now, the flow's T4 run never saw. (An empty
+        # message that passed is refused too: git takes none.)
+        print(f"publish: no commit message of {d.name} passed the T4 gate — nothing was pushed; "
+              f"check {COMMIT_MSG} and retry", file=sys.stderr)
         return 1
 
     # None mode's edge refusal (#844) — files only, before any git step and before the `Onto
@@ -273,7 +317,7 @@ def publish(
     # T4) already ran; the branch/steps/PR step are what differ.
     onto = brief.onto_branch(d / "brief.md")
     if onto is not None:
-        return _publish_stacked(cfg, d, repo_spec, onto,
+        return _publish_stacked(cfg, d, repo_spec, onto, texts,
                                 dry_run=dry_run, by=by, today=today, pending_id=pending_id)
 
     # Auto-stacked chain (issue #123): the brief `Stacks on:` a prereq whose branch was
@@ -289,15 +333,18 @@ def publish(
     wave_base = marker.branch()
     wave_tip = marker.tip()
     stack_branch = wave_base or _stacks_on_branch(cfg, d)
-    if _stack_parents(cfg, d) and not stack_branch:
-        print(f"publish: {d.name} `Stacks on` a prereq with no published branch yet — the "
+    parents = _stack_parents(cfg, d)
+    if parents and not stack_branch:
+        by, release = unfinished.told(cfg.bundle(parents[0]))
+        print(f"publish: {d.name} `Stacks on` {parents[0]}{by}, so the branch its PR belongs on is "
+              f"not known (#1297). {release}, then re-run." if by else
+              f"publish: {d.name} `Stacks on` a prereq with no published branch yet — the "
               "prereq must publish first (the flow schedules this).", file=sys.stderr)
         return 1
 
     branch = _branch_name(cfg, d, slug)
-    summary_line = (f"<the first line of {COMMIT_MSG}>"
-                    if dry_run and not (d / COMMIT_MSG).is_file() else
-                    (d / COMMIT_MSG).read_text(encoding="utf-8").splitlines()[0])
+    summary_line = (f"<the first line of {COMMIT_MSG}>" if texts is None else
+                    texts.commit_msg.decode("utf-8").splitlines()[0])
     repo = _checkout_path(cfg, repo_spec)
 
     git = lambda *a: ["git", "-C", str(repo), *a]
@@ -372,8 +419,8 @@ def publish(
         git("add", "--all"),
         # `-s` adds the Signed-off-by trailer (DCO) from the committer identity in the
         # target checkout, so a DCO-gated host accepts the PR by construction; harmless
-        # on non-DCO hosts (issue #81).
-        git("commit", "-s", "-F", str((d / COMMIT_MSG).resolve())),
+        # on non-DCO hosts (issue #81). "-": the message comes from `texts`, by stdin.
+        git("commit", "-s", "-F", str((d / COMMIT_MSG).resolve()) if dry_run else "-"),
         # `--force-with-lease`, not a plain push: re-publishing a rebuilt bundle (after
         # `signoff --iterate-do`) commits a FRESH `checkout -B branch origin/<base>` off
         # the current base, which is not a fast-forward of the previous attempt already on
@@ -401,8 +448,10 @@ def publish(
     # Normalize the PR body's tracker refs (#233 + #238 review): bare the closing-keyword
     # trailer so GitHub auto-closes on merge, and deterministically ensure a clickable
     # `[#id](url)` reference off that trailer when a URL pattern is configured. Done AFTER
-    # the T4 gate (which sees the model's raw output) and just before `--body-file` reads it.
-    _normalize_tracker_refs(cfg, d, issue_id)
+    # the T4 gate (which sees the model's raw output), on the text that passed it.
+    body = b"" if texts is None else _normalize_tracker_refs(cfg, d, issue_id, texts.pr_body)
+    if body is None:
+        return 1
     pr_cmd = ["gh", "pr", "create", "--draft", "--repo", repo_spec, "--base", pr_base,
               "--head", head, "--title", summary_line,
               "--body-file", str((d / PR_BODY).resolve())]
@@ -427,6 +476,12 @@ def publish(
         for c in steps + ([pr_cmd] if open_pr else []):
             print("  " + " ".join(shlex.quote(x) for x in c))
         return 0
+
+    # What the record of the push takes from the bundle is read before that is judged for the last
+    # time (right before the push, below). A row that outlived its driver can have written to it
+    # once the push is done, and is not to keep that from being recorded (#1297).
+    by = by or _signoff_by(d) or cfg.author or "unknown"
+    stacks_on = brief.stacks_on(d / "brief.md")
 
     if cut_from_tip:
         # Never cut from an orphaned tip (#593): once a later run's first fold has replaced
@@ -464,8 +519,13 @@ def publish(
     stashed = _stash_worktree(repo)
     try:
         for c in steps:
+            # Judged once more before what cannot be undone: a row that outlived its driver can
+            # have written since. Its record goes only once `publish.json` is written, and stays
+            # then too if no PR could be opened (#1297).
+            if c[3] == "push" and not unfinished.may_act(d, "publish"):
+                return 1
             print("→ " + " ".join(c[3:]))  # drop the `git -C <repo>` prefix in the echo
-            if subprocess.run(c).returncode != 0:
+            if subprocess.run(c, input=_message(c, texts)).returncode != 0:
                 hint = " (patch may not apply against %s/%s — rebase the fix)" % (base_remote, base) \
                     if c[3] == "apply" else ""
                 print(f"publish: step failed: {' '.join(c)}{hint}", file=sys.stderr)
@@ -488,7 +548,12 @@ def publish(
         # exactly like an rc-1 one (#632): take the same path — record the pushed branch
         # with an empty pr_url, return 1 — so the flow and the fold count it as pushed.
         try:
-            r = subprocess.run(pr_cmd, capture_output=True, text=True)
+            with tempfile.TemporaryDirectory(prefix="pdca-pr-body-",
+                                             ignore_cleanup_errors=True) as tmp:
+                sent = Path(tmp, d.name, PR_BODY)     # `body`, not the bundle's file (above)
+                sent.parent.mkdir()
+                sent.write_bytes(body)
+                r = subprocess.run([*pr_cmd[:-1], str(sent)], capture_output=True, text=True)
         except Exception as exc:  # noqa: BLE001 — any raise here comes after the push
             r = subprocess.CompletedProcess(pr_cmd, 1, "",
                                             f"{type(exc).__name__}: {exc}")
@@ -508,10 +573,15 @@ def publish(
             if pr_url:
                 edit = ["gh", "pr", "edit", pr_url, "--title", summary_line,
                         "--body-file", str((d / PR_BODY).resolve())]
+                now = _read_texts(d)     # that file is not `body` where something wrote it since
+                first = ("" if now is not None and now.pr_body == body else
+                         f"check {PR_BODY} first, as it no longer holds the text that passed T4, "
+                         "and ")
                 print(f"publish: {pr_url}, the open PR from {branch} into {pr_base}, now holds "
                       "the pushed branch; it is recorded as this bundle's PR.", file=sys.stderr)
                 print("publish: its title and body may come from an earlier attempt; to update "
-                      "them, run: " + " ".join(shlex.quote(x) for x in edit), file=sys.stderr)
+                      f"them, {first}run: " + " ".join(shlex.quote(x) for x in edit),
+                      file=sys.stderr)
         else:
             print(out)
             pr_url = out.splitlines()[-1] if out else ""
@@ -535,7 +605,7 @@ def publish(
     record = {
         "mode": "stacked-pr" if stack_branch else "new-pr",
         "branch": branch, "pr_url": pr_url, "base": pr_base, "repo": repo_spec,
-        "by": by or _signoff_by(d) or cfg.author or "unknown", "date": today,
+        "by": by, "date": today,
         "id_pending": pending_id, merged.PATCH_DIGEST: digest,
     }
     if ci_base:
@@ -545,14 +615,15 @@ def publish(
     if cut_from:
         record["cut_from"] = cut_from
     if stack_branch:
-        record["stacks_on"] = brief.stacks_on(d / "brief.md")
-    (d / "publish.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        record["stacks_on"] = stacks_on
+    rc = unfinished.record_step(d, "publish", "publish.json", record, done="the push",
+                                again=pr_failed)
 
     # A requested-but-failed PR is a partial run, not a success — the branch is
     # pushed but the cycle isn't done. Exit non-zero so `flow` doesn't read the
     # empty pr_url as "published".
     if pr_failed:
-        return 1
+        return rc or 1
 
     print(f"\nDraft PR prepared on {repo_spec} ({branch} → {pr_base}).")
     if pr_url:
@@ -564,11 +635,17 @@ def publish(
     # Recording call-in (#317): strictly AFTER the publish.json write above — never
     # mid-publish — and best-effort ([records] mode "off", the default, is a no-op).
     record_mod.after_publish(cfg)
-    return 0
+    return rc
+
+
+def _message(step: list[str], texts: Texts | None) -> bytes | None:
+    """What a git ``step`` of a push plan reads on stdin: the commit its message, no other one
+    anything of ours."""
+    return texts.commit_msg if texts is not None and step[3] == "commit" else None
 
 
 def _publish_stacked(
-    cfg: Config, d: Path, repo_spec: str, onto: tuple[str, str], *,
+    cfg: Config, d: Path, repo_spec: str, onto: tuple[str, str], texts: Texts | None, *,
     dry_run: bool, by: str, today: str, pending_id: bool,
 ) -> int:
     """Stack mode (issue #54): contribute the fix as a commit on an existing PR's branch.
@@ -597,7 +674,7 @@ def _publish_stacked(
         git("apply", patch),
         git("add", "--all"),
         # `-s` adds the Signed-off-by trailer (DCO) — same as the new-PR path (issue #81).
-        git("commit", "-s", "-F", str((d / COMMIT_MSG).resolve())),
+        git("commit", "-s", "-F", str((d / COMMIT_MSG).resolve()) if dry_run else "-"),
         git("push", remote, f"HEAD:{branch}"),
     ]
 
@@ -647,13 +724,16 @@ def _publish_stacked(
     # it (#865): the record outlives an iterate, so a rebuild never pushed onto this PR's
     # branch has another digest, and the flow holds it as on no PR (#926, `flow._no_pr`).
     digest = merged.patch_hash(d)
+    by = by or _signoff_by(d) or cfg.author or "unknown"      # before the push, as in `publish`
     # Stash the (Do/Check-dirtied) tree so checkout -B + apply run clean; restore after (#83).
     orig_ref = _current_ref(repo)
     stashed = _stash_worktree(repo)
     try:
         for c in steps:
+            if c[3] == "push" and not unfinished.may_act(d, "publish"):   # as in `publish`
+                return 1
             print("→ " + " ".join(c[3:]))  # drop the `git -C <repo>` prefix in the echo
-            if subprocess.run(c).returncode != 0:
+            if subprocess.run(c, input=_message(c, texts)).returncode != 0:
                 hint = ""
                 if c[3:5] == ["apply", "--check"]:
                     hint = (f" — the patch no longer applies to {base_ref} (it advanced since "
@@ -666,12 +746,12 @@ def _publish_stacked(
     rec = {
         "mode": "stacked",
         "branch": branch, "pr_url": pr_url, "base": base_ref, "repo": repo_spec,
-        "by": by or _signoff_by(d) or cfg.author or "unknown", "date": today,
+        "by": by, "date": today,
         "id_pending": pending_id, merged.PATCH_DIGEST: digest,
     }
     if ci_base:
         rec["host_ci_base"] = ci_base  # certified == pushed, auditable (#311)
-    (d / "publish.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    rc = unfinished.record_step(d, "publish", "publish.json", rec, done="the push")
 
     print(f"\nCommit stacked onto {repo_spec} PR branch {branch} ({pr_url}).")
     print(f"  watch CI:  gh pr checks {pr_url} --watch")
@@ -682,7 +762,7 @@ def _publish_stacked(
     # Recording call-in (#317): same contract as the new-PR path — strictly after
     # this path's publish.json write, best-effort, no-op under mode "off".
     record_mod.after_publish(cfg)
-    return 0
+    return rc
 
 
 def _existing_pr(pr_list_cmd: list[str], branch: str, owner: str) -> str:
@@ -771,8 +851,9 @@ def _branch_name(cfg: Config, d: Path, slug: str) -> str:
 
 def _publish_record(d: Path) -> dict | None:
     """The bundle's ``publish.json`` (the recorded PR/branch), or None if absent/unreadable —
-    or if a running ``pdca flow`` holds the bundle (#1127): that run reads no record of it,
-    so a held ``Stacks on`` parent's branch, or a held prerequisite's PR, is unknown to it."""
+    or if the bundle is held, by a running ``pdca flow`` (#1127) or by the record of an
+    unfinished beat (#1294): nothing in it is evidence then, so a held ``Stacks on`` parent's
+    branch, or a held prerequisite's PR, is unknown."""
     if hold.held(d) is not None:
         return None
     pj = d / "publish.json"
@@ -1168,35 +1249,46 @@ def merge_base_refusal(cfg: Config, d: Path) -> str:
 
 
 class HeldProducer(str):
-    """What a base guard's scan of the publish records answers while the calling ``pdca
-    flow`` run holds a bundle (#1127): not the name of a bundle that produced the branch, but
+    """What a base guard's scan of the publish records answers while a bundle under the bundle
+    root is held (#1127, #1297): not the name of a bundle that produced the branch, but
     the guard's refusal, worded (:func:`held_base_refusal`). It is not empty, so a caller that
     only asks whether some bundle produced the branch refuses on it too."""
 
 
-def held_base_refusal(d: Path, branch: str) -> str:
+def held_base_refusal(cfg: Config, d: Path, branch: str) -> str:
     """Why a base guard (#411 merge mode, #927 none mode) refuses ``branch`` as ``d``'s base
-    while the calling ``pdca flow`` run holds a bundle (#1127), or "": it holds none, or this
-    is no flow run. Each guard reads the other bundles' publish records to tell whether
+    while a bundle under the bundle root is held, or "": none is. The calling ``pdca flow`` run
+    holds it (#1127), or in any command the record of an unfinished beat does (#1297, an
+    archived bundle's too). Each guard reads the other bundles' publish records to tell whether
     ``branch`` is one a bundle produced, and a held bundle's record is no evidence: whether it
     produced ``branch`` is unknown. So the guard refuses, fail closed, naming the hold, and
-    reads no record at all (:func:`_batch_branch_producer`, :func:`_branch_producer`)."""
-    held = hold.holding()
-    if not held:
+    reads no record at all (:func:`_batch_branch_producer`, :func:`_branch_producer`). How a
+    bundle is released that its record on disk holds, the refusal says itself: ``pdca run`` and
+    ``pdca publish`` do not find an archived one by its id."""
+    by_run = hold.holding()
+    on_disk = {b: why for b, why in unfinished.under(cfg.bundle_root).items()
+               if b.relative_to(cfg.bundle_root).as_posix() not in by_run}
+    if not by_run and not on_disk:
         return ""
-    return (f"{d.name}'s base `{branch}` may be a branch that a bundle this run holds "
-            f"produced: this run holds {', '.join(held)} (each hold line says why), and it "
-            f"reads no publish record of a held bundle (#1127), so the base guard refuses. "
-            f"Once each is checked by hand, `pdca publish {d.name.removeprefix('issue_')}` "
-            f"checks the base again.")
+    again = f"`pdca publish {d.name.removeprefix('issue_')}` checks the base again."
+    if not on_disk:
+        return (f"{d.name}'s base `{branch}` may be a branch that a bundle this run holds "
+                f"produced: this run holds {', '.join(by_run)} (each hold line says why), and it "
+                f"reads no publish record of a held bundle (#1127), so the base guard refuses. "
+                f"Once each is checked by hand, {again}")
+    named, release = unfinished.told_of_all(on_disk)
+    also = f" This run holds {', '.join(by_run)} too (each hold line says why)." if by_run else ""
+    return (f"{d.name}'s base `{branch}` may be a branch that a held bundle produced: {named}."
+            f"{also} No publish record of a held bundle is read (#1297), so the base guard "
+            f"refuses. {release} Once none is held, {again}")
 
 
 def _batch_branch_producer(cfg: Config, d: Path, repo_spec: str, branch: str) -> str:
     """The name of another bundle in this batch whose published branch is ``branch``
     (in the same repo), or "". Reads the siblings' ``publish.json`` records — no network.
-    While a running flow holds a bundle (#1127) it reads none: its answer is the refusal, a
-    :class:`HeldProducer`."""
-    if refusal := held_base_refusal(d, branch):
+    While a bundle under that root is held (#1127, #1297) it reads none: its answer is the
+    refusal, a :class:`HeldProducer`."""
+    if refusal := held_base_refusal(cfg, d, branch):
         return HeldProducer(refusal)
     for sub in sorted(cfg.bundle_root.glob("issue_*")):
         if sub.resolve() == d.resolve():
@@ -1324,9 +1416,9 @@ def _branch_producer(cfg: Config, d: Path, branch: str) -> str:
     and what it lets through is a draft PR on the wrong base, which nothing readies or
     merges. Likewise a record that reads but is no JSON object (a list, a string, a number),
     skipped, never raised on; and an object whose ``branch`` is missing or not a string names
-    no branch. While a running flow holds a bundle (#1127) no record is read: a held one's
-    branch is unknown, and the answer is the refusal, a :class:`HeldProducer`."""
-    if refusal := held_base_refusal(d, branch):
+    no branch. While a bundle under the root is held (#1127, #1297) no record is read: a held
+    one's branch is unknown, and the answer is the refusal, a :class:`HeldProducer`."""
+    if refusal := held_base_refusal(cfg, d, branch):
         return HeldProducer(refusal)
     for sub in sorted(cfg.bundle_root.glob("issue_*")):
         if sub.resolve() == d.resolve():
@@ -1512,6 +1604,27 @@ def _t4_passes(cfg: Config, d: Path, *, pending_id: bool = False) -> bool:
     return True
 
 
+def _through_t4(cfg: Config, d: Path, *, pending_id: bool = False) -> Texts | None:
+    """Bundle ``d``'s contribution texts as the T4 gate passed them (:func:`_t4_passes`), or None,
+    with the line out, where it did not. The gate reads the bundle's files itself, for minutes
+    maybe, so they are read before it starts and again once it is over: where the two differ,
+    nobody can tell which text it judged (#1297). It runs once more then, as a gate that puts the
+    texts right itself has nothing left to change."""
+    for then in ("running it once more", "check them and retry"):
+        texts = _read_texts(d)
+        if not _t4_passes(cfg, d, pending_id=pending_id):
+            print(f"publish: T4 contribution gate FAILED on {COMMIT_MSG} / {PR_BODY} for "
+                  f"{d.name} — fix them and retry", file=sys.stderr)
+            return None
+        if texts is not None and _read_texts(d) == texts:
+            return texts
+        if unfinished.stopped(d, "publish"):     # that names what can have changed them
+            return None
+        print(f"publish: {COMMIT_MSG} / {PR_BODY} of {d.name} changed while the T4 gate ran, so "
+              f"it may have passed another text — {then}", file=sys.stderr)
+    return None
+
+
 def _pinned_base(repo: Path, fetch_remote: str, base_ref: str) -> tuple[str, str]:
     """``(sha, error)`` — fetch and resolve the exact base commit the push will build on.
 
@@ -1574,17 +1687,22 @@ def _host_ci_passes(cfg: Config, d: Path, repo: Path, fetch_remote: str,
     every row plus the pinned base in the bundle's ``host-ci.json`` (removed again
     once they pass). Fail CLOSED when the base can't be pinned or no tree can be
     materialized — pushing content the declared CI never saw is the exact blind spot
-    this closes."""
+    this closes. ``host-ci.json`` is no evidence (``state.EVIDENCE_OWNERS``), so the record of an
+    unfinished beat is not of it and stays, as a refusal is to leave it; but nothing is written
+    to a bundle that one holds by now (#1297)."""
     if not cfg.host_ci_checks:
         return True, ""
     record = d / HOST_CI_JSON
 
     def _refuse(reason: str, rows: list[dict], base: str = "") -> tuple[bool, str]:
-        record.write_text(json.dumps({"overall": "fail", "reason": reason,
-                                      "base": base, "rows": rows},
-                                     indent=2) + "\n", encoding="utf-8")
+        see = ""
+        if not unfinished.stopped(d, "publish"):
+            record.write_text(json.dumps({"overall": "fail", "reason": reason,
+                                          "base": base, "rows": rows},
+                                         indent=2) + "\n", encoding="utf-8")
+            see = f"; see {d.name}/{HOST_CI_JSON}"
         print(f"publish: host CI gate — {reason} — nothing was pushed, no PR was "
-              f"opened; see {d.name}/{HOST_CI_JSON}.", file=sys.stderr)
+              f"opened{see}.", file=sys.stderr)
         return False, ""
 
     sha, err = _pinned_base(repo, fetch_remote, base_ref)
@@ -1610,6 +1728,8 @@ def _host_ci_passes(cfg: Config, d: Path, repo: Path, fetch_remote: str,
         return _refuse(f"{len(failed)} host CI command(s) did not pass against the "
                        f"tree the push would publish (base {sha[:12]} + patch.diff) — "
                        "fix the tree (or the command) and retry", rows, base=sha)
+    if unfinished.stopped(d, "publish"):
+        return False, ""
     record.unlink(missing_ok=True)
     return True, sha
 
@@ -1760,7 +1880,8 @@ _CLOSING_VERB_RE = re.compile(r"(?i)^\s*(fix(e[sd])?|close[sd]?|resolve[sd]?)\b"
 _SUMMARY_RE = re.compile(r"(?i)^\s*#+\s*summary\b")
 
 
-def _normalize_tracker_refs(cfg: Config, d: Path, issue_id: str) -> None:
+def _normalize_tracker_refs(cfg: Config, d: Path, issue_id: str,
+                            body: bytes | None = None) -> bytes | None:
     """Make ``pr-description.md`` auto-close-safe AND keep a deterministic clickable link.
 
     Two guarantees, neither relying on the model complying with the prompt:
@@ -1775,16 +1896,21 @@ def _normalize_tracker_refs(cfg: Config, d: Path, issue_id: str) -> None:
       is linked; else a ``Reported in [#<id>](url).`` line is inserted at the end of the
       Summary section (or the top of the body if there is no Summary heading).
 
-    Idempotent; a no-op for a non-numeric (slug / ``--no-issue``) id or a missing body.
+    ``body``: the text to go by, the one T4 passed, whatever the file holds by now (#1297); None:
+    the file's. Returns the text to send, which goes into the file too where it changed.
+
+    Idempotent; a no-op for a non-numeric (slug / ``--no-issue``) id or a missing body. None,
+    with the line out, only where the body is to change and the record of an unfinished beat
+    stands in the way (#1297).
     """
-    if not issue_id.isdigit():
-        return
     body_path = d / PR_BODY
-    if not body_path.is_file():
-        return
+    if body is None:
+        body = body_path.read_bytes() if body_path.is_file() else b""
+    if not issue_id.isdigit() or not body:
+        return body
     linked = re.compile(r"\[#" + re.escape(issue_id) + r"\]\([^)]*\)")   # `[#123](…)`
     bare = re.compile(r"(?<!\[)#" + re.escape(issue_id) + r"\b")         # bare `#123`
-    lines = body_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    lines = body.decode("utf-8").splitlines(keepends=True)
     changed = False
 
     # (1) Auto-close: bare the closing-keyword trailer (strip any link wrapper).
@@ -1820,4 +1946,10 @@ def _normalize_tracker_refs(cfg: Config, d: Path, issue_id: str) -> None:
                 changed = True
 
     if changed:
-        body_path.write_text("".join(lines), encoding="utf-8")
+        # The body alone is left out of the record, which then still tells of a commit message
+        # that something else changed meanwhile.
+        if not unfinished.may_write(d, "publish", only=(PR_BODY,)):
+            return None
+        leaves._replace_record(body_path, "".join(lines))
+        return "".join(lines).encode("utf-8")
+    return body

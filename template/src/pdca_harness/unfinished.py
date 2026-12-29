@@ -43,11 +43,18 @@ right, nor move it aside, and cannot show that §9 is all that is wrong, the rec
 so (:meth:`Window._mark_unrestored`). It then holds the bundle whatever §9 reads, until SUMMARY.md
 is moved away or the record is deleted. The record of a run that died before that is of §9 alone.
 
-So a command asks :func:`stop_line` first, and :func:`settle` only once nothing is left that
-could keep it from writing. One that goes on with several bundles or with none settles them all
-or none (:func:`settle_all`), as a session does that picks its bundles itself and so can write
-any of them (:func:`before_session`). The record says only whether the bundle's files may be
-read as evidence yet, never which state they mean (ADR-0026).
+So every command that acts on a bundle (#1297: those after the accept too) asks :func:`stop_line`
+first, and :func:`settle` only once nothing is left that could keep it from writing. One that goes
+on with several bundles or with none settles them all or none (:func:`settle_all`), as a session
+does that picks its bundles itself and so can write any of them (:func:`before_session`). Before a
+step on the host that cannot be undone a command asks once more, and leaves the record until that
+step has worked (:func:`may_act`): what `publish` writes on the way to its push, or merge mode on
+the way to a merge, is left out of the record. The command's own record of the step is then written
+whatever the bundle reads by now, or its content is in the line that says why not
+(:func:`record_step`). Where a later step fails, as when `publish` has pushed and no PR can be
+opened, the command is to be run again, so the leftover record stays, without that one file. The
+record says only whether the bundle's files may be read as evidence yet, never which state they
+mean (ADR-0026).
 
 Nor can it say who changed a file: an operator who edits one beside a leftover record has the
 bundle held by it. A command that leaves them §6 rows to tick in SUMMARY.md names the record, so
@@ -124,6 +131,9 @@ _WRITING = ".writing-"
 _NAME = re.compile(rf"{re.escape(_WRITING)}[^/]*|[^/]*-[0-9a-f]{{12}}\.(json|lock|settling)")
 #: The largest record this writes, or reads back.
 _RECORD_MAX = 16 * 1024 * 1024
+#: What :func:`record_step` answers where the command's own record of its step on the host could not
+#: be written: the step is done, and no file of the bundle shows it.
+UNWRITTEN = 2
 #: How often a record that changes while it is read is read again.
 _READ_AGAIN = 5
 #: How long a command that is to remove or rewrite leftover records waits, in all, for others
@@ -185,6 +195,14 @@ class Held(NamedTuple):
     window: str = ""                 # what the record is of, "" when that cannot be told
     judged: bool = False             # the driver had found nothing wrong before (`Window._drop`)
     unrestored: bool = False         # it could not put SUMMARY.md right (`_mark_unrestored`)
+    shut: bool = False               # not the records, but the way to the bundle, cannot be read
+
+
+class _Stop(NamedTuple):
+    """Why bundles may not be written to (:func:`_settle_all`). Empty: they may."""
+    held: list[tuple[Path, Held]]              # each bundle that is held, with why
+    stuck: list[tuple[Path, Path, Exception]]  # a bundle, its record that cannot go, and why
+    lost: str                                  # what to add of a record not written back
 
 
 # ----------------------------------------------------------------------------
@@ -631,6 +649,14 @@ def _without(raw: bytes, names: Iterable[str]) -> bytes:
     return _dump(rec)
 
 
+def _untold(where: Path, exc: Exception) -> Held:
+    """Held, as it cannot be told whether a record holds the bundle: the look at ``where``, that
+    record or the directory of them all, ended in ``exc``."""
+    at = getattr(exc, "filename", None)      # an `OSError` has the path that it is about
+    return Held(where, [], f"{type(exc).__name__}: {exc}",
+                shut=isinstance(at, str) and at != str(where))
+
+
 def found(d: object) -> Held | None:
     """Why bundle ``d`` is held by its record, or None: no record, one whose window a live run
     still has open, no bundle there, or nothing that differs; and for a ``d`` that is no path,
@@ -648,7 +674,7 @@ def found(d: object) -> Held | None:
             if held is not None:
                 return held
     except Exception as exc:  # noqa: BLE001 — unanswerable: held
-        return Held(where, [], f"{type(exc).__name__}: {exc}")
+        return _untold(where, exc)
     return None
 
 
@@ -937,6 +963,61 @@ def held_too(d: object) -> str:
     return "" if held is None else _note(held)
 
 
+def short(d: object) -> str:
+    """For another bundle's line, which names bundle ``d``: " (held by …)" with the record that
+    holds it, or with the directory of the records where that is as much as can be told; or ""
+    when none does."""
+    return told(d)[0]
+
+
+def told(d: object) -> tuple[str, str]:
+    """:func:`short`, and how bundle ``d`` is released ("Release completed/issue_7 …", with no
+    full stop), by one look at it. The second is whole in itself and names no command that would
+    say it, as ``pdca run`` and ``pdca publish`` do not find an archived bundle by its id. Two ""
+    when no record holds it."""
+    held = found(d)
+    return ("", "") if held is None else (_by(held), _release(_called(d), held))
+
+
+def told_of_all(bundles: Mapping[Path, Held]) -> tuple[str, str]:
+    """:func:`told` for ``bundles``, with why each is held (:func:`under`): their names, with what
+    holds them, and how they are released, as sentences. By record: where their directory cannot be
+    read, it holds every bundle there is, and is told of once."""
+    by: dict[Path, list[Path]] = {}
+    for d, held in bundles.items():
+        by.setdefault(held.record, []).append(d)
+    names = [(", ".join(map(_called, those)), bundles[those[0]]) for those in by.values()]
+    return (", ".join(f"{name}{_by(held)}" for name, held in names),
+            " ".join(f"{_release(name, held)}." for name, held in names))
+
+
+def _by(held: Held) -> str:
+    at = json.dumps(str(held.record))
+    return (f" (held by what is recorded in {at}: {_what(held)})"
+            if held.record.name == RECORD_DIR else
+            f" (held by the record {at} that {_words([held.record])[1]} left)")
+
+
+def _release(name: str, held: Held) -> str:
+    words, out = _WORDS.get(held.window, _ANY) if held.differ else _ANY, ways_out(held)
+    return (f"Release {name} ({_what(held)}): first make sure that {words.who} the driver had "
+            f"started has ended, as it can still be running and write to the bundle; then "
+            f"{out[:1].lower()}{out[1:]}")
+
+
+def under(root: Path) -> dict[Path, Held]:
+    """Each bundle under bundle root ``root``, archived ones included, that a record holds, with
+    why, in a run or outside one. By the records there as well as by the bundles: one in an archive
+    that cannot be listed is held too. (Where the records cannot be, every bundle is:
+    :func:`found`.)"""
+    from .hold import _listing   # lazy: it imports this module
+    keys = dict.fromkeys(_listing(str(root)))
+    with contextlib.suppress(OSError):
+        keys.update(dict.fromkeys(filter(None, map(whose, os.listdir(Path(root, RECORD_DIR))))))
+    asked = ((d, found(d)) for d in (Path(root, key) for key in sorted(keys)))
+    return {d: held for d, held in asked if held is not None}
+
+
 def settle(d: Path, *, only: Iterable[str] | None = None) -> str:
     """What a command does right before the first thing it writes to bundle ``d``, or before it
     makes a bundle there: "" when it may go on, else the line saying why not, for the caller to
@@ -947,7 +1028,9 @@ def settle(d: Path, *, only: Iterable[str] | None = None) -> str:
 
     ``only``: the record stays, with just these entries left out of it besides. They are what
     the driver writes on the way to a gate run or a builder (:func:`open_window`), which can take
-    a while (a lane to wait for, a tree to build) and whose record then takes this one's place.
+    a while (a lane to wait for, a tree to build) and whose record then takes this one's place. Or
+    on the way to a step on the host that can still fail: `publish` its texts, merge mode the
+    remarks and the mark of a PR.
 
     A window a live run has open is left alone."""
     return next(iter(settle_all([d], only=only)), "")
@@ -962,24 +1045,32 @@ def settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
     stop on, none when it may go on: one for each bundle that is held, and one that names every
     record in the way. ``skip_held``: a bundle that is held stays so, and does not stop this
     command."""
+    held, stuck, lost = _settle_all(bundles, only=only, skip_held=skip_held)
+    lines = [*(_line(d, why) for d, why in held),
+             *([_in_the_way(stuck, rewrite=only is not None)] if stuck else [])]
+    return [*lines[:-1], lines[-1] + lost] if lines else []
+
+
+def _settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
+                skip_held: bool = False) -> _Stop:
+    """:func:`settle_all`, before anything is worded."""
     names = None if only is None else sorted(set(only))
-    held: list[str] = []
+    held: list[tuple[Path, Held]] = []
     stuck: list[tuple[Path, Path, Exception]] = []
     left: dict[Path, tuple[Path, Path]] = {}      # a bundle and a link to it share a record
     mine: dict[Path, tuple[Path, Path, bytes]] = {}
     lost = ""
     with _GUARD, contextlib.ExitStack() as locks:
         for d in sorted(bundles):         # all before the first lock: the look opens those files
-            line = stop_line(d)
-            if line:
-                held += [] if skip_held else [line]
+            why = found(d)
+            if why is not None:
+                held += [] if skip_held else [(d, why)]
                 continue
             try:
                 for at, record in _left(d):
                     left.setdefault(record, (d, at))
             except OSError as exc:        # only since that look
-                held.append(_line(d, Held(Path(d).parent / RECORD_DIR, [],
-                                          f"{type(exc).__name__}: {exc}")))
+                held.append((d, _untold(Path(d).parent / RECORD_DIR, exc)))
         until = time.monotonic() + _PATIENCE
         for record, (d, at) in sorted(left.items()):     # so no two commands wait for each other
             try:
@@ -996,7 +1087,7 @@ def settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
             for record, (d, at, raw) in ({} if held or stuck else mine).items():
                 why = _judge(at, record, locked=True)   # once more: a row can have written since
                 if why is not None:
-                    held += [] if skip_held else [_line(d, why)]
+                    held += [] if skip_held else [(d, why)]
                     continue
                 gone.append(record)
                 try:
@@ -1017,8 +1108,7 @@ def settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
                     lost += (f" And {json.dumps(str(record))}, which was gone by then, could not "
                              f"be written again ({json.dumps(str(exc))}): nothing holds that "
                              "bundle now, whatever that run started and still writes to it.")
-    lines = [*held, *([_in_the_way(stuck, rewrite=names is not None)] if stuck else [])]
-    return [*lines[:-1], lines[-1] + lost] if lines else []
+    return _Stop(held, stuck, lost)
 
 
 def stopped(d: object, who: str) -> bool:
@@ -1039,6 +1129,129 @@ def may_write_all(bundles: Iterable[Path], who: str) -> bool:
     for line in lines:
         _tell(line, who)
     return not lines
+
+
+def may_act(d: Path, who: str) -> bool:
+    """Whether command ``who`` may now take a step on the host for bundle ``d`` that nothing here
+    can undo (a push, a PR closed or merged, an issue filed), after which it writes to ``d``: the
+    bundle is judged once more, and a leftover record shown to be one that can go, by writing it
+    again as it is. It stays, for that step can still fail (:func:`settle`). The line is out, on
+    stderr, when the command may not."""
+    return may_write(d, who, only=())
+
+
+def in_the_way(d: Path) -> bool:
+    """Whether bundle ``d``'s record stops what a command would write to it, or do on the host for
+    it, now (:func:`may_act`): for a run that is to answer for a bundle whose own line is out."""
+    return bool(settle(d, only=()))
+
+
+def said(d: Path, rc: int) -> bool:
+    """Whether a command that ended with ``rc`` for bundle ``d`` has the record of an unfinished
+    beat in its way, or could not write its own (:data:`UNWRITTEN`). A caller that then added "not
+    done, run it again" would be wrong: the step on the host can be done, and that command refuses
+    until the record is out of the way, which its own line says how to do. Not asked where nothing
+    failed: this is no mere question, it takes the record's locks and writes it again
+    (:func:`in_the_way`)."""
+    return rc == UNWRITTEN or rc != 0 and in_the_way(d)
+
+
+def record_step(d: Path, who: str, name: str, record: dict, *, done: str,
+                again: bool = False) -> int:
+    """Write ``name`` (``publish.json``, ``revert.json``), command ``who``'s own ``record`` of a
+    step on the host that is ``done`` ("the push"). That step cannot be taken back, so this is
+    written whatever has become of bundle ``d`` since: without it nothing would tell of the step.
+    A leftover record that holds nothing goes once it is (:func:`settle`). Where the command is to
+    be run ``again``, as a later step of it failed, it stays, with just ``name`` left out: what a
+    row writes until then would be read as evidence once more.
+
+    0, or with the line out, on stderr, that the step is done: 1 when the bundle is held by now, or
+    that leftover does not go. The line then says that ``name`` is the driver's own, as a later one
+    names it among what differs. :data:`UNWRITTEN` when ``name`` could not be written: the line
+    then holds what it was to say, for the operator to put it there by hand."""
+    path = Path(d, name)
+    held, stuck, lost = _settle_all([d], only=(name,))
+    why_not = _replace_entry(path, json.dumps(record, indent=2) + "\n", held)
+    if not (why_not or held or stuck):
+        held, stuck, lost = _settle_all([d], only=() if again else None)
+        if not (held or stuck):
+            return 0
+    if not why_not:
+        _tell(f"{Path(d).name} — {done} is done, and {json.dumps(name)} is the driver's own record "
+              f"of it: keep that file, whatever a later line says of it. "
+              f"{_after_step(d, held, stuck, name=name)}{lost}", who)
+        return 1
+    stops = f"{_after_step(d, held, stuck)} " if held or stuck else ""
+    # Written by hand beside a leftover record, that file would be one more change to it.
+    left = " and ".join(json.dumps(str(record)) for record in dict.fromkeys(
+        [*(why.record for _, why in held), *(record for _, record, _ in stuck)])
+        if record.name != RECORD_DIR)
+    _tell(f"{Path(d).name} — {done} is done, but the driver's own record of it could not be "
+          f"written to {json.dumps(str(path))} ({why_not}). {stops}Nothing else says what was "
+          f"done, so put this there by hand{f', once {left} is gone' if left else ''}: "
+          f"{json.dumps(record)}{lost}", who)
+    return UNWRITTEN
+
+
+def step_done(d: Path, who: str, *, done: str) -> None:
+    """:func:`record_step` for a step of which command ``who`` writes nothing into bundle ``d``:
+    a merge. Its leftover record goes now, or the line, on stderr, says why not."""
+    held, stuck, lost = _settle_all([d])
+    if held or stuck:
+        _tell(f"{Path(d).name} — {done} is done. {_after_step(d, held, stuck)}{lost}", who)
+
+
+def _replace_entry(path: Path, text: str, held: list[tuple[Path, Held]]) -> str:
+    """Have ``path`` hold the driver's own ``text``, in one step and in place of the entry that
+    stands there: where a row left a link, what it leads to can be another bundle's record. "", or
+    why that cannot be. Nor is it done where the record in ``held`` says that another directory
+    stands at the bundle's path by now, as that can be another bundle."""
+    if any(entry == "." for _, why in held for entry, _ in why.differ):
+        return "another directory stands at the bundle's path by now"
+    tmp = path.with_name(f"{_WRITING}{secrets.token_hex(8)}")
+    try:
+        try:
+            with open(tmp, "x", encoding="utf-8") as fh:     # "x" follows no link either
+                fh.write(text)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        return exc.strerror or str(exc)
+    return ""
+
+
+def _after_step(d: Path, held: list[tuple[Path, Held]],
+                stuck: list[tuple[Path, Path, Exception]], *, name: str = "") -> str:
+    """What stops every later command at bundle ``d`` once a step on the host is done, and what to
+    do about it. ``name``: what the driver has just written of that step, over whatever was there,
+    so no way out has the operator take it out or restore it. Where the leftover record is of that
+    file too, only deleting that record releases the bundle."""
+    now = found(d)
+    own = now is not None and any(n == name for n, _ in now.differ)
+    if not held:
+        words, beat = _words(record for _, record, _ in stuck)
+        left = " and ".join(json.dumps(str(record)) for _, record, _ in stuck)
+        why = "; ".join(json.dumps(str(exc)) for *_, exc in stuck)
+        stops = (f"A later command takes {json.dumps(name)} for a change {words.one} made, and "
+                 "stops at the bundle. " if own else "")
+        return (f"But {beat} left {left}, which held nothing and could not be removed ({why}). "
+                f"{stops}Make sure that {words.who} that run had started has ended, then delete "
+                f"{'that record' if len(stuck) == 1 else 'those records'} by hand, nothing else.")
+    by = held[0][1]
+    rest = by._replace(differ=[(n, how) for n, how in by.differ if n != name])
+    what = (_what(rest) if rest.differ or rest.why else
+            f"{json.dumps(name)} had changed before this was written")
+    words = _WORDS.get(by.window, _ANY) if by.differ else _ANY
+    out = ways_out(rest)
+    if own and by.record.name != RECORD_DIR:
+        first = "Put right by hand what else is named here, then delete"
+        out = (f"{first if rest.differ else 'Delete'} {json.dumps(str(by.record))}, which is of "
+               f"{json.dumps(name)} too")
+    return (f"But the bundle is held by now, and every later command stops at it: {words.ran}, "
+            f"and what that left was not judged: {what}. None of that is evidence. First make "
+            f"sure that {words.who} the driver had started has ended, as it can still be running "
+            f"and write to the bundle. {out}.")
 
 
 def before_write(d: Path, *, only: Iterable[str] | None = None) -> None:
@@ -1109,6 +1322,15 @@ def _tell(line: str, who: str) -> bool:
 # ----------------------------------------------------------------------------
 # What the operator is told.
 # ----------------------------------------------------------------------------
+def _called(d: object) -> str:
+    """How a line names bundle ``d`` where its files are to be put right: by its path under the
+    bundle root, as an active bundle can have the id of an archived one."""
+    try:
+        return _split(d)[1]
+    except Exception:  # noqa: BLE001 — its name will do, as the line has to come out
+        return Path(os.fspath(d)).name
+
+
 def _words(records: Iterable[Path]) -> tuple[_Words, str]:
     """What to call what left ``records``, by the window they all name; and that beat, as a line
     begins with it: one that was judged (:meth:`Window._drop`) is not unfinished."""
@@ -1146,6 +1368,8 @@ def ways_out(held: Held, *, named: str = "here") -> str:
     differs."""
     record = json.dumps(str(held.record))
     if held.record.name == RECORD_DIR:       # not one bundle's: deleting it would release all
+        if held.shut:                        # it lies in an archive that is, say (#1297)
+            return "Make what this error names readable to the driver again, so that it can be told"
         return (f"Make {record} a directory the driver can read and write, the files in it "
                 "included, or take away what stands there if it holds no record (the next beat "
                 "makes it again)")
@@ -1197,7 +1421,7 @@ def _line(d: object, held: Held) -> str:
            "could not put right what that left: " if held.unrestored else
            "died before it could check what that left, or did not undo all of it or remove its "
            "record afterwards: ")
-    return (f"{Path(os.fspath(d)).name} is held — {words.ran}, and the driver {how}"
+    return (f"{_called(d)} is held — {words.ran}, and the driver {how}"
             f"{_what(held)}. None of it is evidence, so the command goes no further "
             f"with the bundle. First make sure that {words.who} the driver had started has ended, "
             f"as it can still be running and write to the bundle. {ways_out(held)}, then "

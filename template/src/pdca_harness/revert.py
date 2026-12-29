@@ -13,6 +13,9 @@ Records ``revert.json`` in the bundle. ``--dry-run`` prints the git/gh plan with
 mutating anything (it still reads the PR state). Fail-closed and loud, like publish/merge;
 STOP discipline holds — a revert PR opens as a draft for the human to merge. The mechanics
 are deterministic ``git``/``gh`` subprocesses (no model), reusing the publish helpers.
+
+A bundle held by the record of an unfinished beat (:mod:`unfinished`) is not reverted: the
+``publish.json`` and ``patch.diff`` in it are no evidence of what was published (#1297).
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import publish
+from . import publish, unfinished
 from .config import Config
 
 REVERT_JSON = "revert.json"
@@ -35,6 +38,8 @@ def revert(cfg: Config, issue_id: str, *, dry_run: bool = False, by: str = "",
     """Undo the bundle's published contribution; return a process code."""
     d = cfg.bundle(issue_id)
     today = today or datetime.date.today().isoformat()
+    if unfinished.stopped(d, "revert"):
+        return 1
     rec = publish._publish_record(d)
     pr_url = rec.get("pr_url") if rec else None
     if not pr_url:
@@ -86,10 +91,6 @@ def _commit_summary(d: Path, issue_id: str) -> str:
     return f"contribution for {issue_id}"
 
 
-def _record(d: Path, rec: dict) -> None:
-    (d / REVERT_JSON).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
-
-
 def _revert_merged(cfg: Config, d: Path, issue_id: str, pub: dict, pr_url: str, *,
                    dry_run: bool, by: str, today: str) -> int:
     """Open a draft revert PR that reverse-applies the bundle's patch.diff onto the base."""
@@ -130,6 +131,8 @@ def _revert_merged(cfg: Config, d: Path, issue_id: str, pub: dict, pr_url: str, 
     stashed = publish._stash_worktree(repo)
     try:
         for c in steps:
+            if c[3] == "push" and not unfinished.may_act(d, "revert"):   # as in `publish`
+                return 1
             print("→ " + " ".join(c[3:]))
             if subprocess.run(c).returncode != 0:
                 print(f"revert: step failed: {' '.join(c)}", file=sys.stderr)
@@ -149,12 +152,14 @@ def _revert_merged(cfg: Config, d: Path, issue_id: str, pub: dict, pr_url: str, 
               "hand. This is NOT done.", file=sys.stderr)
         return 1
     revert_pr = ((r.stdout or "").strip().splitlines() or [""])[-1]
-    _record(d, {"action": "revert-pr", "reverts": pr_url, "branch": rev_branch,
-                "revert_pr": revert_pr, "base": base, "repo": repo_spec,
-                "by": by or cfg.author or "unknown", "date": today})
+    rc = unfinished.record_step(
+        d, "revert", REVERT_JSON,
+        {"action": "revert-pr", "reverts": pr_url, "branch": rev_branch, "revert_pr": revert_pr,
+         "base": base, "repo": repo_spec, "by": by or cfg.author or "unknown", "date": today},
+        done="the revert PR")
     print(f"\nDraft revert PR opened on {repo_spec} ({rev_branch} → {base}).\n  {revert_pr}")
     print("  STOP: review CI, then mark it ready / merge yourself — the human's step.")
-    return 0
+    return 1 if rc else 0
 
 
 def _withdraw(cfg: Config, d: Path, pr_url: str, *, dry_run: bool, by: str,
@@ -164,13 +169,17 @@ def _withdraw(cfg: Config, d: Path, pr_url: str, *, dry_run: bool, by: str,
     if dry_run:
         print(f"revert --dry-run — {d.name}: withdraw the unmerged PR: {' '.join(cmd)}")
         return 0
+    if not unfinished.may_act(d, "revert"):
+        return 1
     print(f"→ gh pr close {pr_url} --delete-branch")
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(r.stderr, file=sys.stderr)
         print(f"revert: could not close {pr_url} — close it by hand.", file=sys.stderr)
         return 1
-    _record(d, {"action": "withdraw", "reverts": pr_url,
-                "by": by or cfg.author or "unknown", "date": today})
+    rc = unfinished.record_step(
+        d, "revert", REVERT_JSON,
+        {"action": "withdraw", "reverts": pr_url, "by": by or cfg.author or "unknown",
+         "date": today}, done="the withdrawal of the PR")
     print(f"Withdrew the unmerged PR {pr_url} (closed + branch deleted).")
-    return 0
+    return 1 if rc else 0
