@@ -763,6 +763,43 @@ the builder or the sizer where this section says the row. A Do has one for each 
 then one for its builder. What each of them covers, and when a refused Do leaves its record
 behind, is in [04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976).
 
+**A sign-off session has one too** (issue #1296), one for each bundle of a batch. It
+covers §9 of `SUMMARY.md` and nothing else. So a session that ticked §6, wrote notes or
+left a `signoff-decision` before its driver was killed holds nothing: all of that stays,
+and the next `pdca flow` applies the decision without asking you. If the session left an
+open §6 row where C6 does not read it, that row is not
+[opened again](#the-c6-accept-guard) then, and an `accept` goes through. So read §6 before
+you re-run `pdca flow`, or remove `signoff-decision`: then you are asked again.
+
+A box that you tick beside this record holds nothing. But a change to §9 holds the bundle,
+an outcome above all, and `pdca signoff` then changes nothing in it. So does a `SUMMARY.md`
+that is there and cannot be read. The line gives three ways out:
+
+- **Put §9 back** as the driver assembled it. The line leaves this one out where it is
+  not enough: if the driver could not read §9 before the session either, as nothing
+  shows what it was then, and in the case below.
+- **Move `SUMMARY.md` away**, so that the bundle reassembles. Remove a
+  `signoff-decision` the session left as well: it would otherwise be applied to the
+  new summary.
+- **Delete the record** the line names. That accepts §9 as it now stands, a forged
+  accept included.
+
+If the driver lived but could neither put `SUMMARY.md` right after the session nor move it
+aside, §9 may not be all that is wrong: an open §6 row that the session hid can still be
+where C6 does not read it, and the next `pdca flow` would apply the session's `accept`. So
+the driver notes in the record that the file was not put right, unless it saw that only §9
+is wrong. With that note, the bundle is held whatever §9 reads. Move `SUMMARY.md` away as
+above; or put the file right by hand, each hidden row included, and only then delete the
+record.
+
+A session is not killed with its driver either, so end the old one before you release
+the bundle or re-run. The next session's record takes the place of any that an
+unfinished beat left. It covers §9 alone, so what a dead run's row plants outside §9
+while that session is open is not seen (#1289). A bundle whose record cannot be
+written is left out of the session: a line says so, the run goes on with the others
+and exits 1. A session treats a bundle and a link to it as one: if the run cannot write
+or remove the record of one, or put its §9 back, it goes on with neither.
+
 The record belongs to one host, as a drive claim does: a clone has none. It is
 found by the bundle's path under the bundle root, so renaming the instance
 directory, or mounting it elsewhere, releases nothing. A live run's bundle reads
@@ -773,8 +810,8 @@ The empty `.lock` and `.settling` files beside a record are never deleted. A hel
 bundle you move away by hand, to `completed/` too, leaves its record behind and is
 released, as by deleting the record.
 
-Not covered yet: a driver killed while a sign-off session runs (#1296), and these
-commands, which neither name the record nor remove it (#1297):
+Not covered yet are these commands, which neither name the record nor remove it
+(#1297):
 
 - those for a bundle that was accepted, such as `publish` and `cleanup`;
 - `pdca split`: it splits a held bundle all the same, and what it writes beside a
@@ -1776,7 +1813,9 @@ before you tick anything. With it there, your tick
 #710). The session needs `Edit`, `Write` and `Bash` on the bundle to tick §6
 and write `signoff-decision`, so nothing stops it writing an outcome into §9.
 Instead, the driver puts §9's own lines back as they were once the session
-ends, however it ends. Your §6 ticks and notes and your §10 lines are kept.
+ends, however it ends. If the driver is killed before that, a §9 that changed
+[holds the bundle](#an-unfinished-gate-run-holds-the-bundle).
+Your §6 ticks and notes and your §10 lines are kept.
 The decision in `signoff-decision` is then applied as usual: C6 refuses an
 accept while a §6 row is open, and `signoff.record` writes §9 otherwise. A
 stderr line names the bundle and says the outcome was not the driver's. A
@@ -1784,10 +1823,12 @@ stderr line names the bundle and says the outcome was not the driver's. A
 the same way, so sign off again.
 
 If §9 cannot be put back (it was removed or doubled, another section's lines
-ended up in it, or the file cannot be written), `SUMMARY.md` is moved aside and
-the bundle reassembles. If that fails too, the run publishes, folds and accepts
-nothing of the bundle, exits 1, and names the file to repair. No marker is
-written, so repair the file before a later command reads it.
+ended up in it, or the file cannot be written), or an open §6 row that the session
+hid cannot be opened again, `SUMMARY.md` is moved aside and the bundle reassembles.
+If that fails too, the run publishes, folds and accepts nothing of the bundle, exits
+1, and names the file to repair. The record of the session stays, so later commands
+[hold the bundle too](#an-unfinished-gate-run-holds-the-bundle), until you release it
+in one of the ways that the line gives.
 
 Only the driver's own §9 counts: the one `## 9. Check sign-off` heading, from
 `## 6.` on, that no code fence or HTML comment quotes. So a §6 or §10 note can
