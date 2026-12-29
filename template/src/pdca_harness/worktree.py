@@ -147,7 +147,7 @@ def _commit_id(repo: Path, ref: str) -> str | None:
 _LINK_MAX = 4096
 
 
-def _small_file(p, cap: int = _LINK_MAX) -> bytes | str | None:
+def _small_file(p, cap: int = _LINK_MAX, at: int | None = None) -> bytes | str | None:
     """What ``p`` reads as: its bytes, ``None`` when absent, or ``"?"`` when it is no regular
     file (git follows a link; nothing git writes there is one), is larger than ``cap``, or
     cannot be read. From ONE descriptor opened without following a link, read no further
@@ -156,14 +156,16 @@ def _small_file(p, cap: int = _LINK_MAX) -> bytes | str | None:
     looked at first without following a link, and the descriptor must then be that same
     regular file, so a link put there in between reads ``"?"`` too. The one reader of what a
     builder may have written on the way git finds a repository: #1029's checks
-    (``leaves._link_state``) and the lane's own (:func:`_lane_git_paths`, #1052). Never
-    raises."""
+    (``leaves._link_state``) and the lane's own (:func:`_lane_git_paths`, #1052). ``at``: the
+    directory ``p`` is in, held open (``do_safety._open_dir``, #1129): the file of that name in
+    it is read, whatever stands at its path by now. Never raises."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    name, where = (p, {}) if at is None else (os.path.basename(p), {"dir_fd": at})
     try:
-        seen = None if nofollow else os.lstat(p)
+        seen = None if nofollow else os.lstat(name, **where)
         if seen is not None and not stat.S_ISREG(seen.st_mode):
             return "?"
-        fd = os.open(p, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(name, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), **where)
     except FileNotFoundError:
         return None
     except Exception:  # noqa: BLE001 — a link (ELOOP), a NUL in a path: not git's file
