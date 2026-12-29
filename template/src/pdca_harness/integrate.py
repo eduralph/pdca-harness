@@ -88,7 +88,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 
-from . import brief, merged, publish, waves
+from . import brief, hold, merged, publish, unfinished, waves
 from .config import Config
 # The integration tree's infix and lock are a module of their own (#1076), so the footprint
 # sweep and the doctor take them without loading this module and its `publish`. Both are
@@ -216,9 +216,10 @@ def _flatten_base(base: str) -> str:
 
 
 def _has_patch(d: Path) -> bool:
-    """True iff the bundle carries a non-empty ``patch.diff`` (something to integrate)."""
-    p = d / "patch.diff"
-    return p.is_file() and bool(p.read_text(encoding="utf-8").strip())
+    """True iff the bundle carries a non-empty ``patch.diff`` (something to integrate), or one that
+    cannot be read: that may hold anything, so nothing is built as if there were none, and no run
+    is lost to it (:func:`merged.has_patch`, #1297)."""
+    return merged.has_patch(d) is not False
 
 
 def _git(repo: Path, *args: str) -> int:
@@ -336,10 +337,17 @@ def _integ_worktree(primary: Path, base: str) -> Path:
 
 def _targeted(patched: list[Path]) -> list[tuple[Path, str, str, str]]:
     """``(bundle, repo_spec, base, slug)`` for each patched bundle that resolves a usable
-    upstream target; bundles with no target (non-contributing cycles) are dropped."""
+    upstream target; bundles with no target (non-contributing cycles) are dropped. One that is
+    held and whose brief.md cannot be read is not: its target is unknown, "" (#1297)."""
     out: list[tuple[Path, str, str, str]] = []
     for d in patched:
-        repo_spec, base, slug = publish._resolve_target(d)
+        try:
+            repo_spec, base, slug = publish._resolve_target(d)
+        except (OSError, ValueError):   # ValueError covers a bad decode
+            if hold.held(d) is None:
+                raise
+            out.append((d, "", "", ""))
+            continue
         if repo_spec and base:
             out.append((d, repo_spec, base, slug))
     return out
@@ -1157,8 +1165,8 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
     a gone branch is judged by :func:`_gone_branch`, and a merge that would remove a
     member's work is refused, #623/#673). It always starts fresh from the base as fetched.
     A member with no patch adds nothing, as in a fold; one with a patch but no usable
-    target, one on another target than ``d``, or one with no published branch raises before
-    any git step.
+    target, one on another target than ``d``, one with no published branch, or one that is
+    held (:func:`hold.held`, #1297), whatever its files say, raises before any git step.
 
     Refused with :class:`IntegrationError`, before anything is pushed:
 
@@ -1169,8 +1177,8 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
       head ``bases`` / ``line_prs`` record (#727, as :func:`fold` takes them): the refusal
       (a :class:`_Rewritten`) names each PR holding a head the branch lost
       (:func:`_rewrite_stop`).
-    * A member whose cut point cannot be trusted (:func:`_member_cut_point`). Checked before
-      anything is merged.
+    * A member whose cut point cannot be trusted (:func:`_member_cut_point`), or that is held
+      by the time it was read (:func:`_none_held`). Checked before anything is merged.
     * A member that does not merge cleanly, naming both sides (:func:`_member_clash`): one
       that clashes with the fetched base itself names ``<base_remote>/<base>`` and is to be
       rebuilt on it.
@@ -1206,14 +1214,15 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
     ``receive.denyNonFastForwards`` takes it); one it has (``d``'s base built again) is
     force-pushed, leased on the tip just fetched. A refused push raises, naming the branch
     and the remedy."""
-    repo_spec, base, _slug = publish._resolve_target(d)
-    if not (repo_spec and base):
-        raise IntegrationError(f"{d.name} has no usable target (Repo + branch target), so "
-                               f"there is no base to build its own base on")
+    with _none_held(members):
+        repo_spec, base, _slug = publish._resolve_target(d)
+        if not (repo_spec and base):
+            raise IntegrationError(f"{d.name} has no usable target (Repo + branch target), so "
+                                   f"there is no base to build its own base on")
+        found = _fold_candidates(members)
+        targeted = {c[0] for c in found}
+        lost = [m.name for m in members if _has_patch(m) and m not in targeted]
     branch = bundle_base_branch(cfg, base, batch, d.name)
-    found = _fold_candidates(members)
-    targeted = {c[0] for c in found}
-    lost = [m.name for m in members if _has_patch(m) and m not in targeted]
     if lost:
         raise IntegrationError(
             f"{', '.join(lost)} has a patch but no usable target (Repo + branch target), so "
@@ -1260,10 +1269,11 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
                 raise _Rewritten(_rewrite_stop(m.name, ref, tip, line, gone, onto=branch),
                                  m.name)
         cuts: dict[str, str | None] = {}           # member → its recorded cut point
-        for m in mine:
-            head = heads[m.name]
-            if head is not None:                   # a gone branch is judged by _gone_branch
-                cuts[m.name] = _member_cut_point(cfg, wt, d, m, refs[m.name], head)
+        with _none_held(mine):                     # that fetch can take a while
+            for m in mine:
+                head = heads[m.name]
+                if head is not None:               # a gone branch is judged by _gone_branch
+                    cuts[m.name] = _member_cut_point(cfg, wt, d, m, refs[m.name], head)
         existing = _rev(wt, f"origin/{branch}")    # origin's copy, as just fetched
         _reset_tree(wt, "HEAD")
         if _git(wt, "checkout", "-B", branch, base_ref) != 0:
@@ -1299,6 +1309,30 @@ def build_bundle_base(cfg: Config, d: Path, members: Sequence[Path], *,
         if merged_heads is not None:
             merged_heads.update(merged_in)   # pushed: the branch now holds these (#727)
     return branch, tip
+
+
+@contextlib.contextmanager
+def _none_held(members: Sequence[Path]) -> Iterator[None]:
+    """Around what is read of ``members`` for a base (:func:`build_bundle_base`): nothing is read
+    of one that is held (:func:`hold.held`, #1297), and what was read does not count where one is
+    held by then, as a row can write in between. So it is asked before and after, also where the
+    read failed: what a row leaves need not even be text. Raises :class:`IntegrationError` for the
+    first one held, with its record and the way out."""
+    def ask() -> None:
+        for m in members:
+            if hold.held(m) is not None:
+                by, release = unfinished.told(m)
+                raise IntegrationError(
+                    f"{m.name} is held by now{by}, so nothing in it shows which work is its own. "
+                    f"{release or 'Do what its own line says'}, then re-run")
+
+    ask()
+    try:
+        yield
+    except Exception:
+        ask()
+        raise
+    ask()
 
 
 def _member_cut_point(cfg: Config, wt: Path, d: Path, m: Path,

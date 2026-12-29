@@ -26,7 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import state
+from . import state, unfinished
 from .config import Config
 
 
@@ -38,7 +38,8 @@ def select(cfg: Config, ids: list[str] | None = None) -> list[Path]:
     property (a bundle in motion must not be frozen into the repo mid-cycle), so an
     explicit id does not override it. With no ids, every ``issue_*`` bundle is
     scanned. Classification is ``state.state`` against ``state.TERMINAL`` — the
-    driver's own primitive, not a local re-enumeration (#317).
+    driver's own primitive, not a local re-enumeration (#317). So a held bundle is never
+    committed either, and one that was named has its record named (#1297).
     """
     if ids:
         dirs = [cfg.bundle(i) for i in ids]
@@ -53,7 +54,8 @@ def select(cfg: Config, ids: list[str] | None = None) -> list[Path]:
         if s in state.TERMINAL:
             picked.append(d)
         elif ids:
-            print(f"record: {d.name} is {s}, not terminal-finished — excluded",
+            by = unfinished.short(d) if s == state.HELD else ""
+            print(f"record: {d.name} is {s}{by}, not terminal-finished — excluded",
                   file=sys.stderr)
     return picked
 

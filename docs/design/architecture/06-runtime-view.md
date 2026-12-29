@@ -107,11 +107,29 @@ final wave, in merge mode, in a dry run or under a standalone `pdca signoff --ac
 that held a bundle, accepted or not yet built, exits 3; a bundle that failed exits 1, which
 wins over 3 (#693, #926).
 
+A second kind of hold outlives the run: a bundle that reads `HELD`, because a beat was left
+unfinished in it and its files changed (ADR-0026, next paragraphs). No command reads its files
+as evidence, does anything on the host for it or changes it (#1294, #1297). If the operator named
+it, the command exits 1, and `pdca flow` drives none of the ids it was given; if a run only comes
+across it, that bundle is named and left out. What depends on it waits, and merge and none mode
+open no new PR meanwhile, since a held bundle's `publish.json` cannot show whether it produced
+their base (`publish.held_base_refusal`).
+
 **A stopped run.** The run still stops when going on would build on work nobody reviewed: a
 fold whose base or bundle branch would undo work on the line (#623, #673), a carried branch
 rewritten mid-run (#685, #695), or a broken shared integration worktree.
 
 **An interrupted run.** Running the same command again resumes every bundle from its files.
+Around the builder, a sizer pass, the gate rows and the sign-off session those files are not
+trusted until the driver has compared them, and a record beside the bundle says so on disk
+(`unfinished.py`, ADR-0026). If the driver died in between, the next command compares them. If
+nothing differs, it goes on, and it removes the record right before its own first write to the
+bundle (`publish` only once its push is done and its PR is open, merge mode once the PR has
+merged). A command that refuses, fails or finds nothing to do leaves the record, as what the dead
+run had started may still be writing. If something differs, the bundle reads `HELD` until a human
+puts it right or deletes the record. **[OPEN]** what such a process writes after the last
+comparison is believed (#1289).
+
 Per-bundle claims (`drive_claim.py`) stop two runs on one host driving the same bundle.
 **[OPEN]** two hosts are not kept apart yet; ADR-0022 (proposed) puts the claim in the
 instance repository.

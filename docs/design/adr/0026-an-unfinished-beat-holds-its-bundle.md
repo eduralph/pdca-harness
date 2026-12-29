@@ -44,16 +44,44 @@ window.
   reads the bundle as before. That is told by a lock the OS drops when the run dies, never by a
   process id.
 - A record whose window no live run has open is compared with the bundle whenever its state is
-  asked. If anything differs, or that cannot be told, the bundle reads `HELD`: no command drives
-  it on, and each says which files differ. A file differs too when something on the way to it in
-  the bundle is no longer a directory. Through a link there it may read as before, but what it
-  reads next is decided elsewhere. A record that cannot be read, or is of another version, holds
-  its bundle too.
+  asked. If anything differs, or that cannot be told, the bundle reads `HELD`: no command drives it
+  on, publishes, reverts, splits or cleans it up, and each says which files differ. A file differs
+  too when something on the way to it in the bundle is no longer a directory. Through a link there
+  it may read as before, but what it reads next is decided elsewhere. A record that cannot be read,
+  or is of another version, holds its bundle too.
 - If nothing differs, the bundle is not held. The first command that goes on to write to it
   removes the record, right before that write, and judges it once more as it does. A command
   that refuses, fails or finds nothing to do leaves the record: what the dead run started may
   still be running, and only the record shows what it writes next. For the same reason a beat
   that starts one of the four again keeps the old record until its own takes its place.
+- A held bundle that the operator named fails the command, and `pdca flow` then drives none of the
+  ids it was given. One that a run only comes across is named and left out. That is the drive
+  claim's rule. While one is held, merge and none mode refuse a base that they judge by the other
+  bundles' publish records.
+- A line that stops one bundle for another that is held says how to release that one, by its path
+  under the bundle root. It can be an archived one, which most commands do not find by its id.
+- Before a step on the host that cannot be undone, a command judges the bundle once more and shows
+  that the record can go; it removes it only once the step has worked. What it sends to the host
+  after that, it has read before: of the two texts of a contribution, those that passed the
+  contribution check. If the bundle is held by then, the command still writes its own record of the
+  step (`publish.json`, `revert.json`), and says that the step is done and that this file is the
+  driver's own. It puts that file in the place of what stands there, so a link that a row left does
+  not lead it into another bundle. If it cannot be written, the line holds its content. Where a
+  later step of the command fails, it is to be run again, so the record stays: if `publish` has
+  pushed but could open no PR, only its `publish.json` is left out from then on.
+- A command can have to write to the bundle before such a step. `publish` drafts or corrects the
+  two texts of the contribution. Merge mode writes the remarks of a PR it does not merge, and marks
+  the PR it is about to merge. The record stays, and leaves those files out from then on. So a later
+  change to one of them alone does not hold the bundle, and the command goes by what it read of
+  them before.
+- Known limit: the next command does not notice such a change. If the first one failed, the next
+  acts on what stands in those files by then, whoever wrote it: after a failed merge attempt, or
+  a `publish` that could open no PR, on `publish.json`, which names the PR that merge mode merges
+  and `revert` closes; after a failed `publish`, on the two texts, which it sends if they pass the
+  contribution check. To notice it, the record would have to keep a digest of what the driver
+  wrote instead of leaving the file out. That changes the record's format, and is left open.
+- `pdca flow` looks at each of its bundles once more as it ends, since what a killed run started can
+  write at any time. One that is held by then fails the run, and is named with its way out.
 - A command that goes on with several bundles or with none removes all their records or none: it
   first makes sure that each can go, and names every one that cannot. Commands that remove or
   rewrite a leftover record take turns, by a lock that no reader asks for: else one could write
@@ -112,14 +140,15 @@ again.
 
 A bundle that read `BUILT` or `COMPLETE` after a killed driver can now read `HELD`. So can one
 whose `SUMMARY.md` or `brief.md` the operator edited after a gate run was killed, since that edit
-cannot be told from a row's. Once #1295 is built, the same goes for a Do and its builder.
+cannot be told from a row's. The same goes for a Do and its builder.
 
 Every reader of a bundle's state now depends on one file outside the bundle. Code that writes
 to a bundle must first settle a leftover record, or what it writes will later read as a change
-made in that window. Forgetting that holds a bundle for nothing; it never releases one. Until
-#1297 is built, that is so for the commands after the accept, for `pdca split`, whose files then
-hold the parent, and for `pdca init-issue`, where a bundle with such a record stood before.
-`pdca split` also splits a bundle that is held.
+made in that window. Forgetting that holds a bundle for nothing; it never releases one. A new
+command that acts on a bundle has to ask for the hold itself as well.
+
+One held bundle can stop work on others: a `pdca flow` that names it, and every publish in merge
+or none mode. That is on purpose, and ends when a human releases the bundle.
 
 These stay open: a process that writes after the driver's last comparison (#1289). While the
 driver lives, only one that detached itself can. After a SIGKILL it is any process the driver had

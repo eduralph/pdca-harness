@@ -47,7 +47,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from . import brief, hold, merged, state
+from . import brief, hold, merged, state, unfinished
 from .config import Config
 
 
@@ -147,12 +147,16 @@ def check_dep_graph(cfg: Config, bundles: list[Path], *,
             # Stacks on against bundle() (an archived-only stack parent stays rejected).
             resolved = cfg.bundle(dep) if dep in stacks else cfg.find_bundle(dep)
             if state.state(resolved) != state.COMPLETE:
+                # Held by the record of an unfinished beat (#1297), it cannot be finished, nor
+                # driven in this run, until it is released.
+                held, release = unfinished.told(resolved)
+                first, last = ((release, "") if held else
+                               (f"add {dep} to this run's ids", f"; or finish {dep} first"))
                 raise DependencyGraphError(
                     f"{b.name}: declared dependency '{dep}' is neither in this batch "
-                    f"nor an existing COMPLETE bundle",
-                    remedy=f"add {dep} to this run's ids; or, if it landed outside the "
-                           f"cycle, drop the edge from {b.name}'s brief; or finish {dep} "
-                           f"first")
+                    f"nor an existing COMPLETE bundle{held}",
+                    remedy=f"{first}; or, if it landed outside the "
+                           f"cycle, drop the edge from {b.name}'s brief{last}")
         graph[b.name] = edges
 
     WHITE, GRAY, BLACK = 0, 1, 2
@@ -240,7 +244,9 @@ def never_land(cfg: Config, bundles: list[Path]) -> dict[str, list[str]]:
     and no brief (an id with no bundle) is not either: ``flow._runnable`` names it not ready.
     A plain ``Depends on`` or ``Stacks on`` prerequisite whose brief names no usable target
     is not refused: nothing of it could reach the base (``integrate._fold_candidates``), so
-    ``flow._runnable`` counts it ready. One in the batch is judged by its brief's declared
+    ``flow._runnable`` counts it ready. Nor is one that is held (``hold.held``), of which no file
+    is read: a branch in its brief can have been planted there (#1297). ``flow._runnable`` names it
+    not ready, with what holds it. One in the batch is judged by its brief's declared
     target, as one outside it. A dependent with no usable target of its own takes a merge into
     any branch, so only the first reason does not apply to it. ``bundles`` is what the caller
     will build; a bundle with no brief is not read."""
@@ -264,6 +270,8 @@ def _never_lands(p: Path, label: str, target: tuple[str, str],
     """Why prerequisite ``p``, named by a ``label`` edge of a dependent whose own target is
     ``target`` (``("", "")``: none usable) and whose own ``Onto branch`` is ``onto``, can never
     land on that target, or "": the one judgement :func:`never_land` makes per edge (#844)."""
+    if hold.held(p) is not None:
+        return ""
     ships = merged.has_patch(p)
     try:
         if ships is False and state.state(p) == state.COMPLETE:
@@ -336,19 +344,26 @@ def conflict_map(cfg: Config, bundles: list[Path]) -> dict[str, set[str]]:
     The one place a ``Conflicts with`` edge is read. For a bundle the calling ``pdca flow``
     run holds (#1127, :mod:`hold`), its brief is not read again: its edges are the ones the
     run scheduled it with (:func:`hold.scheduled_conflicts`) — none for one it never
-    scheduled, and every bundle of the batch for one whose brief did not read then.
+    scheduled, and every bundle of the batch for one whose brief did not read then. The same
+    goes for one that its record on disk holds, where its brief cannot be read now (#1297).
     """
     names = {b.name for b in bundles}
     conflicts: dict[str, set[str]] = {b.name: set() for b in bundles}
     for b in bundles:
         declared = hold.scheduled_conflicts(b)
-        if declared is hold.ANY:
-            declared = [n.removeprefix("issue_") for n in names]
-        elif declared is None:
+        if declared is None:
             bp = b / "brief.md"
             if not bp.exists():
                 continue
-            declared = brief.conflicts_with(bp)
+            try:
+                declared = brief.conflicts_with(bp)
+            except (OSError, ValueError):   # ValueError covers a bad decode
+                if hold.held(b) is not None:
+                    declared = hold.scheduled_conflicts(b, unread=True)
+                if declared is None:
+                    raise
+        if declared is hold.ANY:
+            declared = [n.removeprefix("issue_") for n in names]
         for cid in declared:
             other = cfg.bundle(cid).name
             if other in names and other != b.name:
@@ -518,6 +533,7 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
         bp = b / "brief.md"
         in_batch: list[str] = []
         unresolved: list[str] = []
+        releases: list[str] = []      # how each of those is that a record holds (#1297)
         stacks = set(brief.stacks_on(bp)) if bp.exists() else set()
         for dep in (declared_deps(bp) if bp.exists() else []):
             dn = cfg.bundle(dep).name
@@ -528,10 +544,13 @@ def partition_schedulable(cfg: Config, bundles: list[Path]
                 continue  # judged at its wave by `flow._runnable` (#844), never here
             resolved = cfg.bundle(dep) if dep in stacks else cfg.find_bundle(dep)
             if state.state(resolved) != state.COMPLETE:
-                unresolved.append(dep)
+                by, release = unfinished.told(resolved)
+                unresolved.append(f"{dep}{by}")
+                releases += [release] if release else []
         edges[b.name] = in_batch
         if unresolved:
-            held[b.name] = f"unresolved dependency ({', '.join(unresolved)})"
+            held[b.name] = ". ".join([f"unresolved dependency ({', '.join(unresolved)})",
+                                      *releases])
 
     # What check_dep_graph refuses in merge mode, held here instead, with the same ways out
     # (#412). Before the propagation below, so a member's dependents are held as well.
