@@ -30,8 +30,11 @@ ITERATE_PLAN = "ITERATE_PLAN"  # sign-off chose iterate-to-Plan
 COMPLETE = "COMPLETE"  # sign-off accepted — bundle frozen
 DISCONTINUED = "DISCONTINUED"  # sign-off chose discontinue — deliberately abandoned, no transition
 RESOLVED = "RESOLVED"  # briefless tracker bundle; notes.json records a terminal tracker resolution
-# Never read off files: what a `pdca flow` run reads for a bundle it holds because a Do of
-# that run named it, or the bundle root, as changed (#1127, `hold`). Nothing of it is opened.
+# Never read off the bundle's own files, which are no evidence then (`hold`): what a `pdca flow`
+# run reads for a bundle it holds because a Do of that run named it, or the bundle root, as
+# changed (#1127); and what every command reads for a bundle whose gate rows were not judged,
+# or left something in it that the driver could not undo, until a human puts that right (#1294,
+# `unfinished`).
 HELD = "HELD"
 
 # States where the driver does nothing (human work, or done).
@@ -513,8 +516,9 @@ def replan_archives(d: Path) -> list[tuple[int, Path]]:
 
 def state(d: Path) -> str:
     """Return the bundle's state from the files present (docs 03 §state) — or
-    :data:`HELD`, opening nothing, for a bundle the calling ``pdca flow`` run holds
-    (#1127): every decision that run takes reads a bundle's state here first."""
+    :data:`HELD`, whatever they say, for a bundle the calling ``pdca flow`` run holds
+    (#1127) or its record on disk does (#1294): every decision reads a bundle's state here
+    first."""
     if hold.held(d) is not None:
         return HELD
     s = _state(d)
