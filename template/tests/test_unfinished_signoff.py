@@ -214,6 +214,13 @@ unfinished.open_window = _open_window
 sys.exit(cli.main(sys.argv[1:]))
 """
 
+#: :data:`INTERRUPTED_AS_IT_OPENS`, and from then on no new file can be written, as on a full disk.
+INTERRUPTED_ON_A_FULL_DISK = INTERRUPTED_AS_IT_OPENS.replace("        raise Key", """
+        def _save(path, raw):
+            raise OSError(28, "No space left on device", str(path))
+        unfinished._save = _save
+        raise Key""")
+
 #: `pdca`, but a Ctrl-C lands as the first window is open, and before the flow has it.
 INTERRUPTED_ONCE_OPEN = """
 import sys
@@ -1012,6 +1019,22 @@ class TheRecordItself(_SignoffCase):
         self._interrupted_with(INTERRUPTED_ONCE_OPEN, "flow", "7", "8", "--no-publish")
         self._interrupted_with(INTERRUPTED_ONCE_OPEN.replace(_MAIN, SINGLE))
 
+    def test_so_they_are_where_the_disk_is_full_by_then(self) -> None:
+        self._interrupted_with(INTERRUPTED_ON_A_FULL_DISK, "flow", "7", "8", "--no-publish")
+
+    def test_one_that_cannot_be_put_back_at_all_holds_the_bundle(self) -> None:
+        """The one for the session would not tell of what the gate run's row still writes."""
+        self._halted("7", "8")
+        self._configure(row=self._script(waits=True))
+        self._killed("gates", "7")
+        self._session()
+        got = self._pdca("flow", "7", "8", "--no-publish", code=INTERRUPTED_ON_A_FULL_DISK.replace(
+            "        unfinished._save = _save", "        unfinished._save = unfinished._put = _save"))
+        self.assertFalse(self._ran(), "the session was started")
+        self._one(got, "issue_7", "could not be put back", json.dumps(str(self._record())))
+        self.assertEqual((self._reads("7"), self._reads("8")),
+                         (state.HELD, state.AWAITING_SIGNOFF), got.stderr)
+
     def _interrupted_with(self, code: str, *args: str) -> None:
         """The driver ``code`` is interrupted before the session over bundle 7, or 7 and 8: none is
         started, and every record reads as before, with and without one that a gate run left."""
@@ -1442,6 +1465,16 @@ class OneBundleUnderTwoNames(_SignoffCase):
                     text = (d / SUMMARY).read_text(encoding="utf-8")
                     _write(d, {SUMMARY: text.replace("- Outcome: accepted", "- Outcome:")})
                     self._assert_held(d, SUMMARY)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_nor_does_the_run_wait_for_a_writer_at_what_a_link_led_to(self) -> None:
+        with self._beside("9") as (d, link):
+            copy, at = shlex.quote(str(self.out / "copy")), shlex.quote(str(link))
+            q = shlex.quote(str(d / SUMMARY))
+            self._session(f"cp -R {shlex.quote(str(d))} {copy}\nln -sfn {copy} {at}\n"
+                          f"rm {q}\nmkfifo {q}\n")
+            got = self._pdca("flow", "9", "--no-publish")
+            self.assertEqual((got.returncode, self._reads()), (1, state.HELD), got.stderr)
 
     def test_nor_is_a_bundle_believed_that_was_gone_as_the_run_looked(self) -> None:
         """It went by the link alone, and found a copy there that is as the bundle was. It did not
