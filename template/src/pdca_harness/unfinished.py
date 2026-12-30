@@ -658,6 +658,26 @@ class Window:
                 self._release()
         return self._said
 
+    def stands(self) -> str:
+        """Before what the window is for is started once more in it: the record is on disk as it
+        was opened. One that was changed or taken away meanwhile is written again. Why that could
+        not be done, or "": it may not be started then, as nothing on disk would hold the bundle
+        if the driver were killed."""
+        for i, r in enumerate(self._open):
+            if _read(r.path) == r.raw:
+                continue
+            try:
+                _put(r, r.raw)
+                if r.own is not None:      # what this run has open is the file that stands there
+                    own = open(r.path, "r+b")
+                    r.own.close()
+                    self._open[i] = r._replace(own=own)
+            except OSError as exc:
+                return (f"{json.dumps(str(r.path))} was changed or taken away while "
+                        f"{self._words.all} ran, and could not be written again "
+                        f"({json.dumps(str(exc))})")
+        return ""
+
     def _drop(self) -> str:
         """The record goes. One that cannot be removed says from here on that it was judged, and
         leaves out what the driver brought in: as it was opened, a later command would call this

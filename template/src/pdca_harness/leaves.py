@@ -5893,6 +5893,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     outside: list[Path] = []  # …in other bundles, for an unconfined builder (#1038)
     unseeded: list[str] = []  # …and in the seed (#1054)
     unfresh: list[str] = []   # …and in a codex builder's TMPDIR (#1031)
+    unrecorded: list[str] = []  # …and in this Do's own record (#1295)
 
     def prompt_for(attempt: int) -> str:
         nonlocal spent
@@ -5923,6 +5924,12 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # still names it. A retry is not spawned unless the new one reads back empty.
             if launch.tmp is not None and (why := _fresh_builder_tmp(launch.tmp)):
                 unfresh[:] = [why]
+                raise _RetryHalt(attempt)
+            # Last, as at launch: this Do's own record is still on disk (#1295). The attempt
+            # before may have changed it or taken it away, and a driver killed during the retry
+            # would then leave a bundle that nothing holds.
+            if hold.window is not None and (why := hold.window.stands()):
+                unrecorded[:] = [why]
                 raise _RetryHalt(attempt)
         spent = attempt
         if attempt == 1:
@@ -5972,8 +5979,9 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # landed inside a put-back (#920) — or the lane held what the check before a retry
         # refuses (`between`, #1052), an unconfined attempt changed another bundle
         # (`outside`, #1038), a claude builder's seed no longer read back as the driver
-        # wrote it (`unseeded`, #1054), or a codex builder's TMPDIR could not be made
-        # afresh (`unfresh`, #1031) — so attempt N was not spawned. The refusal is
+        # wrote it (`unseeded`, #1054), a codex builder's TMPDIR could not be made afresh
+        # (`unfresh`, #1031), or this Do's own record is gone and could not be written again
+        # (`unrecorded`, #1295) — so attempt N was not spawned. The refusal is
         # the driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
         # Exception`, so no record was settled to say the builder failed, and this clean-up
         # and its one line are the only ones. An interrupt that landed inside a put-back
@@ -5987,6 +5995,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             f"{unseeded[0]}" if unseeded else
             "the codex builder's TMPDIR, which each retry gets afresh, "
             f"{unfresh[0]}" if unfresh else
+            f"the record of this Do {unrecorded[0]}" if unrecorded else
             "the bundle could not be shown to read as it did at launch")
         how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
                f"{halt.attempt} started" if hold.stopped is not None else
