@@ -302,15 +302,21 @@ def signoff_entries(summary: str | None) -> dict[str, list[str] | None]:
     return {_SUMMARY: None if summary is None else ["§9", signoff.signoff_digest(summary)]}
 
 
+def read_summary(at: Path) -> str:
+    """The text of SUMMARY.md in the bundle at ``at``, with no wait for a writer. Raises
+    ``OSError`` or ``ValueError`` where there is none, or none that can be read as text."""
+    with open(at / _SUMMARY, encoding="utf-8", opener=_at_once) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(f"{_SUMMARY} is no regular file")
+        return fh.read()
+
+
 def _section_9(at: Path, was: list[str] | None) -> list[tuple[str, str]]:
     """How §9 of the bundle at ``at`` differs from ``was``, what a session's record says of it.
     Only a SUMMARY.md that is confirmed to be absent has no §9 to believe: raises for one that
     cannot be read, so that is no absence (a bundle that the session shut, say)."""
     try:
-        with open(at / _SUMMARY, encoding="utf-8", opener=_at_once) as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                raise OSError(f"{_SUMMARY} is no regular file")
-            text = fh.read()
+        text = read_summary(at)
     except FileNotFoundError:
         return []
     if was is None:
@@ -868,15 +874,32 @@ class Window:
     def undo(self) -> None:
         """Nothing is started after all, as not all of the window's records could be written, or
         not those of every bundle one session is for: each that was goes, and what stood there
-        before is put back. Does nothing where that is done already; where an interrupt stopped
-        it, a second call does all of it."""
+        before is put back. Where that fails, the one there now would tell of less than it did, so
+        it is made one that cannot be read, which holds the bundle, and a line says so. Does
+        nothing where all is done already; where an interrupt stopped it, a second call does all
+        of it."""
         for r in self._open:
-            if str(r.path) in _OPEN:
+            if str(r.path) not in _OPEN:
+                continue
+            if r.was is None:
                 with contextlib.suppress(OSError):
-                    if r.was is None:
-                        r.path.unlink(missing_ok=True)
-                    else:
-                        _save(r.path, r.was)
+                    r.path.unlink(missing_ok=True)
+                continue
+            try:
+                if _read(r.path) != r.was:
+                    _put(r, r.was)
+            except (OSError, ValueError) as exc:     # ValueError: its handle was closed by then
+                try:
+                    os.truncate(r.path, 0)
+                    then = "It was emptied, which holds the bundle until that file is deleted"
+                except OSError as shut:
+                    then = (f"Nor could it be emptied ({json.dumps(str(shut))}), so a later command "
+                            "may miss what that beat left")
+                with contextlib.suppress(Exception):
+                    print(f"pdca: {' and '.join(r.names)} — a beat was left unfinished there "
+                          f"before, and its record {json.dumps(str(r.path))} could not be put back "
+                          f"({json.dumps(str(exc))}). {then}. Check the bundle by hand first.",
+                          file=sys.stderr, flush=True)
         self._release()
 
     def _release(self) -> None:
