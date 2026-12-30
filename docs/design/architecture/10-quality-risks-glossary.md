@@ -17,14 +17,14 @@ tags:
 
 | # | Goal | Scenario | Expected response |
 |---|------|----------|-------------------|
-| Q1 | Integrity of the accept | A leaf writes `- Outcome: accepted` into §9 | Refused; the bundle stays AWAITING_SIGNOFF. A builder's or a sizer's write into the bundle is caught since 0.60, with the limits Q8 gives. §9 is put back once the sign-off session ends, so what it writes there never decides state (ADR-0025, #710); a driver killed during the session is #854. |
+| Q1 | Integrity of the accept | A leaf writes `- Outcome: accepted` into §9 | Refused; the bundle stays AWAITING_SIGNOFF. A builder's or a sizer's write into the bundle is caught since 0.60, with the limits Q8 gives. §9 is put back once the sign-off session ends, so what it writes there never decides state (ADR-0025, #710). If the driver is killed during the session, or during a gate run whose row planted an accept, the bundle reads `HELD` and no command goes on with it until a human releases it (ADR-0026, #1294 to #1297). |
 | Q2 | Integrity of the accept | The human records `accept` while one §6 row is open | Refused by C6 with the open rows listed. |
 | Q3 | Independent review | Builder and reviewer resolve to the same vendor | Refused by `doctor`, or a recorded exemption (`[leaves.reviewer] same_family_reason`) makes it a warning; either way each such Check adds a §6 note (#710). |
 | Q4 | Resumability | `^C` during a wave; the command is re-run | Every bundle resumes from its files; nothing is redone that has an artifact. |
 | Q5 | Maintainer attention | A bundle reaches sign-off | Every §6 row needs a person; the ritual rate is reported. **[OPEN]** #712. |
 | Q6 | Cost awareness | Act reviews a window of bundles | Tokens per bundle and per round are reported. **[OPEN]** #711, #718. |
 | Q7 | Fail closed | A run finishes every bundle but held one off its line, one accepted fix reached no PR, or a bundle was held before it was built | Exit 3, with one line per held bundle naming the cause and the way out (#693, #926). **[OPEN]** a leaf that exits 0 without its artifact is not a typed failure yet (#714). |
-| Q8 | Integrity of the accept | A builder writes `check-gates.json` and an accepted `SUMMARY.md` | In its output directory they are ignored: only Do's files are copied in, and the Do goes on. In the bundle itself the build is refused (#976), and the files are not cleaned up: they stay as a hold on every later Do until a human moves them out, and until then the state the bundle reads (it can be COMPLETE) is not to be trusted. |
+| Q8 | Integrity of the accept | A builder writes `check-gates.json` and an accepted `SUMMARY.md` | In its output directory they are ignored: only Do's files are copied in, and the Do goes on. In the bundle itself the build is refused (#976), and the files are not cleaned up: the bundle reads `HELD` for every command until a human moves them out, or deletes the record that holds it (ADR-0026). The same goes if the driver is killed before it has looked. |
 | Q9 | Integrity of the accept | A build rewrites `brief.md` or clears a finding in the bundle | The Do is refused and every bundle input is put back as it was (#920). |
 | Q10 | Fail closed | A required gate times out or declares it cannot run its check | `overall` is `unverifiable`, never `pass`, unless another gating row failed (#1060). A gate whose command cannot start is a `fail`. |
 | Q11 | Independent review | The reviewer re-runs the contribution's code on the operator's machine | A sandboxed command of a claude or codex Check leaf cannot read the forge, SSH, cloud or registry logins its policy names; a leaf the policy cannot be put on does not run (#935, #936, #981). **[OPEN]** gemini Check leaves (#982). |
@@ -44,7 +44,7 @@ tags:
 | R8 | Narrow calibration base | Sizing weights from 86 bundles of one Rust project (review) | autobook and nl-shell data |
 | R9 | Instance patches drift from upstream | wyrd carries ~2,300 lines of local `src/` patches (review) | 0.61.1 upstreams the proven ones; step 5 `pdca_ext/` (#714) |
 | R10 | Confinement differs per vendor | The harness confines a claude builder and a claude Check leaf itself; a codex Check leaf runs in the vendor's sandbox under the harness's policy, tried before each spawn; a codex builder and gemini rest on the vendor's sandbox; interactive leaves have none | #982 (0.61), #551 (0.70) |
-| R11 | Evidence has no provenance | File ownership is enforced around Do and the sizer; a gate script or a later leaf can still write a file the driver reads as evidence | #854 (0.61) |
+| R11 | Evidence has no provenance | File ownership is enforced around Do, the sizer, the gate rows and, for §9, the sign-off session, also after a killed driver (ADR-0026). Open: a write after the last comparison, a write into another bundle, a row that edits the record, and who approved a tick or a decision | #1289 for the first; the others have no issue yet |
 | R12 | A moving `main` | A base is a fresh fetch, so a mid-run commit enters a dependent's base and holds depend on timing | proposal 0007, ADR-0023 (proposed), #765 (0.62) |
 | R13 | Stack mode is large and stated in prose | Its rules fill most of `docs/07` "Waves in execution"; each 0.60 fix added a case | step 6 (#715) |
 
@@ -75,7 +75,7 @@ tags:
 | Per-bundle base | `<line>-b<id>`: the target base plus only the branches a bundle declares; what a stack-mode dependent is built on. |
 | Seam | An edge that keeps a bundle on the line instead of a base of its own: a carried prerequisite, an `Onto branch` member, a legacy `Stacks on`. |
 | Carry | Putting an earlier run's finished prerequisite onto the line before wave 0. |
-| Hold | Leaving one bundle, and what depends on it, out of the run's further work while the rest goes on. A bundle can be held after accept or before it is built. A run that held one exits 3, or 1 if another bundle failed. |
+| Hold | Leaving one bundle, and what depends on it, out of the run's further work while the rest goes on. A bundle can be held after accept or before it is built. A run that held one exits 3, or 1 if another bundle failed. A bundle that reads `HELD` is held for every command, not one run: its files changed in a beat that was left unfinished. That ends when a human puts them right or deletes the record (ADR-0026). |
 | Instance | A project rendered from the template. |
 | Release candidate | `vX.Y.0-rcN`, a pre-release tagged on `release/X.Y` ahead of the final `vX.Y.0`. |
 | Ritual rate | Share of §6 rows no leaf can clear (planned, #712). |

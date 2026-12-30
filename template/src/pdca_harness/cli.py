@@ -506,8 +506,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "signoff":
         return _signoff(cfg, args)
     if args.cmd == "publish":
-        return publish.publish(cfg, args.issue_id, dry_run=args.dry_run,
-                               open_pr=not args.no_pr, by=args.by, pending_id=args.no_issue)
+        rc = publish.publish(cfg, args.issue_id, dry_run=args.dry_run,
+                             open_pr=not args.no_pr, by=args.by, pending_id=args.no_issue)
+        return 1 if rc == unfinished.UNWRITTEN else rc
     if args.cmd == "record":
         return record.record(cfg, args.issue_ids, dry_run=args.dry_run)
     if args.cmd == "cleanup":
@@ -550,6 +551,9 @@ def _init_issue(cfg: Config, issue_id: str, from_brief: Path | None) -> int:
     d = cfg.bundle(issue_id)
     if d.exists():
         print(f"bundle already exists: {d}", file=sys.stderr)
+        return 1
+    # The record an unfinished beat left of a bundle that stood here would hold this one (#1297).
+    if not unfinished.may_write(d, "init-issue"):
         return 1
     d.mkdir(parents=True)
     shutil.copyfile(from_brief, d / "brief.md")
@@ -672,6 +676,11 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
                   file=sys.stderr)
         return 1
 
+    # Nor one that the record of an unfinished beat holds (#1297), for the same reason: it was
+    # asked for by name, so this run is refused whole, before the first write below.
+    if flow.unfinished_named(cfg, ids):
+        return 1
+
     # --from-briefs: seed any missing bundle from DIR/<id>.md before driving.
     if args.from_briefs:
         seeds: dict[Path, Path] = {}
@@ -773,7 +782,8 @@ _UNBUILT_HOLDS = frozenset({_BASE_HOLD, flow.UNMERGED_HOLD})
 #: ``hold.UNRESTORED``): its files may read COMPLETE, so the run must not report success. Or a
 #: bundle the run stopped at because the record an unfinished gate run left there could not be
 #: removed (#1294, ``hold.UNFINISHED``): it reads AWAITING_SIGNOFF, but nobody was asked. Or that
-#: of its own sign-off session could not be written, or removed (#1296): nothing was applied.
+#: of its own sign-off session could not be written, or removed (#1296): nothing was applied. Or
+#: ``publish`` stopped at it for a record (#1297), whether or not the bundle still reads COMPLETE.
 _FAILED_REASONS = frozenset({"rewritten", "unchecked", hold.UNRESTORED, hold.UNFINISHED})
 
 
@@ -932,6 +942,11 @@ def _split(cfg: Config, args) -> int:
     REQUIRED for a tracker this cannot reach.
     """
     d = cfg.bundle(args.issue_id)
+    # Both halves, before a model reads the bundle or an issue is filed from it (#1297).
+    stop = unfinished.stop_line(d)
+    if stop:
+        split.advisory(f"split: {stop}")
+        return 1
     if not args.accept:
         return leaves.do_split(d, cfg)
 
@@ -1157,8 +1172,14 @@ def _waves(cfg: Config, ids: list[str]) -> int:
     """Print the computed dependency-wave plan for a batch — deterministic, no build
     (#wave-model). With no ids, schedules every in-flight briefed bundle. An unschedulable
     graph (cycle / unresolved dep, or under ``wave_mode = "none"`` an edge whose prerequisite
-    can never land on the base of a bundle it would schedule, #844) is reported, not run."""
+    can never land on the base of a bundle it would schedule, #844) is reported, not run. So is
+    a held bundle that was named (#1297), as `pdca flow` over the same ids drives none of them;
+    with no ids it is left out."""
     if ids:
+        # Each is judged once, here: by two looks that differ, the exit code could come without
+        # its line, or a held bundle into the plan.
+        if [i for i in dict.fromkeys(ids) if unfinished.stopped(cfg.bundle(i), "waves")]:
+            return 1
         # The explicit-id branch applies the SAME terminal filter as the no-id scan
         # (#302 review rounds 3/9): `pdca flow <id>` skips a terminal bundle, so the
         # preview must agree instead of reporting settled work as a runnable wave.
@@ -1167,7 +1188,7 @@ def _waves(cfg: Config, ids: list[str]) -> int:
             d = cfg.bundle(i)
             if not (d / "brief.md").exists():
                 continue
-            s = state.state(d)
+            s = state._state(d)     # what its files say: it is not held
             if s in (state.COMPLETE, state.DISCONTINUED, state.RESOLVED):
                 print(f"waves: {d.name} — already terminal ({s}), excluded",
                       file=sys.stderr)
@@ -1181,7 +1202,7 @@ def _waves(cfg: Config, ids: list[str]) -> int:
         bundles = sorted((d for d in cfg.bundle_root.glob("issue_*")
                           if d.is_dir() and (d / "brief.md").exists()
                           and state.state(d) not in (state.COMPLETE, state.DISCONTINUED,
-                                                     state.RESOLVED)),
+                                                     state.RESOLVED, state.HELD)),
                          key=lambda p: p.name)
     else:
         bundles = []
@@ -1457,13 +1478,19 @@ def _revalidate(cfg: Config, args: argparse.Namespace) -> int:
     if not d.exists():
         print(f"no such bundle: {d}", file=sys.stderr)
         return 1
+    if unfinished.stopped(d, "revalidate"):   # what it froze is no evidence (#1297)
+        return 1
     if state.state(d) != state.COMPLETE:
         print(f"revalidate refuses {d.name}: not COMPLETE (state {state.state(d)}). "
               "Revalidation re-gates a frozen bundle; finish sign-off first.",
               file=sys.stderr)
         return 2
     date = args.date or datetime.date.today().isoformat()
-    result = revalidate.revalidate(cfg, d, date)
+    try:
+        result = revalidate.revalidate(cfg, d, date)
+    except unfinished.Unsettled as exc:
+        print(f"revalidate: {exc}", file=sys.stderr)
+        return 1
     print(revalidate.render_md(result))
     return 1 if result["changed"] else 0
 
@@ -1699,10 +1726,10 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
     if action == "accept" and final == state.COMPLETE and not getattr(args, "no_publish", False):
         rc = publish.publish(cfg, args.issue_id, dry_run=cfg.publisher.mode == "stub",
                              by=args.by, skip_if_no_target=True)
-        if rc != 0:
+        if rc != 0 and not unfinished.said(d, rc):   # by publish's own line (#1297)
             print(f"  publish did not complete (rc {rc}) — {d.name} is COMPLETE but NOT "
                   f"published; fix and re-run `pdca publish {args.issue_id}`.", file=sys.stderr)
-            return rc
+        return 1 if rc == unfinished.UNWRITTEN else rc
     return 0
 
 

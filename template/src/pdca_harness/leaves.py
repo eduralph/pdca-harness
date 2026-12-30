@@ -1781,7 +1781,8 @@ def _known_targets(cfg: Config) -> list[Path]:
             continue
         if p.is_dir() and p not in out:
             out.append(p)
-    for b in hold.unheld(sorted(cfg.bundle_root.glob("issue_*"))   # not a held one, #1127
+    # Not by a held one's brief, whatever holds it (#1127, #1297).
+    for b in hold.unheld(sorted(cfg.bundle_root.glob("issue_*"))
                          + sorted(cfg.bundle_root.glob("completed/issue_*"))):
         p = _primary_checkout(b, cfg)
         if p is not None and p not in out:
@@ -3183,6 +3184,8 @@ def do_split(d: Path, cfg: Config) -> int:
     if st in (state.COMPLETE, state.DISCONTINUED, state.RESOLVED):
         print(f"split: {d.name} is {st} — refusing to split a frozen bundle",
               file=sys.stderr)
+        return 1
+    if not unfinished.may_write(d, "split"):   # this and the splitter write from here on (#1297)
         return 1
     # Clear any previous proposal FIRST: `_invoke` ignores an interactive leaf's exit code,
     # so a cancelled rerun would otherwise leave the old file in place and report success,
@@ -7953,8 +7956,9 @@ def _brief_snapshot(cfg: Config) -> dict[str, str]:
     `do_plan_batch` so a single-bundle session's PLAN reach is snapshotted the same
     way a batch session's is, #480). An unfilled template copy is NOT briefed (round
     2 — the same placeholder semantics as `state.state()`, #113): the session
-    replaces it with a real brief that must get its plan review. A bundle a running
-    flow holds (#1127) is in neither this nor `_fresh_plan_briefs`: never read or reviewed."""
+    replaces it with a real brief that must get its plan review. A bundle that is held, by a
+    running flow (#1127) or by the record of an unfinished beat (#1297), is in neither this nor
+    `_fresh_plan_briefs`: never read or reviewed."""
     return {d.name: _brief_sha(d) for d in hold.unheld(cfg.bundle_root.glob("issue_*"))
             if (d / "brief.md").exists() and not brief.is_placeholder(d / "brief.md")}
 

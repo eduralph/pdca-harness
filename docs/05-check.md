@@ -711,15 +711,21 @@ command compares the bundle with it:
   one that refuses, fails or finds nothing to do leaves it, and it still shows
   what an old row writes next. The first command that goes on to write removes
   the record, right before that write; a new gate run puts its own in its place.
+  `publish` keeps it until its push is done and its PR, if it opens one, is there, and
+  merge mode until the PR has merged, as each can still fail. What the driver itself
+  writes to the bundle before that is left out of the record from then on: a text that
+  `publish` drafts or corrects, its `publish.json` if no PR could be opened, and for a
+  merge `merge-remarks.json` and `publish.json`.
   The Plan session of `pdca flow --from-csv` picks its bundles itself, so the
   records of all it may write go before it starts, bar those of finished bundles
   and of bundles another live run drives. If one of them cannot be removed, none
   is: one line names each that is in the way, no session is started, and the
   command exits 1. `--from-briefs` does the same before it makes the first bundle.
 - **Something differs.** The bundle reads `HELD`. `pdca status` shows that, and
-  `pdca run`, `gates`, `signoff` and `flow` run, publish and change nothing in
-  it. Each prints one line that names every file that differs, the record and the
-  two ways out, and says to make sure first that the old row has ended. A record
+  [no command](#what-commands-do-with-a-held-bundle) changes anything in it, or
+  pushes, merges, files or closes anything for it. Each one that is given it
+  prints one line that names every file that differs, the record and the two ways
+  out, and says to make sure first that the old row has ended. A record
   that cannot be read, or a bundle that cannot be compared with it, holds the
   bundle too.
 
@@ -810,16 +816,56 @@ The empty `.lock` and `.settling` files beside a record are never deleted. A hel
 bundle you move away by hand, to `completed/` too, leaves its record behind and is
 released, as by deleting the record.
 
-Not covered yet are these commands, which neither name the record nor remove it
-(#1297):
+#### What commands do with a held bundle
 
-- those for a bundle that was accepted, such as `publish` and `cleanup`;
-- `pdca split`: it splits a held bundle all the same, and what it writes beside a
-  record that held nothing until then holds the parent;
-- `pdca init-issue`: a bundle it makes where one with such a record stood is held.
+- **A held bundle that you name stops the command**, which then exits 1 (issue
+  #1297). That goes for `pdca run`, `flow`, `gates`, `signoff`, `publish`, `revert`,
+  `revalidate`, `split`, `try`, `waves` and `cleanup`. `pdca flow 7 8` with bundle 7
+  held drives neither of the two. `pdca record` commits every finished bundle you
+  name but a held one, and says why it left that one out.
+- **One that a command only comes across is left out**, and the rest goes on: by
+  `pdca flow --from-csv`, by a run that takes on a split's children and by
+  `pdca cleanup` with no ids, each with that line. `pdca waves` and `pdca record`
+  with no ids pass over it without one.
+- **A bundle that depends on it waits**, as for any prerequisite that is not
+  `COMPLETE`. The line that says so names the record. In stack mode, one that builds
+  on it only through another bundle waits too, as its base is to hold the work of
+  both. None mode does not read the held bundle's brief to see where its work lands.
+  A `Conflicts with` partner does not wait, unless the same run built the held bundle
+  before it, in stack or merge mode.
+- **In merge and none mode no new PR is opened, and none merged**, while any bundle
+  under the bundle root is held, archived ones included. Those modes first look in
+  the other bundles' `publish.json` for one that produced the base of the PR, and a
+  held bundle's is no evidence. The refusal names the held bundle and its record.
 
-If the line for the held bundle then names only what one of the last two wrote, make
-sure that the old row has ended, and delete the record.
+The lines of the last two points stop one bundle for another. So they also say how to
+release that other one: `Release completed/issue_7 (…)`. They name it by its path under
+the bundle root, as it can be an archived one. `pdca run 7` or `pdca publish 7` would
+not help you then: they look for bundle 7 among the active ones.
+
+Each command asks again before a step on the host that it cannot take back: a push,
+a merge, a PR or an issue it closes, the first issue `split --accept` files. A row
+can still write after that. If it does so while `publish` pushes, or while `revert`
+closes a PR or opens one, that step is done. The command then writes `publish.json`
+or `revert.json` all the same, says that the step is done and that this file is its
+own, and exits 1. Keep that file when you release the bundle. If it could not be written
+(a directory stands in its place, or the bundle is gone), the line holds the text to put
+there by hand. If the parent is held once `split --accept` has filed the first issue, it
+files the others too, makes no child bundle, and prints the `--ids` command that goes on
+once the parent is released.
+
+`publish` commits and sends the commit message and the PR body that passed the contribution
+check, not what a row wrote there since. If one of the two changes while that check runs, it
+runs once more. If that happens again, nothing is pushed.
+
+As `pdca flow` ends, it looks at each of its bundles once more, since a row can also have
+written while the Act step ran. One that is held by then fails the run: a line names the
+bundle, its record and the way out, and the exit code is 1.
+
+A bundle that the driver makes where a held one used to be starts fresh: `pdca
+init-issue`, `--from-briefs`, a `--from-csv` plan and `split --accept` remove the
+record first, or make nothing. One that you make there by hand is held until you
+delete the record.
 
 #### Settled rows
 

@@ -9,6 +9,9 @@ narrow, auditable action set below. **Dry-run is the default.**
 
 Reconciliation matrix (local state × remote state):
 
+* bundle HELD by the record of an unfinished beat (#1297) → report only, and the tracker is
+  not asked: its files are no evidence. One that is held only once its action is due is left
+  out like that too.
 * issue CLOSED, bundle briefless (a notes-only tracker) → write the ``resolved``
   object into ``notes.json`` — the bundle reads RESOLVED (#302). An unparseable
   existing ``notes.json`` is skipped with a note (never clobber what we can't read).
@@ -62,7 +65,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import brief, driver, flow, publish, signoff, sources, split, state
+from . import brief, driver, flow, publish, signoff, sources, split, state, unfinished
 from .config import Config
 
 _MID_FLIGHT = (state.PLANNED, state.BUILT, state.CHECKED,
@@ -140,7 +143,8 @@ def _empty_patch(d: Path) -> bool:
 
 def _mark_resolved(d: Path, remote: dict, today: str) -> bool:
     """Merge the #302 ``resolved`` object into notes.json (create if absent).
-    False (skip) when an existing notes.json is unreadable — never clobber it."""
+    False (skip) when an existing notes.json is unreadable — never clobber it. Raises
+    ``unfinished.Unsettled`` when the record of an unfinished beat stands in the way (#1297)."""
     notes = d / "notes.json"
     data: dict = {}
     if notes.exists():
@@ -151,6 +155,7 @@ def _mark_resolved(d: Path, remote: dict, today: str) -> bool:
         if not isinstance(loaded, dict):
             return False
         data = loaded
+    unfinished.before_write(d)
     data["resolved"] = {
         "github_state": remote.get("state", ""),
         "state_reason": remote.get("stateReason", "") or "",
@@ -198,7 +203,10 @@ def _close_issue(d: Path, number: str, repo: str, *, reason: str, fallback_body:
     preferred as the body, else the fallback — unless ``prefer_bundle_comment`` is False,
     when the caller has already built the full body (the split parent's, #545). A failing
     probe degrades to posting (one possible duplicate only in the double-failure case —
-    fail toward completing the close, never toward losing the comment)."""
+    fail toward completing the close, never toward losing the comment). The bundle is asked for
+    once more right before the close, which writes nothing into it (#1297). Held by now, by the
+    record of an unfinished beat, the ``tracker-comment.md`` in it is no evidence, nor is what
+    the close was planned on: that raises ``unfinished.Unsettled``."""
     repo_args = ["--repo", repo] if repo else []
     body = (_bundle_comment(d) if prefer_bundle_comment else "") or fallback_body
     already = False
@@ -218,6 +226,8 @@ def _close_issue(d: Path, number: str, repo: str, *, reason: str, fallback_body:
     args = ["issue", "close", number, *repo_args, "--reason", reason]
     if not already:
         args += ["--comment", body]
+    if line := unfinished.stop_line(d):
+        raise unfinished.Unsettled(line)
     r = _gh(args)
     if r.returncode != 0:
         print(f"cleanup: issue_{number}: close failed: {r.stderr.strip()}", file=sys.stderr)
@@ -232,7 +242,8 @@ def _unresolve(d: Path) -> bool:
     and the tracker-role seed refuse to replace an existing notes.json, so the next
     Plan would brief from the thread that PRECEDED the reopen and miss the very
     comments that caused it. Tolerant read; False when there is nothing safe to
-    change (or the set-aside rename could not be performed)."""
+    change (or the set-aside rename could not be performed). Raises ``unfinished.Unsettled``
+    as :func:`_mark_resolved` does (#1297)."""
     notes = d / "notes.json"
     try:
         data = json.loads(notes.read_text(encoding="utf-8"))
@@ -240,6 +251,7 @@ def _unresolve(d: Path) -> bool:
         return False
     if not isinstance(data, dict) or "resolved" not in data:
         return False
+    unfinished.before_write(d)
     sources.clear_resolved_marker(d)          # unique set-aside name, kept inspectable
     return not notes.exists()
 
@@ -441,6 +453,11 @@ def _plan_bundle(cfg: Config, d: Path, *, issue_side: bool, repo: str,
                  by: str, today: str) -> _Row | None:
     """The reconciliation row for one bundle, or None when local and remote agree."""
     st = state.state(d)
+    if st == state.HELD:
+        # What an unfinished beat left in it is no evidence (#1297): the tracker is asked
+        # nothing on its account, no issue is closed, and nothing is written.
+        return _Row(d.name, st, "not asked",
+                    unfinished.stop_line(d) or "held — no action; re-run to see how it reads now")
     number = d.name.removeprefix("issue_")
     numeric = number.isdigit()
     if st == state.RESOLVED:
@@ -639,23 +656,23 @@ def run(cfg: Config, ids: list[str], *, apply: bool = False, repo: str = "",
     # 10): one damaged bundle (a non-UTF-8 patch.diff, an unreadable artifact) must
     # become its own report-only row, never abort the sweep before the healthy
     # siblings are even planned.
-    rows = []
+    rows: list[tuple[Path, _Row]] = []
     for d in bundles:
         try:
             r = _plan_bundle(cfg, d, issue_side=issue_side, repo=repo, by=by, today=today)
         except Exception as exc:  # noqa: BLE001 — isolate the bundle, keep planning
-            rows.append(_Row(d.name, "unreadable", "unknown",
-                             f"planning failed ({type(exc).__name__}: {exc}) — "
-                             "no action; inspect the bundle's artifacts"))
+            rows.append((d, _Row(d.name, "unreadable", "unknown",
+                                 f"planning failed ({type(exc).__name__}: {exc}) — "
+                                 "no action; inspect the bundle's artifacts")))
             continue
         if r is not None:
-            rows.append(r)
+            rows.append((d, r))
     if not rows:
         print(f"cleanup: {len(bundles)} bundle(s) checked — all in sync with the tracker")
         return 0
 
     failed = 0
-    for r in rows:
+    for d, r in rows:
         prefix = "" if (apply and r.apply) else ("would: " if r.apply else "note: ")
         print(f"{r.bundle} [{r.local} / tracker {r.remote}] — {prefix}{r.plan}")
         if apply and r.apply:
@@ -663,14 +680,30 @@ def run(cfg: Config, ids: list[str], *, apply: bool = False, repo: str = "",
             # mid-close) must be REPORTED as failed, never abort the sweep past the
             # remaining healthy rows (#300 review round 7) — the same isolation
             # contract the flow gives per-bundle steps.
+            # Every row is planned before the first is acted on, and the tracker is asked for
+            # each meanwhile. So a bundle can be held by now: it is then left out, as one is that
+            # was held when its row was planned (#1297). Each action asks once more, right before
+            # its own write or close.
             try:
+                if line := unfinished.stop_line(d):
+                    raise unfinished.Unsettled(line)
                 ok = all(fn() for fn in r.apply)
+            except unfinished.Unsettled as exc:
+                print(f"cleanup: {exc}", file=sys.stderr)
+                if unfinished.found(d) is not None:
+                    r.local = state.HELD
+                    continue
+                ok = False          # a record that holds nothing, but could not be removed
             except Exception as exc:  # noqa: BLE001 — isolate the row, keep sweeping
                 ok = False
                 print(f"  ✗ {r.bundle}: {type(exc).__name__}: {exc}", file=sys.stderr)
             if not ok:
                 failed += 1
                 print(f"  ✗ {r.bundle}: action failed (see above)", file=sys.stderr)
-    if not apply and any(r.apply for r in rows):
+    if not apply and any(r.apply for _, r in rows):
         print("\ncleanup: dry run — re-run with --apply to act on the 'would:' lines")
-    return 1 if failed else 0
+    # A held bundle that was named fails the command, as it does every other one; one that the
+    # sweep only came across does not, whether it was held when its row was planned or since
+    # (#1297).
+    held_named = bool(ids) and any(r.local == state.HELD for _, r in rows)
+    return 1 if failed or held_named else 0

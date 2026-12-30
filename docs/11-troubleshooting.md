@@ -49,7 +49,7 @@ re-evaluated every beat, so no re-plan is needed
 ([03](03-plan.md#the-two-guards)). `signoff: <bundle> is held at <state>` after
 an iterate is the same guard firing on the way back to Do.
 
-**A bundle reads `HELD`**, and `pdca run`, `gates`, `signoff` or `flow` says
+**A bundle reads `HELD`**, and `pdca run`, `flow`, `publish` or any other command says
 **`<bundle> is held — gate rows ran on it, and the driver died before it could check
 what that left, or did not undo all of it or remove its record afterwards: …`**. Where
 a Do was not finished it says `a builder ran on it`, or `a sizer ran on it`.
@@ -79,6 +79,41 @@ record does, so look at its files first. The record stays behind: a bundle you t
 hand at the old path is held while it differs from that record, until you delete it
 ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle); for a Do,
 [04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).
+
+Until you have released it, `pdca flow` drives nothing if you name that bundle among others,
+the bundles that depend on it wait, and in merge or none mode **`… may be a branch that a held
+bundle produced`** stops the publish of the others
+([05](05-check.md#what-commands-do-with-a-held-bundle)). Go by what that line says after
+**`Release <bundle> (…)`**, with `<bundle>` as a path under the bundle root: the held one can
+be archived (`completed/issue_7`), and `pdca run` and `pdca publish` do not find it there.
+
+**`<bundle> — the push is done, and "publish.json" is the driver's own record of it`** (or
+`the withdrawal of the PR`, `the revert PR`, and `"revert.json"`). The command did what you
+asked on the host. It exits 1 because the bundle was held by the time it wrote that down, or
+because a leftover record could not be removed. Do not run it again for that, and do not
+delete the file it names, even if a later line lists it among what changed. Look at the other
+files the line names, then delete the record it names.
+
+**`<bundle> — the push is done, but the driver's own record of it could not be written to
+"…/publish.json" (…)`** (or `the withdrawal of the PR`, `the revert PR`, and `revert.json`).
+This too was done on the host, but the bundle does not say so: after a push, `pdca status` names
+no PR for it, and `pdca revert` has nothing to go by. The line gives the cause in brackets, such
+as a directory in the place of that file, or a bundle that is gone. Put that right. If the line
+says `once "…" is gone`, look at the files it names and delete that record. Then save the JSON at
+the end of the line under the path it names. Do not run the command again for that.
+
+**`flow: <bundle> reads HELD at the end of this run (held by the record "…"), so the run
+fails`.** Something changed the bundle after the run had last read it, for example a gate row that
+outlived a killed driver and wrote while the Act step ran. What the run did for the bundle
+before that stands: a PR it opened is on the host. Release the bundle as above, then run the same
+command again.
+
+**`publish: commit-msg.txt / pr-description.md of <bundle> changed while the T4 gate ran, so it
+may have passed another text`.** The check runs once more on what stands there then. If the line
+ends in `check them and retry`, that changed too, and nothing was pushed: make sure that no
+process still writes to the bundle, read both files, and publish again. A contribution
+check that rewrites a text on every run has to be changed so that it leaves one alone that is
+in order.
 
 **`… left the record "…", which could not be removed`** (or `could not be rewritten`), with
 **`Delete that file by hand`**. Nothing was seen to be wrong in the bundle. But the driver
