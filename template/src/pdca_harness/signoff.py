@@ -12,6 +12,8 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
+from . import unfinished
+
 # Canonical §9 outcome tokens written into SUMMARY.md. The token → bundle-state
 # mapping lives in :mod:`pdca_harness.state` (which owns the state names); this
 # module knows only the tokens, so there is no import cycle between the two.
@@ -359,6 +361,7 @@ def ensure_needs_human_item(summary_path: Path, item: str) -> bool:
     if not head[-1].endswith("\n"):
         head[-1] += "\n"
     lines[start:end] = head + [f"- [ ] {item}\n"] + body[cut:]
+    unfinished.before_write(summary_path.parent)   # only for a row that is added (#1294)
     summary_path.write_text("".join(lines), encoding="utf-8")
     return True
 
@@ -393,6 +396,7 @@ def reopen_needs_human_item(summary_path: Path, item: str) -> bool:
             if (body.startswith(box)
                     and " ".join(body[len(box):].split()).casefold() == want):
                 lines[i] = line[:len(line) - len(body)] + "- [ ]" + body[len(box):]
+                unfinished.before_write(summary_path.parent)
                 summary_path.write_text("".join(lines), encoding="utf-8")
                 return True
     return False
@@ -444,7 +448,9 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
     The contract is that this function records or it raises — never "returns having changed
     nothing", which is what let a `--accept` exit 0 over a bundle it did not sign off. Callers
     all handle the raise (``cli._signoff`` reports and exits 1; ``flow._apply_decision``
-    quarantines the summary so the bundle reassembles).
+    quarantines the summary so the bundle reassembles). Raises ``unfinished.Unsettled``, with
+    nothing written either, when the record of an unfinished gate run stands in the way (#1294):
+    asked last, so that a sign-off refused for anything else leaves that record.
     """
     outcome = ACTION_TO_OUTCOME[action]
     problem = unrecordable(summary_path)
@@ -516,6 +522,7 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
     # By line position, not by finding §9's text: a note above it can quote a §9 that is
     # byte-for-byte the real one, and the first match of that text is the quote (#710).
     lines[start:end] = [updated]
+    unfinished.before_write(summary_path.parent)
     summary_path.write_text("".join(lines), encoding="utf-8")
 
 

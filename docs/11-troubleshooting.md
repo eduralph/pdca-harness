@@ -49,12 +49,57 @@ re-evaluated every beat, so no re-plan is needed
 ([03](03-plan.md#the-two-guards)). `signoff: <bundle> is held at <state>` after
 an iterate is the same guard firing on the way back to Do.
 
+**A bundle reads `HELD`**, and `pdca run`, `gates`, `signoff` or `flow` says
+**`<bundle> is held — gate rows ran on it, and the driver died before it could check
+what that left, or could not undo all of it or remove its record afterwards: …`**.
+The files the line names read otherwise than before a gate run. The driver was killed
+while the rows ran (out of memory, a closed terminal, a reboot), or an earlier line
+said that something could not be put back. A row made the change, or you did since then:
+a box ticked in `SUMMARY.md` or a revised `brief.md` counts too. None of those files is
+evidence, and nothing was run.
+
+1. Make sure that the row the killed driver had started has ended (`ps -ef`), as it can
+   still write to the bundle.
+2. Look at each file the line names. Put it right (take out what appeared, restore what
+   changed or went), or delete the record the line names
+   (`<bundle root>/.unfinished-beats/<bundle>-….json`) to accept the bundle as it stands.
+   If all that changed is your own edit, delete the record: putting the file back would
+   undo the edit. If the line says that a file changed with a directory above it
+   (`changed with "tests", which is a link to "…" now`), put that directory back, even if the
+   file reads as before. Do the same for a test path that `is no directory now`. If the line
+   says that what changed cannot be told, first make the bundle and the record readable again.
+3. Re-run.
+
+Moving a held bundle away by hand, to `completed/` too, releases it as deleting the
+record does, so look at its files first. The record stays behind: a bundle you then make by
+hand at the old path is held while it differs from that record, until you delete it
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+
+**`… left the record "…", which could not be removed`** (or `could not be rewritten`), with
+**`Delete that file by hand`**. Nothing was seen to be wrong in the bundle. But the driver
+could not lock the record or write in `<bundle root>/.unfinished-beats/`, and whatever it
+wrote to the bundle next would later read as a change a gate row made, so it stopped. A
+command for several bundles (`pdca flow` with `--from-csv` or `--from-briefs`) names each
+such record, and has removed none of the others. Delete every file the line names, make that
+directory and the files in it writable for the user the driver runs as, and re-run.
+
+If the line says **`another command is settling it`**, or a refused gate run says **`another
+command is just comparing the bundle with it`**, nothing is wrong: let that command finish,
+then re-run.
+
 **`cannot accept — §6 NEEDS-HUMAN still open (C6)`.** Tick every `- [ ]` in
 the §6 the driver assembled, which is the **last** `## 6. NEEDS-HUMAN` heading in
 `SUMMARY.md`. A §6 block a reviewer quoted sits in §5 and does not count. A
 gating row that failed also lands in §6, so a red gate blocks accept until you
 override it consciously or choose `--iterate-*` or `--discontinue`
 ([05](05-check.md#the-c6-accept-guard)).
+
+If the refusal goes on with **`<bundle> — an unfinished gate run left the record "…"`**,
+do not tick yet: a gate run on this bundle was killed, and the record it left takes your
+tick for a change a row made, so the bundle would read `HELD`. Make sure that the row the
+killed driver had started has ended (`ps -ef`), delete the file the line names, and only
+then edit `SUMMARY.md`. `pdca run` and `pdca flow` print the same line where they list
+open §6 rows.
 
 **`flow: <bundle> — auto-iterate budget spent`, or a `size backstop` item in §6.**
 Auto-iterate hit `[driver].max_auto_iters`, or the patch crossed a

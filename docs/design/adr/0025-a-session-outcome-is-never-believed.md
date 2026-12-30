@@ -52,7 +52,8 @@ is never believed; only one recorded by `signoff.record`, after C6, changes a bu
   session only moved out of C6's sight, is opened again.
 
 Bundle state stays a pure function of the files present and §9 (ADR-0003): what is made right is
-§9 on disk, not a side record that `state.state` consults.
+§9 on disk. The one side record `state.state` consults, ADR-0026's, says only whether a bundle's
+files may be read as evidence yet, never which state they mean.
 
 This adds to ADR-0004 and does not supersede it: its decision (one writer of §9, C6) is what this
 enforces. Only the mechanism its "Known gap" named is replaced.

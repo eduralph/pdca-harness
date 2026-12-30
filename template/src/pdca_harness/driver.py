@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from . import (assemble, autoiterate, brief, dependency_halt, gates, leaves, plan_policy,
-               signoff, size_signal, state)
+               signoff, size_signal, state, unfinished)
 from .config import Config
 
 
@@ -36,7 +36,12 @@ DOWNSTREAM_GLOBS = state.DOWNSTREAM_GLOBS
 
 
 def advance(d: Path, cfg: Config) -> None:
-    """Run the one beat the bundle's current state calls for."""
+    """Run the one beat the bundle's current state calls for.
+
+    A record that an unfinished gate run left there (#1294) and that holds nothing goes right
+    before this beat's first write, so not when there is nothing to do; the leaf or the gate run
+    of a beat that has one settles it itself. Raises :class:`unfinished.Unsettled`, with nothing
+    written, when the bundle turns out to be held then, or the record cannot be removed."""
     s = state.state(d)
     close = _close_class(d, cfg)
     # Pre-dispatch policy (#321). Evaluated here because every path into Do converges on
@@ -69,6 +74,7 @@ def advance(d: Path, cfg: Config) -> None:
     if s == state.PLANNED:
         if close:
             _say(f"→ {d.name}: close disposition '{close}' — skipping builder leaf (no patch to build)…")
+            unfinished.before_write(d)
             _do_close(d, cfg, close)  # write the close marker + breadcrumb instead of leaf 1
         else:
             _say(f"→ {d.name}: Do — builder writing patch.diff + test{_headless_note(cfg.builder)}…")
@@ -83,6 +89,10 @@ def advance(d: Path, cfg: Config) -> None:
         # detect-cmd probe CONFIRMS (non-zero exit) reroutes the beat. The verdict is
         # recorded on BOTH outcomes, so a refutation reaches §6 / `pdca act index` too.
         verdicts = None if close else dependency_halt.adjudicate(d, cfg)
+        if close or dependency_halt.confirmed(verdicts):
+            unfinished.before_write(d)   # no row is run: the N/A matrix below is Check's own
+        elif verdicts is not None:       # the gate run settles the rest
+            unfinished.before_write(d, only=(state.DEPENDENCY_ADJUDICATION,))
         if verdicts is not None:
             dependency_halt.record(d, verdicts)
         if close:
@@ -130,12 +140,14 @@ def advance(d: Path, cfg: Config) -> None:
         # failed-leaf discriminator) before assembly, preserving the paid gate record; a
         # leaf that ran and spent its attempts left a settled error log and is NOT re-run.
         # An uninterrupted cycle has every artifact in place, so this is a no-op there.
+        unfinished.before_write(d)
         _resume_interrupted_check(d, cfg, close)
         _say(f"→ {d.name}: assembling SUMMARY…")
         assemble.assemble_summary(d, cfg)  # pure code → SUMMARY.md §1–8
     elif s == state.ITERATE_DO:
         n = _next_iteration_no(d)
         _say(f"→ {d.name}: iterate-to-Do — archiving the attempt to iteration-v{n}/, rebuilding…")
+        unfinished.before_write(d)
         _carry_forward_into_brief(d, n)  # fold prior insight into the surviving brief
         _retire_cleared_deferrals(d, cfg)  # read the human's §6 ticks before SUMMARY moves
         _carry_plan_advisory_ticks(d)      # …and the plan-advisory ones, which stay (#603)
@@ -143,6 +155,7 @@ def advance(d: Path, cfg: Config) -> None:
     elif s == state.ITERATE_PLAN:
         n = _next_iteration_no(d)
         _say(f"→ {d.name}: iterate-to-Plan — archiving the attempt to iteration-v{n}/, re-planning…")
+        unfinished.before_write(d)
         _carry_forward_into_brief(d, n)  # appended to the brief, archived with it
         _retire_cleared_deferrals(d, cfg)  # read the human's §6 ticks before SUMMARY moves
         _archive_iteration(d, n, include_brief=True)  # brief archived too → UNPLANNED
@@ -199,8 +212,11 @@ def run_issue(d: Path, cfg: Config) -> str:
     leaves the bundle in-flight at PLANNED or BUILT: nothing about a hold changes the state
     it is held in, so the caller gets a NON-halted state back and must not read it as
     completion. :func:`held` answers that question for callers that care (``pdca run``
-    exits non-zero on it, so automation does not read a blocked run as a success).
+    exits non-zero on it, so automation does not read a blocked run as a success). So does a
+    beat that may not write to the bundle because of an unfinished gate run's record (#1294).
+    That line, and the one for a bundle such a record holds, are printed here, once.
     """
+    told = False
     while state.state(d) not in state.HALTED:
         try:
             advance(d, cfg)
@@ -208,14 +224,23 @@ def run_issue(d: Path, cfg: Config) -> str:
             # The bundle stays in-flight in a NON-halted state, so the loop must exit here
             # or spin forever: nothing about a hold changes the state it is held in.
             break
-    return state.state(d)
+        except unfinished.Unsettled as exc:
+            print(f"pdca: {exc}", file=sys.stderr, flush=True)
+            told = True
+            break
+    final = state.state(d)
+    if final == state.HELD and not told:
+        unfinished.stopped(d, "pdca")
+    return final
 
 
 def held(final: str) -> bool:
     """True if ``final`` came back from :func:`run_issue` without the bundle finishing.
 
-    A non-halted state can ONLY mean a policy hold — the loop has no other early exit — so
-    this is the one predicate a caller needs to tell "stopped for a human" from "done".
+    A non-halted state can ONLY mean that the loop stopped early, for a policy hold or for an
+    unfinished gate run's record that could not be removed (#1294) — so this is the one
+    predicate a caller needs to tell "stopped for a human" from "done". (A bundle such a record
+    holds reads :data:`state.HELD`, which is halted, and its line says all there is to say.)
     """
     return final not in state.HALTED
 
@@ -237,16 +262,20 @@ def settle(d: Path, cfg: Config) -> bool:
     settling run starts beside a live one. Nothing is touched while ``patch.diff`` is not the
     bytes the round's rows ran on (``gates.snapshot_mismatch``): settling the owed rows on
     other bytes would attest a patch the rest of the matrix never saw. Nor is anything
-    assembled from a ``check-gates.json`` that cannot be read; accept stays refused on both."""
+    assembled from a ``check-gates.json`` that cannot be read; accept stays refused on both.
+    Raises :class:`unfinished.Unsettled` when an unfinished gate run's record stops the next
+    write (#1294)."""
     owed, mismatch = gates.settle_due(d)   # one read of check-gates.json
     if not owed or state.state(d) != state.AWAITING_SIGNOFF or mismatch:
         return not owed
+    unfinished.before_write(d, only=(state.SETTLE_MARKER,))   # the rows' own record comes next
     marker = d / state.SETTLE_MARKER
     marker.write_text("a run is settling this round's `pending` gate rows (issue #1040)\n",
                       encoding="utf-8")
     _say(f"→ {d.name}: Check — settled round: running the gate rows still pending, if any…")
     if gates.run_settled(d, cfg) is None:
         return False
+    unfinished.before_write(d)   # an earlier run's record is still there when no row was run
     _say(f"→ {d.name}: assembling SUMMARY…")
     assemble.assemble_summary(d, cfg)
     marker.unlink(missing_ok=True)
