@@ -48,6 +48,12 @@ results/issue_selftest/
 # pattern in step with `checkout_baseline.RECORD_DIR` (a test asserts it).
 .publish-baselines/
 
+# What a bundle held before gate rows, a builder or a sizer ran on it (issues #1294, #1295),
+# one file per bundle, until the driver has compared it ({{ bundle_root }}/.unfinished-beats/).
+# Local to one host, never a bundle artifact; keep the pattern in step with
+# `unfinished.RECORD_DIR` (a test asserts it).
+.unfinished-beats/
+
 # Per-cycle Do/Check worktrees (issue #94) — created next to the target checkout;
 # ignored in case a checkout lives inside the project tree.
 *.pdca-wt/

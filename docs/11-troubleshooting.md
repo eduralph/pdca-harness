@@ -49,12 +49,101 @@ re-evaluated every beat, so no re-plan is needed
 ([03](03-plan.md#the-two-guards)). `signoff: <bundle> is held at <state>` after
 an iterate is the same guard firing on the way back to Do.
 
+**A bundle reads `HELD`**, and `pdca run`, `flow`, `publish` or any other command says
+**`<bundle> is held — gate rows ran on it, and the driver died before it could check
+what that left, or did not undo all of it or remove its record afterwards: …`**. Where
+a Do was not finished it says `a builder ran on it`, or `a sizer ran on it`.
+The files the line names read otherwise than before that ran. The driver was killed
+meanwhile (out of memory, a closed terminal, a reboot), or an earlier line, a
+`Do refused` say, named something that could not be put back, or a Check or sign-off
+file that the builder had written and Do left where it was. A row, the builder or the
+sizer made the change, or you did since then: a box ticked in `SUMMARY.md` or a revised
+`brief.md` counts too. None of those files is evidence, and nothing was run. If the line says
+instead that the driver `found nothing wrong in what that left, but could not remove its
+record. Since then, …`, only what it names changed, and after that beat.
+
+1. Make sure that the row, builder or sizer the killed driver had started has ended
+   (`ps -ef`), as it can still write to the bundle.
+2. Look at each file the line names. Put it right (take out what appeared, restore what
+   changed or went), or delete the record the line names
+   (`<bundle root>/.unfinished-beats/<bundle>-….json`) to accept the bundle as it stands.
+   If all that changed is your own edit, delete the record: putting the file back would
+   undo the edit. If the line says that a file changed with a directory above it
+   (`changed with "tests", which is a link to "…" now`), put that directory back, even if the
+   file reads as before. Do the same for a test path that `is no directory now`. If the line
+   says that what changed cannot be told, first make the bundle and the record readable again.
+3. Re-run.
+
+Moving a held bundle away by hand, to `completed/` too, releases it as deleting the
+record does, so look at its files first. The record stays behind: a bundle you then make by
+hand at the old path is held while it differs from that record, until you delete it
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle); for a Do,
+[04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).
+
+Until you have released it, `pdca flow` drives nothing if you name that bundle among others,
+the bundles that depend on it wait, and in merge or none mode **`… may be a branch that a held
+bundle produced`** stops the publish of the others
+([05](05-check.md#what-commands-do-with-a-held-bundle)). Go by what that line says after
+**`Release <bundle> (…)`**, with `<bundle>` as a path under the bundle root: the held one can
+be archived (`completed/issue_7`), and `pdca run` and `pdca publish` do not find it there.
+
+**`<bundle> — the push is done, and "publish.json" is the driver's own record of it`** (or
+`the withdrawal of the PR`, `the revert PR`, and `"revert.json"`). The command did what you
+asked on the host. It exits 1 because the bundle was held by the time it wrote that down, or
+because a leftover record could not be removed. Do not run it again for that, and do not
+delete the file it names, even if a later line lists it among what changed. Look at the other
+files the line names, then delete the record it names.
+
+**`<bundle> — the push is done, but the driver's own record of it could not be written to
+"…/publish.json" (…)`** (or `the withdrawal of the PR`, `the revert PR`, and `revert.json`).
+This too was done on the host, but the bundle does not say so: after a push, `pdca status` names
+no PR for it, and `pdca revert` has nothing to go by. The line gives the cause in brackets, such
+as a directory in the place of that file, or a bundle that is gone. Put that right. If the line
+says `once "…" is gone`, look at the files it names and delete that record. Then save the JSON at
+the end of the line under the path it names. Do not run the command again for that.
+
+**`flow: <bundle> reads HELD at the end of this run (held by the record "…"), so the run
+fails`.** Something changed the bundle after the run had last read it, for example a gate row that
+outlived a killed driver and wrote while the Act step ran. What the run did for the bundle
+before that stands: a PR it opened is on the host. Release the bundle as above, then run the same
+command again.
+
+**`publish: commit-msg.txt / pr-description.md of <bundle> changed while the T4 gate ran, so it
+may have passed another text`.** The check runs once more on what stands there then. If the line
+ends in `check them and retry`, that changed too, and nothing was pushed: make sure that no
+process still writes to the bundle, read both files, and publish again. A contribution
+check that rewrites a text on every run has to be changed so that it leaves one alone that is
+in order.
+
+**`… left the record "…", which could not be removed`** (or `could not be rewritten`), with
+**`Delete that file by hand`**. Nothing was seen to be wrong in the bundle. But the driver
+could not lock the record or write in `<bundle root>/.unfinished-beats/`, and whatever it
+wrote to the bundle next would later read as a change a row, builder or sizer made, so it
+stopped. `an unfinished Do left the record` (or gate run, or sizer pass) means that its driver
+was killed before it could check what that left. `a Do that was judged, with nothing found
+wrong, left the record` means that the driver did check, and only the record could not be
+removed: what that Do copied into the bundle is not at fault, so leave it there. A command for
+several bundles (`pdca flow` with `--from-csv` or `--from-briefs`) names each such record, and
+has removed none of the others. Delete every file the line names, make that directory and the
+files in it writable for the user the driver runs as, and re-run.
+
+If the line says **`another command is settling it`**, or a refused gate run says **`another
+command is just comparing the bundle with it`**, nothing is wrong: let that command finish,
+then re-run.
+
 **`cannot accept — §6 NEEDS-HUMAN still open (C6)`.** Tick every `- [ ]` in
 the §6 the driver assembled, which is the **last** `## 6. NEEDS-HUMAN` heading in
 `SUMMARY.md`. A §6 block a reviewer quoted sits in §5 and does not count. A
 gating row that failed also lands in §6, so a red gate blocks accept until you
 override it consciously or choose `--iterate-*` or `--discontinue`
 ([05](05-check.md#the-c6-accept-guard)).
+
+If the refusal goes on with **`<bundle> — an unfinished gate run left the record "…"`**,
+do not tick yet: a gate run on this bundle was killed, and the record it left takes your
+tick for a change a row made, so the bundle would read `HELD`. Make sure that the row the
+killed driver had started has ended (`ps -ef`), delete the file the line names, and only
+then edit `SUMMARY.md`. `pdca run` and `pdca flow` print the same line where they list
+open §6 rows.
 
 **`flow: <bundle> — auto-iterate budget spent`, or a `size backstop` item in §6.**
 Auto-iterate hit `[driver].max_auto_iters`, or the patch crossed a
@@ -299,12 +388,29 @@ sandbox.** That is by design: a confined codex leaf is granted no escalation.
 For Docker or `api.github.com` set `[leaves.sandbox] network_access = true`
 ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)).
 
+**§6 says a gemini, generic or custom-family Check leaf did not run, and its
+error log says "the harness cannot confine a leaf of family".** It would have
+re-run the bundle's code with your credentials in reach, and nothing records
+that you accept that. Run it as a claude or codex leaf, or set
+`[leaves.sandbox] posture_reason`, then re-run
+([05](05-check.md#a-leaf-the-harness-does-not-confine)). A log that says the
+harness "could not record" in a `check-unconfined-*.json`, or "could not
+remove" one, gives the cause, usually a permission. Fix that, remove the file,
+then re-run.
+
+**§6 says a Check leaf "ran unconfined".** The harness could not confine it,
+and your `posture_reason`, which the row quotes, accepted that. Check that the
+reason holds for this patch, then tick the row. It comes back in every Check
+until that leaf is a claude or codex one
+([05](05-check.md#a-leaf-the-harness-does-not-confine)). "May have run
+unconfined" means that Check recorded that it was about to start the leaf, and
+nothing says whether it did. "Its confinement is not known" means that the
+leaf's record could not be read. Read both as a leaf that ran unconfined.
+
 **A Check leaf runs Claude Code but is not confined.** Under `generic`,
 `other` or a family name of your own, the harness detects only the shapes
-docs 05 lists. An unlisted wrapper around Claude Code is not detected: it
-runs as before, seeded the credential deny but no grant and no
-`--setting-sources`, unless your `[families.<name>]` table sets a
-`settings_scope_argv`, which keeps the grants and flag it had before. A
+docs 05 lists. An unlisted wrapper around Claude Code is not one, so without a
+`posture_reason` the leaf is refused, and with one it runs unconfined. A
 stderr warning says so when its `argv` names Claude Code. Set
 `family = "claude"` on it, or drop its `family`
 ([05](05-check.md#the-leaf-sandbox)).

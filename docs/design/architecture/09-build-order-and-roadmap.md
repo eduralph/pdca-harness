@@ -72,7 +72,7 @@ flowchart LR
 | Milestone | Theme | What it delivers | Why it is where it is |
 |---|---|---|---|
 | 0.60 | Shipped | `v0.60.0`; bug fixes for it ship from `release/0.60` as patch tags | Closed |
-| 0.61 | Security and evidence provenance | Provenance for bundle evidence (#854, closed; what a killed driver or a late write leaves behind is #1287); the publisher loses its remaining credentials (#929); codex and other non-claude Check leaves are confined (#981, #982); the prior-art check moves from Check to Plan (#575); the sign-off model cannot write §9 (#710); `leaves.py` is split (#1059); migration steps 1 and 2 (#712, #711) | Quality goal 1; risks R1, R10, R11; the migration starts here |
+| 0.61 | Security and evidence provenance | Evidence that a run was killed over, or could not put right, holds its bundle for every command (#1287, ADR-0026; #854 before it is closed); the publisher loses its remaining credentials (#929); a codex Check leaf is confined (#981), and one the harness cannot confine is refused, or §6 says it ran unconfined (#982); the prior-art check moves from Check to Plan (#575); the sign-off model cannot write §9 (#710); `leaves.py` is split (#1059); migration steps 1 and 2 (#712, #711) | Quality goal 1; risks R1, R10, R11; the migration starts here |
 | 0.61.1 | Upstream what wyrd-pdca proved | Settled-round gates, the round delta for gate rows, concurrent Check leaves, leaf prompts in configurable files, logic-based size advice | Risk R9 |
 | 0.61.2 – 0.61.6 | Follow-ups | Lane, worktree and family follow-ups; put-back and advisory-leaf hygiene; integrate-refresh follow-ups; §6/§9 record correctness (#607, #606); hand-off, Act frontier and archive hygiene | Each follows a 0.60 fix |
 | 0.62 | Orchestration | The base policy for a moving `main` (#1049, ADR-0023: pin per bundle, catch up at publish and fold); merge-mode remark rounds (#547); flow, merge and integrate bugs | Risks R12, R13 |
@@ -137,9 +137,10 @@ work. Three of those hold, and one is open:
 
 ## 9.5 Where to start contributing
 
-- The open 0.61 issues, starting with #1287 (evidence a killed driver or a late write leaves
-  behind), #982 (non-claude Check leaves run unconfined) and #929 (the publisher's remaining
-  secrets).
+- The open 0.61 issues, starting with #929 (the publisher's remaining secrets). #710 (sign-off
+  can write §9), the hold for an unfinished beat (#1287) and the refusal of an unconfined Check
+  leaf (#982) are built. A write after the driver's last comparison is still open (#1289, on no
+  milestone yet).
 - The follow-ups in 0.61.2 – 0.61.6: each names the 0.60 fix it follows.
 - #717 (compute or drop `Confidence`) is self-contained.
 - Read ADR-0003 to ADR-0006 before touching the accept path, and

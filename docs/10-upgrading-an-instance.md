@@ -119,6 +119,19 @@ across the upgrade gets one §6 row that blocks accept, whatever the families, t
 time its summary is assembled: "no reviewer record goes with this review". Setting
 `family` does not clear it. Confirm by hand which vendors ran, then tick it.
 
+**A bundle whose gate run was killed can now read `HELD` (issue #1294)** if its files
+changed, whether a row did that or you did since then, by ticking a box in `SUMMARY.md`, say;
+[11](11-troubleshooting.md#a-bundle-stops-where-you-did-not-expect) says how to release it.
+So can one whose builder or sizer was killed, and one whose Do was refused with something
+left in it that was not undone, which a re-run used to build on or believe (issue #1295).
+Every command respects that now (issue #1297). `pdca flow` drives none of the ids if one of
+them is held. `publish`, `revert`, `revalidate`, `split`, `try`, `waves` and `cleanup` refuse
+such a bundle and exit 1. In merge and none mode, one held bundle keeps the others from being
+published until you release it. And `publish` sends only the commit message and the PR body that
+passed your contribution check (T4): one that rewrites either of them every time it runs now
+stops the publish, so let it leave a text alone that is in order.
+Nothing needs migrating, but if you keep your own `.gitignore`, add `.unfinished-beats/`.
+
 **A codex Check leaf that turns its sandbox off is refused (issue #981).** The
 harness now runs a codex reviewer or `[[leaves.advisory]]` under a policy of its own,
 which keeps your credentials from the commands the leaf runs. The template's `argv`
@@ -148,8 +161,25 @@ What changes for a leaf that ran without a sandbox:
 
 Step 4's `pdca doctor` tries the policy with each of these leaves' own codex and exits 1
 on one that would be refused, naming the cause; [11](11-troubleshooting.md) says what to
-do about each. A `posture_reason` does not accept a refused leaf. Run it before the first
-real cycle.
+do about each. A `posture_reason` does not accept a refused codex leaf. Run it before the
+first real cycle.
+
+**A Check leaf the harness cannot confine is refused, or §6 says it ran unconfined (issue
+#982).** This is about a reviewer or `[[leaves.advisory]]` of family `gemini`, and one of
+family `generic`, `other` or a name of your own whose `argv` is not a Claude Code command the
+harness confines. It used to run with everything you can read, and the bundle did not say so.
+
+- **With no `[leaves.sandbox] posture_reason`** it no longer runs: the bundle gets no review
+  from it, and §6 says "leaf did not run". Run it as a claude or codex leaf, or record why you
+  accept it. Step 4's `pdca doctor` exits 1 on such a leaf and says that Check will not run it.
+- **With a `posture_reason` already set**, for `network_access` say, nothing is refused: that
+  reason now also accepts this leaf, and it runs as before. The one sign is an open §6 row per
+  such leaf in every Check, naming it, saying it ran unconfined and quoting the reason; accept
+  waits until you tick it. If the reason was not meant for that leaf, move the leaf to claude or
+  codex, or reword the reason so that it covers both.
+
+A review filed before the upgrade gets no such row, whichever leaf wrote it: nothing recorded
+then how it ran ([05](05-check.md#a-leaf-the-harness-does-not-confine)).
 
 **Merge mode refuses fork PRs (issue #806).** An operator who used
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on

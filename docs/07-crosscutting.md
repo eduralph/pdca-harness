@@ -713,6 +713,8 @@ kernel executes), fails the Do as it does unbounded, and so does a wrapper that 
 it runs the probe, interactive or not. A script whose `#!/usr/bin/env` line names a command
 the builder's `PATH` lacks is looked for before either spawn, since `env` itself would
 start. In each case a reused lane goes back on the branch it held ([04](04-do.md), #1052).
+A Check leaf that runs unconfined starts through the same probe, so that §6 says it ran only
+if its command did ([05](05-check.md#a-leaf-the-harness-does-not-confine), #982).
 
 ### Waves in execution
 
@@ -1615,6 +1617,7 @@ pdca cleanup --apply    # execute the matched actions below
 
 | Local state | Remote state | Action |
 |---|---|---|
+| `HELD` | not asked | **report only** — the line says why, and how to release the bundle ([05](05-check.md#what-commands-do-with-a-held-bundle)) |
 | briefless (notes-only) | issue CLOSED | writes `notes.json`'s `resolved` record → bundle reads `RESOLVED` ([step 00](00-introduction.md)) |
 | `AWAITING_SIGNOFF` | issue CLOSED | records §9 `discontinue` (the same primitive as `pdca signoff --discontinue`) |
 | mid-flight (`PLANNED`/`BUILT`/`CHECKED`/iterating) | issue CLOSED | **report only** — fabricating a §9 for in-flight work isn't auditable |

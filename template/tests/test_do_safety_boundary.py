@@ -201,6 +201,7 @@ class DoSafetyBoundary(unittest.TestCase):
         held = object()
         with mock.patch.object(leaves, "_take_hold", return_value=held) as take_hold:
             got = leaves._sizer_hold(self.d, "sizer")
+        got.window.close()     # no sizer is started here, so its record on disk goes (#1295)
         take_hold.assert_called_once_with(self.d, got.before, got.owned, who="sizer")
         self.assertIs(got.hold, held)
 

@@ -643,36 +643,231 @@ the gate run is held to the rule the sizer is held to (#918):
   hand, re-run. The files the driver writes before the rows
   (`check-settle.patch`, `check-settle.inprogress`,
   `dependency-adjudication.json`), the two a clean run rewrites (`gate-logs/`,
-  `check-gates.md`) and the files an iterate keeps (`state.SURVIVES_ITERATE`,
-  such as `tracker-comment.md`, `commit-msg.txt` and `pr-description.md`) do
-  not refuse it.
+  `check-gates.md`), the records it removes first
+  ([`check-unconfined-*.json`](#a-leaf-the-harness-does-not-confine)) and the
+  files an iterate keeps (`state.SURVIVES_ITERATE`, such as
+  `tracker-comment.md`, `commit-msg.txt` and `pr-description.md`) do not refuse
+  it.
 - **`pdca gates <id>` takes the bundle's drive claim first**, without waiting,
   as `pdca run` does to settle a round, and runs nothing while another run
   holds it: the watch takes every change to an owned entry for a row's, and
   would take out or put back what a live `flow` writes there.
 
+Where the driver cannot finish this itself, what the rows left stays in the
+bundle, but no later command takes it for evidence: the bundle is
+[held](#an-unfinished-gate-run-holds-the-bundle) until a human has looked. That
+covers
+
+1. the driver dying before its clean-up (SIGKILL, OOM, SIGTERM, SIGHUP, a closed
+   terminal, a lane worker thread whose process exits), as no signal handler is
+   installed. Unlike the launch refusal above, this also covers a bundle that
+   already has a record (a killed `pdca gates` re-run at CHECKED or awaiting
+   sign-off), and a leftover file of the kind an iterate keeps;
+2. a changed entry the hold caps leave unheld (not a Do or Plan file): named and
+   refused, but left changed;
+3. a row that swaps the bundle for a link, or for a directory that holds anything
+   else: refused and named, with nothing cleaned up through that path. If no
+   bundle is left at the path, there is nothing to hold;
+4. a row that puts a link, or a file, where the directory of a test file is or
+   could be made (`tests/`): refused and named, with nothing put back through it.
+   The test file may read as before, but behind a link it lies outside the bundle,
+   where anything can change it. The same goes for a test path that is itself a
+   directory;
+5. a row that changes the file a link in the bundle leads to, where the test file or
+   `notes.json` is a link, say: refused and named once the rows are done, and left
+   changed, since that file lies outside the bundle;
+6. a put-back the host refuses even with the bundle opened to its owner (a bundle
+   another user owns, an immutable file): named, with the state the bundle reads.
+
 What this rule does not close is stated here, not built:
 
-1. The driver dying before its clean-up (SIGKILL, OOM, SIGTERM, SIGHUP, a closed
-   terminal, a lane worker thread whose process exits): no signal handler is
-   installed. The launch refusal catches every state-advancing leftover at the
-   next fresh Check.
-2. A background process a row leaves running that writes after the last
-   comparison.
-3. A row writing outside the bundle, another bundle included
+1. A process a row started that writes after the driver's last comparison
+   (#1289). A driver that lives ends what is left of a row's processes when the
+   row ends, so only one that moved to a session of its own gets away. A driver
+   that is killed (SIGKILL, OOM) ends nothing: any plain row runs on. What it
+   writes is seen until a re-run has made its own comparison, and not after
+   that. So make sure the old process has ended
+   [before you re-run](#an-unfinished-gate-run-holds-the-bundle).
+2. A row writing outside the bundle, another bundle included
    (`$PDCA_BUNDLE/../<id>/…`): that needs gate confinement.
-4. A changed entry the hold caps leave unheld (not a Do or Plan file): named and
-   refused, but left changed.
-5. A row that moves the bundle away or swaps it for a link: refused and named,
-   with nothing cleaned up through that path; the launch refusal catches a
-   leftover at the next fresh Check.
-6. A put-back the host refuses even with the bundle opened to its owner (a
-   bundle another user owns, an immutable file): named, with the state the
-   bundle reads.
-7. A leftover from a dead run in a bundle that already has a record (a killed
-   `pdca gates` re-run at CHECKED or awaiting sign-off), and a leftover file of
-   the kind an iterate keeps, which the launch refusal cannot tell from a
-   legitimate one.
+3. A row that looks for the record of its own gate run and rewrites or removes
+   it: rows run as the driver's own user. A driver that lives writes it again if
+   it has to hold the bundle, or says that it could not; one that was killed
+   cannot.
+
+#### An unfinished gate run holds the bundle
+
+So that a driver that dies while rows run leaves more than the files themselves,
+it writes a small record just before the first row starts, in a settled round too
+(issue #1294, ADR-0026): what kind of entry each watched file is, a digest of its
+content, and what on the way to it is no directory. Of a test path that is a
+directory it notes only that it is one, as the driver's own comparison sees no more
+of it either: a test runner may write in it. The record lies in
+`<bundle root>/.unfinished-beats/`, outside every bundle, and is gitignored. If it
+cannot be written, no row is started. Once the comparison is done and the bundle
+reads as recorded again, the record is removed. Otherwise it stays, and the next
+command compares the bundle with it:
+
+- **Nothing differs.** The bundle reads as its files say, and a re-run resumes
+  it, as after any crash. The record stays while no command writes to the bundle:
+  one that refuses, fails or finds nothing to do leaves it, and it still shows
+  what an old row writes next. The first command that goes on to write removes
+  the record, right before that write; a new gate run puts its own in its place.
+  `publish` keeps it until its push is done and its PR, if it opens one, is there, and
+  merge mode until the PR has merged, as each can still fail. What the driver itself
+  writes to the bundle before that is left out of the record from then on: a text that
+  `publish` drafts or corrects, its `publish.json` if no PR could be opened, and for a
+  merge `merge-remarks.json` and `publish.json`.
+  The Plan session of `pdca flow --from-csv` picks its bundles itself, so the
+  records of all it may write go before it starts, bar those of finished bundles
+  and of bundles another live run drives. If one of them cannot be removed, none
+  is: one line names each that is in the way, no session is started, and the
+  command exits 1. `--from-briefs` does the same before it makes the first bundle.
+- **Something differs.** The bundle reads `HELD`. `pdca status` shows that, and
+  [no command](#what-commands-do-with-a-held-bundle) changes anything in it, or
+  pushes, merges, files or closes anything for it. Each one that is given it
+  prints one line that names every file that differs, the record and the two ways
+  out, and says to make sure first that the old row has ended. A record
+  that cannot be read, or a bundle that cannot be compared with it, holds the
+  bundle too.
+
+**After a killed driver, first make sure that the row it had started has ended.**
+It is not killed with the driver, and can still write to the bundle. Look for its
+command in the process list (`ps -ef`), and stop it or let it finish before you
+re-run or release the bundle. Once a re-run has made its own comparison, nothing
+sees what the old row still writes (#1289).
+
+Release a held bundle in one of two ways, then re-run:
+
+- **Put each file the line names right**: take out what appeared, restore what
+  changed or went. Files are compared by kind and content, so a restored copy
+  counts as equal whatever its time stamps or mode. If the line says that a file
+  changed with a directory above it, which is a link now, or that a test path is no
+  directory now, put the directory back.
+- **Delete the record** the line names. That accepts the bundle as it now stands,
+  so look at each file first.
+
+**An edit of your own counts as a change too.** The record shows what differs, not
+who changed it. While it is there, a box you tick in `SUMMARY.md` holds the bundle,
+and so does a `brief.md` you revise before its Do. So when `pdca signoff --accept`,
+`pdca run` or `pdca flow` leaves you open §6 rows and such a record is there, it
+names that file too. Once the old row has ended, delete the file first, and tick
+after that. No command tells you so before you revise a `brief.md`: if a gate run
+or a Do was killed on a bundle that is still to be built, look in
+`.unfinished-beats/` first. If you have already made the edit and nothing else
+changed, deleting the record is the way out: putting the file back would undo your
+edit.
+
+If the driver judged the rows' work and found nothing wrong, and only the record
+could not be removed (its directory is not writable, say), nothing goes on from
+there either, and the line says so: delete the file it names by hand. The driver
+notes in the record that it was judged, so the bundle reads as its files say, and
+each later command says the same of it until it is gone. Only what changes after
+that holds the bundle.
+
+**A Do's builder and a sizer pass have such a record too** (issue #1295). Each lies in the
+same place, holds the bundle in the same way and is released in the same way; its line names
+the builder or the sizer where this section says the row. A Do has one for each sizer pass,
+then one for its builder. What each of them covers, and when a refused Do leaves its record
+behind, is in [04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976).
+
+**A sign-off session has one too** (issue #1296), one for each bundle of a batch. It
+covers §9 of `SUMMARY.md` and nothing else. So a session that ticked §6, wrote notes or
+left a `signoff-decision` before its driver was killed holds nothing: all of that stays,
+and the next `pdca flow` applies the decision without asking you. If the session left an
+open §6 row where C6 does not read it, that row is not
+[opened again](#the-c6-accept-guard) then, and an `accept` goes through. So read §6 before
+you re-run `pdca flow`, or remove `signoff-decision`: then you are asked again.
+
+A box that you tick beside this record holds nothing. But a change to §9 holds the bundle,
+an outcome above all, and `pdca signoff` then changes nothing in it. So does a `SUMMARY.md`
+that is there and cannot be read. The line gives three ways out:
+
+- **Put §9 back** as the driver assembled it. The line leaves this one out where it is
+  not enough: if the driver could not read §9 before the session either, as nothing
+  shows what it was then, and in the case below.
+- **Move `SUMMARY.md` away**, so that the bundle reassembles. Remove a
+  `signoff-decision` the session left as well: it would otherwise be applied to the
+  new summary.
+- **Delete the record** the line names. That accepts §9 as it now stands, a forged
+  accept included.
+
+If the driver lived but could neither put `SUMMARY.md` right after the session nor move it
+aside, §9 may not be all that is wrong: an open §6 row that the session hid can still be
+where C6 does not read it, and the next `pdca flow` would apply the session's `accept`. So
+the driver notes in the record that the file was not put right, unless it saw that only §9
+is wrong. With that note, the bundle is held whatever §9 reads. Move `SUMMARY.md` away as
+above; or put the file right by hand, each hidden row included, and only then delete the
+record.
+
+A session is not killed with its driver either, so end the old one before you release
+the bundle or re-run. The next session's record takes the place of any that an
+unfinished beat left. It covers §9 alone, so what a dead run's row plants outside §9
+while that session is open is not seen (#1289). A bundle whose record cannot be
+written is left out of the session: a line says so, the run goes on with the others
+and exits 1. A session treats a bundle and a link to it as one: if the run cannot write
+or remove the record of one, or put its §9 back, it goes on with neither.
+
+The record belongs to one host, as a drive claim does: a clone has none. It is
+found by the bundle's path under the bundle root, so renaming the instance
+directory, or mounting it elsewhere, releases nothing. A live run's bundle reads
+as usual from another shell: the run holds a lock that the OS drops when it dies.
+Commands that remove or rewrite a leftover record take turns by a lock of their own,
+which holds nothing; one that has waited five seconds for its turn stops and says so.
+The empty `.lock` and `.settling` files beside a record are never deleted. A held
+bundle you move away by hand, to `completed/` too, leaves its record behind and is
+released, as by deleting the record.
+
+#### What commands do with a held bundle
+
+- **A held bundle that you name stops the command**, which then exits 1 (issue
+  #1297). That goes for `pdca run`, `flow`, `gates`, `signoff`, `publish`, `revert`,
+  `revalidate`, `split`, `try`, `waves` and `cleanup`. `pdca flow 7 8` with bundle 7
+  held drives neither of the two. `pdca record` commits every finished bundle you
+  name but a held one, and says why it left that one out.
+- **One that a command only comes across is left out**, and the rest goes on: by
+  `pdca flow --from-csv`, by a run that takes on a split's children and by
+  `pdca cleanup` with no ids, each with that line. `pdca waves` and `pdca record`
+  with no ids pass over it without one.
+- **A bundle that depends on it waits**, as for any prerequisite that is not
+  `COMPLETE`. The line that says so names the record. In stack mode, one that builds
+  on it only through another bundle waits too, as its base is to hold the work of
+  both. None mode does not read the held bundle's brief to see where its work lands.
+  A `Conflicts with` partner does not wait, unless the same run built the held bundle
+  before it, in stack or merge mode.
+- **In merge and none mode no new PR is opened, and none merged**, while any bundle
+  under the bundle root is held, archived ones included. Those modes first look in
+  the other bundles' `publish.json` for one that produced the base of the PR, and a
+  held bundle's is no evidence. The refusal names the held bundle and its record.
+
+The lines of the last two points stop one bundle for another. So they also say how to
+release that other one: `Release completed/issue_7 (…)`. They name it by its path under
+the bundle root, as it can be an archived one. `pdca run 7` or `pdca publish 7` would
+not help you then: they look for bundle 7 among the active ones.
+
+Each command asks again before a step on the host that it cannot take back: a push,
+a merge, a PR or an issue it closes, the first issue `split --accept` files. A row
+can still write after that. If it does so while `publish` pushes, or while `revert`
+closes a PR or opens one, that step is done. The command then writes `publish.json`
+or `revert.json` all the same, says that the step is done and that this file is its
+own, and exits 1. Keep that file when you release the bundle. If it could not be written
+(a directory stands in its place, or the bundle is gone), the line holds the text to put
+there by hand. If the parent is held once `split --accept` has filed the first issue, it
+files the others too, makes no child bundle, and prints the `--ids` command that goes on
+once the parent is released.
+
+`publish` commits and sends the commit message and the PR body that passed the contribution
+check, not what a row wrote there since. If one of the two changes while that check runs, it
+runs once more. If that happens again, nothing is pushed.
+
+As `pdca flow` ends, it looks at each of its bundles once more, since a row can also have
+written while the Act step ran. One that is held by then fails the run: a line names the
+bundle, its record and the way out, and the exit code is 1.
+
+A bundle that the driver makes where a held one used to be starts fresh: `pdca
+init-issue`, `--from-briefs`, a `--from-csv` plan and `split --accept` remove the
+record first, or make nothing. One that you make there by hand is held until you
+delete the record.
 
 #### Settled rows
 
@@ -892,8 +1087,8 @@ traffic, which is the thing this exists to stop.
 | plan reviewer (claude) | always, sandbox on, `--setting-sources project` | enforced |
 | claude or no-family Check leaf ([below](#the-leaf-sandbox)) | always, sandbox on, `--setting-sources project` | enforced |
 | codex Check leaf ([below](#the-codex-leafs-own-policy)) | with a network grant (`allowLocalBinding`, `allowedDomains`); codex does not read it | enforced by codex's own sandbox: the same locations and variables go on its `argv` |
-| gemini Check leaf with a network grant | yes | none: the CLI does not read the file |
-| other Check leaf the harness does not confine ([below](#the-leaf-sandbox)) | always; a grant only for a family with a `settings_scope_argv` | the `Read(...)` rules bind the Read tool; the `sandbox` blocks bind only when the sandbox is on |
+| gemini Check leaf with a network grant ([when it runs](#a-leaf-the-harness-does-not-confine)) | yes | none: the CLI does not read the file |
+| other Check leaf the harness does not confine ([when it runs](#a-leaf-the-harness-does-not-confine)) | always; a grant only for a family with a `settings_scope_argv` | the `Read(...)` rules bind the Read tool; the `sandbox` blocks bind only when the sandbox is on |
 
 A claude Check leaf whose policy cannot be put in place is not run at all
 ([below](#the-leaf-sandbox)), and neither is a codex one, which gets the
@@ -1052,13 +1247,18 @@ that file and none of your own settings files. When the harness cannot put
 the policy in place, or cannot tell that the leaf will load it, the leaf
 does not run.
 
-**Which leaves this covers.** Only Claude Code Check leaves; a Check leaf
-with no `family` is one. A **codex** Check leaf runs under a policy of its
-own, with the same deny, or it does not run
-([below](#the-codex-leafs-own-policy)). A **gemini** one gets no harness
-confinement (#982): it is taken at its word, its `argv` not read.
-**antigravity**, `generic` and custom-family Check leaves get none either
-(#982), unless their `argv` is one of the shapes below.
+**Which leaves this covers.** Claude Code Check leaves; a Check leaf with no
+`family` is one. Each family, at a glance:
+
+| `family` | Confined | Otherwise |
+|---|---|---|
+| `claude`, or none | by the seeded policy, when its `argv` is one of the shapes below | refused |
+| `codex` | by [a policy of its own](#the-codex-leafs-own-policy), with the same deny | refused |
+| `gemini` | never: its `argv` is not read | runs only with a [`posture_reason`](#a-leaf-the-harness-does-not-confine) |
+| `generic`, `other`, a name of your own | by the seeded policy, when its `argv` is one of the shapes below | runs only with a `posture_reason` |
+
+A CLI with no profile here, such as antigravity, is in the last row: the
+harness has no confinement for it.
 
 **The shapes the harness confines.** It reads the leaf's configured `argv`
 word by word, with no shell parsing:
@@ -1096,15 +1296,8 @@ run, its error log names the word and its position in `argv`, and §6 shows
 
 Under `generic`, `other` or a family name of your own, a leaf in one of
 these shapes is confined as a claude one is. Anything else, an unlisted
-wrapper around Claude Code included, is **not detected**: it is not
-confined and runs as before, its seed holding the credential deny, with no
-grant, the sandbox not turned on and no `--setting-sources`. A family whose
-`[families.<name>]` table sets a `settings_scope_argv` keeps its grants and
-flag as before. When a piece of its `argv` names Claude Code (a word whose
-last part is `claude`, or one holding `@anthropic-ai/claude-code`), a stderr
-warning says the leaf is not confined and should set `family = "claude"`, as
-it does for a gemini leaf whose `argv` names it. The warning changes nothing
-about the run.
+wrapper around Claude Code included, is not confined, and runs only if you
+accept that ([below](#a-leaf-the-harness-does-not-confine)).
 
 A confined leaf spawns with a **built-in** profile, claude's under
 `family = "claude"` or no family, the generic one otherwise (the role prompt
@@ -1248,6 +1441,71 @@ surface. `/usr/bin/bwrap` and every other program keep Ubuntu's restriction.
 The alternative, `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`,
 lifts the restriction for every program on the host. Both are your decision,
 not the harness's.
+
+#### A leaf the harness does not confine
+
+A gemini Check leaf, or one of another family outside the shapes
+[above](#the-leaf-sandbox), re-runs the bundle's code with nothing of the
+harness's between that code and your credentials. So it is **not run** unless
+you accept that (issue #982). Its error log names the family and both ways
+out:
+
+- run the reviewer or advisory as a claude or codex leaf, which the harness
+  confines;
+- or record why you accept it, once for the instance:
+
+  ```toml
+  [leaves.sandbox]
+  posture_reason = "Check runs on a throwaway VM that holds no credentials"
+  ```
+
+This is the same key that accepts a widened sandbox
+([below](#the-codex-leaf-reaches-docker-a-different-way)), so a reason you
+recorded for Docker also lets such a leaf run. It accepts nothing else: a
+claude or codex leaf the harness refuses stays refused.
+
+**An accepted leaf runs, and §6 says so.** Each one adds an open §6 row that
+names it and its family, says it ran unconfined and quotes your reason. It
+blocks `--accept` until you tick it. Like the
+[reviewer's vendor](#the-reviewers-vendor) row it is about this Check, not the
+patch: it never stops an auto-iterate rebuild, is never deferred, and each
+Check decides it again.
+
+The harness seeds such a leaf the credential deny, with no grant, the sandbox
+not turned on and no `--setting-sources`. A family whose `[families.<name>]`
+table sets a `settings_scope_argv` keeps its grants and flag. A gemini leaf is
+seeded only when you set a network grant, and its CLI does not read that file.
+
+The row comes from a record, `check-unconfined-review.json` or
+`check-unconfined-advisory-<id>.json`, which holds the family, the reason and
+whether the leaf started. Check writes it just before it starts the leaf, and
+does not start a leaf it cannot write one for. Once the leaf's command runs, it
+records that too. So:
+
+- a `posture_reason` or `family` you change afterwards does not change the row;
+- a leaf killed part-way keeps its row, even when the resumed Check refuses to
+  run it again;
+- a leaf whose command could not be started has no such row, only "leaf did not
+  run";
+- a leaf on record as about to start, but not as started, has a row saying that
+  it may have run unconfined: the driver was killed in between, or the wrapper
+  of a [memory bound](07-crosscutting.md#bounding-what-a-leaf-may-use) failed
+  before the leaf's command ran;
+- advisories that share an `id` share the record too, and each has its own row;
+- a record that cannot be read gives a row saying that the leaf's confinement
+  is not known.
+
+A record speaks for one Check only. An iterate archives it with the attempt,
+and a Check that starts afresh removes what an earlier one left before its
+first gate runs. A leaf whose earlier record cannot be removed is not run. The
+record is a file in the bundle, so an unconfined leaf can write to it. Check
+writes the leaf's entry again when the leaf is done, but nothing guards the
+file after that (#1289).
+
+When a piece of such a leaf's `argv` names Claude Code (a word whose last part
+is `claude`, or one holding `@anthropic-ai/claude-code`), a stderr warning says
+it is not confined and should set `family = "claude"`. The warning changes
+nothing else.
 
 #### The codex leaf's own policy
 
@@ -1565,8 +1823,9 @@ plan reviewer. Your domain grants (`allowedDomains`, `allowLocalBinding`) do
 not count against it, nor does an `unsandboxed_commands` a codex leaf never
 gets. Anything weaker is a REQUIRED `MISSING` that names what is weaker:
 either row of the table above, or a gemini or other leaf the harness does not
-confine, which has no read deny at all. If you accept that, record why, once
-for the instance:
+confine, which has no read deny at all: as a reviewer or advisory it is
+[not run](#a-leaf-the-harness-does-not-confine). If you accept that, record
+why, once for the instance:
 
 ```toml
 [leaves.sandbox]
@@ -1576,11 +1835,12 @@ posture_reason = "Docker conformance gate needs the socket; see ADR-0007"
 The row is then a `WARN` quoting your reason, and `pdca doctor --strict` still
 fails on it: a recorded reason accepts a weaker sandbox, it does not make it
 OK. A non-string or blank `posture_reason` counts as absent, with a `config:`
-line on stderr. A leaf the harness will not spawn stays `MISSING` whatever
-the reason says. So does a claude plan reviewer while the flow's environment
-sets `CLAUDE_CODE_RESTRICTED` or `NODE_OPTIONS`, the two variables that refuse
-a Check leaf ([the trust boundary](#the-leaf-sandbox)): the plan runner still
-spawns it, and its seed does not hold there. Unset the variable for the flow.
+line on stderr. A claude or codex leaf the harness will not spawn stays
+`MISSING` whatever the reason says. So does a claude plan reviewer while the
+flow's environment sets `CLAUDE_CODE_RESTRICTED` or `NODE_OPTIONS`, the two
+variables that refuse a Check leaf ([the trust boundary](#the-leaf-sandbox)):
+the plan runner still spawns it, and its seed does not hold there. Unset the
+variable for the flow.
 
 Both are moot against a **root-owned** daemon, mind: anything that can talk to
 that socket can start a container with `-v /:/host`, so the filesystem
@@ -1658,11 +1918,17 @@ COMPLETE. The guard reads the §6 the driver assembled, the last
 its report puts that quote in §5, above the real one, and a box ticked in the
 quote doesn't count.
 
+If the refusal also names the record of an unfinished gate run, delete that file
+before you tick anything. With it there, your tick
+[holds the bundle](#an-unfinished-gate-run-holds-the-bundle).
+
 **What the sign-off session leaves in §9 is never believed** (ADR-0025, issue
 #710). The session needs `Edit`, `Write` and `Bash` on the bundle to tick §6
 and write `signoff-decision`, so nothing stops it writing an outcome into §9.
 Instead, the driver puts §9's own lines back as they were once the session
-ends, however it ends. Your §6 ticks and notes and your §10 lines are kept.
+ends, however it ends. If the driver is killed before that, a §9 that changed
+[holds the bundle](#an-unfinished-gate-run-holds-the-bundle).
+Your §6 ticks and notes and your §10 lines are kept.
 The decision in `signoff-decision` is then applied as usual: C6 refuses an
 accept while a §6 row is open, and `signoff.record` writes §9 otherwise. A
 stderr line names the bundle and says the outcome was not the driver's. A
@@ -1670,10 +1936,12 @@ stderr line names the bundle and says the outcome was not the driver's. A
 the same way, so sign off again.
 
 If §9 cannot be put back (it was removed or doubled, another section's lines
-ended up in it, or the file cannot be written), `SUMMARY.md` is moved aside and
-the bundle reassembles. If that fails too, the run publishes, folds and accepts
-nothing of the bundle, exits 1, and names the file to repair. No marker is
-written, so repair the file before a later command reads it.
+ended up in it, or the file cannot be written), or an open §6 row that the session
+hid cannot be opened again, `SUMMARY.md` is moved aside and the bundle reassembles.
+If that fails too, the run publishes, folds and accepts nothing of the bundle, exits
+1, and names the file to repair. The record of the session stays, so later commands
+[hold the bundle too](#an-unfinished-gate-run-holds-the-bundle), until you release it
+in one of the ways that the line gives.
 
 Only the driver's own §9 counts: the one `## 9. Check sign-off` heading, from
 `## 6.` on, that no code fence or HTML comment quotes. So a §6 or §10 note can

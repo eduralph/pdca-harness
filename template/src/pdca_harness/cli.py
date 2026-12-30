@@ -21,7 +21,8 @@ from pathlib import Path
 
 from . import (act, brief, cleanup, doctor, drift, drive_claim, driver, flow, gates, hold,
                leaves, manual_test, merged, publish, queue, record, registry, revalidate,
-               revert, signoff, sizing, split, state, sweep, triage, waves, worktree)
+               revert, signoff, sizing, split, state, sweep, triage, unfinished, waves,
+               worktree)
 from .config import Config
 
 
@@ -41,6 +42,7 @@ def _prog_name() -> str:
 
 # Ordering for the cheap-first sign-off queue (docs 03 §sign-off queue).
 _STATE_ORDER = [
+    state.HELD,   # nothing goes on until a human releases it (#1294)
     state.AWAITING_SIGNOFF,
     state.CHECKED,
     state.BUILT,
@@ -475,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
             # `_settle_backstop` — printed its one line naming every entry already; the
             # message names none, so nothing more is printed.
             return 1
+        except unfinished.Unsettled as exc:   # a settled round's, or a CSV batch's (#1294)
+            print(f"{args.cmd}: {exc}", file=sys.stderr)
+            return 1
     if args.cmd == "status":
         return _status(cfg, args.issue_id)
     if args.cmd == "waves":
@@ -501,8 +506,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "signoff":
         return _signoff(cfg, args)
     if args.cmd == "publish":
-        return publish.publish(cfg, args.issue_id, dry_run=args.dry_run,
-                               open_pr=not args.no_pr, by=args.by, pending_id=args.no_issue)
+        rc = publish.publish(cfg, args.issue_id, dry_run=args.dry_run,
+                             open_pr=not args.no_pr, by=args.by, pending_id=args.no_issue)
+        return 1 if rc == unfinished.UNWRITTEN else rc
     if args.cmd == "record":
         return record.record(cfg, args.issue_ids, dry_run=args.dry_run)
     if args.cmd == "cleanup":
@@ -546,6 +552,9 @@ def _init_issue(cfg: Config, issue_id: str, from_brief: Path | None) -> int:
     if d.exists():
         print(f"bundle already exists: {d}", file=sys.stderr)
         return 1
+    # The record an unfinished beat left of a bundle that stood here would hold this one (#1297).
+    if not unfinished.may_write(d, "init-issue"):
+        return 1
     d.mkdir(parents=True)
     shutil.copyfile(from_brief, d / "brief.md")
     print(f"{state.state(d)}\t{d}")
@@ -559,6 +568,8 @@ def _run(cfg: Config, issue_id: str) -> int:
         return 1
     final = driver.run_issue(d, cfg)
     print(f"{final}\t{d}")
+    if final == state.HELD:   # its one line is out (#1294)
+        return 1
     if driver.held(final):
         # Non-zero, or automation reads a bundle blocked before Do as a completed run. The
         # reasons were already printed by the driver; this is the exit code that carries
@@ -574,6 +585,7 @@ def _run(cfg: Config, issue_id: str) -> int:
             print(f"  §6 NEEDS-HUMAN ({len(open_items)} open) — clear before accept:")
             for it in open_items:
                 print(f"    {it}")
+            unfinished.say_before_edit(d, "run")   # a tick would read as a row's (#1294)
     return 0
 
 
@@ -664,8 +676,14 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
                   file=sys.stderr)
         return 1
 
+    # Nor one that the record of an unfinished beat holds (#1297), for the same reason: it was
+    # asked for by name, so this run is refused whole, before the first write below.
+    if flow.unfinished_named(cfg, ids):
+        return 1
+
     # --from-briefs: seed any missing bundle from DIR/<id>.md before driving.
     if args.from_briefs:
+        seeds: dict[Path, Path] = {}
         for iid in ids:
             d = cfg.bundle(iid)
             if d.exists():
@@ -674,6 +692,13 @@ def _flow_claimed(cfg: Config, args: argparse.Namespace, claims: drive_claim.Run
             if not src.exists():
                 print(f"  skip {iid}: no brief at {src}", file=sys.stderr)
                 continue
+            seeds[d] = src
+        # The record an unfinished gate run left for a bundle that stood at one of these paths
+        # before can refuse the run (#1294): before the first bundle is made, never between two,
+        # with each one in the way named, and none of the others gone.
+        if not unfinished.may_write_all(seeds, "flow"):
+            return 1
+        for d, src in seeds.items():
             d.mkdir(parents=True)
             shutil.copyfile(src, d / "brief.md")
 
@@ -754,8 +779,12 @@ _UNBUILT_HOLDS = frozenset({_BASE_HOLD, flow.UNMERGED_HOLD})
 #: fold of the run carried, rewritten after the run's last fold read it — or one the run
 #: could not check for that at its end (``flow._report_late_rewrites``) — or a bundle whose
 #: SUMMARY.md §9 the run could not put back after a sign-off session, nor move aside (#710,
-#: ``hold.UNRESTORED``): its files may read COMPLETE, so the run must not report success.
-_FAILED_REASONS = frozenset({"rewritten", "unchecked", hold.UNRESTORED})
+#: ``hold.UNRESTORED``): its files may read COMPLETE, so the run must not report success. Or a
+#: bundle the run stopped at because the record an unfinished gate run left there could not be
+#: removed (#1294, ``hold.UNFINISHED``): it reads AWAITING_SIGNOFF, but nobody was asked. Or that
+#: of its own sign-off session could not be written, or removed (#1296): nothing was applied. Or
+#: ``publish`` stopped at it for a record (#1297), whether or not the bundle still reads COMPLETE.
+_FAILED_REASONS = frozenset({"rewritten", "unchecked", hold.UNRESTORED, hold.UNFINISHED})
 
 
 def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
@@ -828,8 +857,11 @@ def _report_entry(cfg: Config, iid: str, st: str, why: str | None = None) -> Non
     d = cfg.bundle(iid)
     print(f"{st}\t{d}")
     if st == state.AWAITING_SIGNOFF and not hold.is_cause(why):
-        for it in signoff.open_needs_human(d / "SUMMARY.md"):
+        open_items = signoff.open_needs_human(d / "SUMMARY.md")
+        for it in open_items:
             print(f"    {it}")
+        if open_items:
+            unfinished.say_before_edit(d, "flow")   # a tick would read as a row's (#1294)
 
 
 def _report_single(cfg: Config, iid: str, results: dict[str, str],
@@ -910,6 +942,11 @@ def _split(cfg: Config, args) -> int:
     REQUIRED for a tracker this cannot reach.
     """
     d = cfg.bundle(args.issue_id)
+    # Both halves, before a model reads the bundle or an issue is filed from it (#1297).
+    stop = unfinished.stop_line(d)
+    if stop:
+        split.advisory(f"split: {stop}")
+        return 1
     if not args.accept:
         return leaves.do_split(d, cfg)
 
@@ -1102,6 +1139,9 @@ def _status(cfg: Config, issue_id: str | None) -> int:
     rows = [(state.state(d), d) for d in bundles if d.is_dir()]
     rows.sort(key=lambda r: (_STATE_ORDER.index(r[0]) if r[0] in _STATE_ORDER else 99, r[1].name))
     for s, d in rows:
+        if s == state.HELD:   # its files are no evidence, so nothing else is read (#1294)
+            print(f"{s:18}{d.name}")
+            continue
         flag = ""
         # Oversize marker (#320/#321): visible in the queue without running anything,
         # since the estimate is a pure read of the brief.
@@ -1132,8 +1172,14 @@ def _waves(cfg: Config, ids: list[str]) -> int:
     """Print the computed dependency-wave plan for a batch — deterministic, no build
     (#wave-model). With no ids, schedules every in-flight briefed bundle. An unschedulable
     graph (cycle / unresolved dep, or under ``wave_mode = "none"`` an edge whose prerequisite
-    can never land on the base of a bundle it would schedule, #844) is reported, not run."""
+    can never land on the base of a bundle it would schedule, #844) is reported, not run. So is
+    a held bundle that was named (#1297), as `pdca flow` over the same ids drives none of them;
+    with no ids it is left out."""
     if ids:
+        # Each is judged once, here: by two looks that differ, the exit code could come without
+        # its line, or a held bundle into the plan.
+        if [i for i in dict.fromkeys(ids) if unfinished.stopped(cfg.bundle(i), "waves")]:
+            return 1
         # The explicit-id branch applies the SAME terminal filter as the no-id scan
         # (#302 review rounds 3/9): `pdca flow <id>` skips a terminal bundle, so the
         # preview must agree instead of reporting settled work as a runnable wave.
@@ -1142,7 +1188,7 @@ def _waves(cfg: Config, ids: list[str]) -> int:
             d = cfg.bundle(i)
             if not (d / "brief.md").exists():
                 continue
-            s = state.state(d)
+            s = state._state(d)     # what its files say: it is not held
             if s in (state.COMPLETE, state.DISCONTINUED, state.RESOLVED):
                 print(f"waves: {d.name} — already terminal ({s}), excluded",
                       file=sys.stderr)
@@ -1156,7 +1202,7 @@ def _waves(cfg: Config, ids: list[str]) -> int:
         bundles = sorted((d for d in cfg.bundle_root.glob("issue_*")
                           if d.is_dir() and (d / "brief.md").exists()
                           and state.state(d) not in (state.COMPLETE, state.DISCONTINUED,
-                                                     state.RESOLVED)),
+                                                     state.RESOLVED, state.HELD)),
                          key=lambda p: p.name)
     else:
         bundles = []
@@ -1432,13 +1478,19 @@ def _revalidate(cfg: Config, args: argparse.Namespace) -> int:
     if not d.exists():
         print(f"no such bundle: {d}", file=sys.stderr)
         return 1
+    if unfinished.stopped(d, "revalidate"):   # what it froze is no evidence (#1297)
+        return 1
     if state.state(d) != state.COMPLETE:
         print(f"revalidate refuses {d.name}: not COMPLETE (state {state.state(d)}). "
               "Revalidation re-gates a frozen bundle; finish sign-off first.",
               file=sys.stderr)
         return 2
     date = args.date or datetime.date.today().isoformat()
-    result = revalidate.revalidate(cfg, d, date)
+    try:
+        result = revalidate.revalidate(cfg, d, date)
+    except unfinished.Unsettled as exc:
+        print(f"revalidate: {exc}", file=sys.stderr)
+        return 1
     print(revalidate.render_md(result))
     return 1 if result["changed"] else 0
 
@@ -1603,6 +1655,8 @@ def _act_resolve(cfg: Config, args: argparse.Namespace) -> int:
 
 def _signoff(cfg: Config, args: argparse.Namespace) -> int:
     d = cfg.bundle(args.issue_id)
+    if unfinished.stopped(d, "signoff"):   # an unfinished gate run's record holds it (#1294)
+        return 1
     summary = d / "SUMMARY.md"
     if not summary.exists():
         print(f"no SUMMARY.md — run the issue first: {d}", file=sys.stderr)
@@ -1612,11 +1666,16 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
         action = "accept"
         # The C6 read every accept path shares — it also puts an unreadable deferred-findings
         # ledger into §6 first (#409), which a check of this path's own would skip.
-        open_items = flow.accept_blockers(d)
+        try:
+            open_items = flow.accept_blockers(d)
+        except unfinished.Unsettled as exc:
+            print(f"cannot sign off — {exc}", file=sys.stderr)
+            return 1
         if open_items:
             print("cannot accept — §6 NEEDS-HUMAN still open (C6):", file=sys.stderr)
             for it in open_items:
                 print(f"  {it}", file=sys.stderr)
+            unfinished.say_before_edit(d, "signoff")   # a tick would read as a row's (#1294)
             return 1
     elif args.iterate_do:
         action = "iterate-do"
@@ -1629,7 +1688,7 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
     try:
         signoff.record(summary, action=action, by=args.by or "unknown", date=date,
                        delta=args.delta)
-    except ValueError as exc:
+    except (ValueError, unfinished.Unsettled) as exc:
         # A SUMMARY with no §9 is refused rather than written to (#327). Same answer as the
         # absent-SUMMARY check above — report and exit non-zero — because this is a direct
         # CLI boundary with nothing to contain a traceback.
@@ -1650,6 +1709,8 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
         # reads as that line says (BUILT) — so nothing more is printed.
         return 1
     print(f"{final}\t{d}")
+    if final == state.HELD:   # its one line is out (#1294)
+        return 1
     if driver.held(final):
         # Same contract as `pdca run` (#351 review): an iterate that archives the attempt,
         # returns to PLANNED and is then held before Do has NOT rebuilt anything, and
@@ -1665,10 +1726,10 @@ def _signoff(cfg: Config, args: argparse.Namespace) -> int:
     if action == "accept" and final == state.COMPLETE and not getattr(args, "no_publish", False):
         rc = publish.publish(cfg, args.issue_id, dry_run=cfg.publisher.mode == "stub",
                              by=args.by, skip_if_no_target=True)
-        if rc != 0:
+        if rc != 0 and not unfinished.said(d, rc):   # by publish's own line (#1297)
             print(f"  publish did not complete (rc {rc}) — {d.name} is COMPLETE but NOT "
                   f"published; fix and re-run `pdca publish {args.issue_id}`.", file=sys.stderr)
-            return rc
+        return 1 if rc == unfinished.UNWRITTEN else rc
     return 0
 
 

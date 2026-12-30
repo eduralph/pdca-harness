@@ -14,8 +14,10 @@ the run scheduled that bundle with (:func:`capture`). So it holds a bundle that 
 schedule after the naming (an adopted split child), and one the run accepted or pushed in an
 earlier wave, as it holds one still to be built. The bundle whose own Do named them is not
 held, but the run stops it: that Do was refused, and another launch of its builder could
-write into them again. The run reaches a held or stopped bundle no more, and it reaches a
-bundle in these ways, each asking here once:
+write into them again. No bundle is held for a Do that named only the directory in which beats
+keep their records (:mod:`unfinished`, #1295), as that says nothing of any: its own is stopped.
+The run reaches a held or stopped bundle no more, and it reaches a bundle in these ways, each
+asking here once:
 
 * its schedule — the drive set, the waves, the wave being judged or driven, the bundles it
   accepted, the finished ids it carries and its adoption seeds (:func:`schedule`,
@@ -30,8 +32,8 @@ bundle in these ways, each asking here once:
   every reader of another bundle's branch or PR goes through: a held one has none;
 * a scan over the bundle root that reads each bundle's files without asking its state
   first: a Plan session's brief snapshot (:func:`unheld`, a held bundle is not among what
-  it visits); publish's base guards, which read no record at all while the run holds a
-  bundle, and refuse (``publish.held_base_refusal``); the end-of-run sweep, which leaves a
+  it visits); publish's base guards, which read no record at all while any bundle under the
+  root is held, and refuse (``publish.held_base_refusal``); the end-of-run sweep, which leaves a
   lane a held or stopped bundle owns to ``pdca sweep`` (``sweep``);
 * the checkouts a publisher session can reach, by the briefs of the scheduled bundles
   (:func:`scheduled`, ``checkout_baseline``);
@@ -41,15 +43,29 @@ bundle in these ways, each asking here once:
   :func:`scheduled_deps`), and a split's lineage child it holds is not followed
   (``flow._child``).
 
-The record lives exactly as long as the run (:func:`scoped`, around ``flow.flow_ids`` and
-``flow.flow_batch``), in a context variable: only code running in that run's context
+The run's record lives exactly as long as the run (:func:`scoped`, around ``flow.flow_ids``
+and ``flow.flow_batch``), in a context variable: only code running in that run's context
 reaches it — its lanes run under a copy of that context — and nothing of it is kept on
-``Config``, in the environment or on disk. A later command reads a held bundle as its files
-then stand. Outside a run every function here answers "not held" and records nothing.
+``Config``, in the environment or on disk. A later command reads a bundle this run held as
+its files then stand.
 
-Asking whether a bundle is held (:func:`held`, :func:`holding`, :func:`scheduled_conflicts`,
-:func:`scheduled_deps`) has no side effect: the lines are printed when a hold begins, never
-from a query. A question this record cannot answer answers "held", and nothing here raises.
+One hold outlives the run, and every command asks for it, in a run or outside one (#1294):
+gate rows, a builder, a sizer (#1295) or a sign-off session (#1296) ran on the bundle, the driver
+did not get to judge what they left, or did not undo all of it, and the bundle has not read as
+before since. That is on disk, beside the bundle (:mod:`unfinished`), and :func:`held` and
+:func:`unheld` answer from it too (:data:`UNFINISHED`, #1297). It holds that bundle only, and
+nothing is held with it. A bundle whose SUMMARY.md the run could not put right after a sign-off
+session is held both ways (:func:`unrestored`). The rest of this module speaks of the run alone:
+:func:`holding` and :func:`scheduled` do not see that hold, and :func:`scheduled_conflicts` and
+:func:`scheduled_deps` have the brief of such a bundle read as it stands. Only where it does not
+read is the first asked for the edges the run scheduled it with (``unread``). A bundle the run
+holds itself is held for the run's own cause. Outside a run every function here but
+:func:`held` and :func:`unheld` answers "not held" and records nothing.
+
+Asking whether a bundle is held (:func:`held`, :func:`unheld`, :func:`holding`,
+:func:`scheduled_conflicts`, :func:`scheduled_deps`) has no side effect: the lines are printed
+when a hold begins, or by the command a record on disk stops, never from a query. A question that
+cannot be answered answers "held", and nothing here raises.
 """
 
 from __future__ import annotations
@@ -63,6 +79,8 @@ import threading
 from collections.abc import Callable, Collection, Iterable, Iterator, MutableSequence
 from pathlib import Path
 
+from . import unfinished
+
 #: The ``holds`` value of a bundle held because a Do of the run could not check the bundle
 #: root after its builder stopped: every bundle under the root but that Do's own is named.
 NOT_CHECKED = "not checked"
@@ -71,13 +89,19 @@ NAMED_BY = "named by "
 #: The ``holds`` value of a bundle held because the run scheduled it to build on, or
 #: beside, a held bundle: ``held with issue_<B>``.
 HELD_WITH = "held with "
-#: The ``holds`` value of a bundle whose ``SUMMARY.md`` §9 the run could not put back after a
-#: sign-off session, nor move the file aside (#710, ``flow._put_back_signoff``): on disk it may
-#: read an outcome no ``signoff.record`` wrote.
+#: The ``holds`` value of a bundle whose ``SUMMARY.md`` the run could not put right after a
+#: sign-off session, nor move aside (#710, ``flow._put_back_signoff``): on disk its §9 may read an
+#: outcome no ``signoff.record`` wrote, or a §6 row that is still open be hidden from C6.
 UNRESTORED = "§9 not put back"
+#: The ``holds`` value of a bundle its record on disk holds (#1294, :mod:`unfinished`): gate
+#: rows, a builder, a sizer or a sign-off session (#1296) that ran on it were not judged, or not
+#: all they left was undone.
+UNFINISHED = "a beat on it was left unfinished"
 #: What :func:`held` answers for a bundle the run stopped but does not hold: its own Do named
-#: another bundle, or the root, and was refused. Never a ``holds`` value.
-STOPPED = "stopped: its own Do named another bundle, or the bundle root"
+#: another bundle, the root, or the directory of the beats' records in it, and was refused. Never
+#: a ``holds`` value.
+STOPPED = ("stopped: its own Do named another bundle, the bundle root, or the directory in it "
+           "where beats keep their records")
 
 #: :func:`scheduled_conflicts`' answer for a held bundle whose brief did not read when the
 #: run scheduled it: unknown, so it is taken to conflict with every bundle it is asked about.
@@ -130,7 +154,7 @@ def _keys(dep: str) -> tuple[str, ...]:
 def is_cause(why: object) -> bool:
     """Whether ``why``, a ``holds`` value, is one this module gives: the bundle's files were
     no evidence for the run that held it, so nothing reads them to report it."""
-    return isinstance(why, str) and (why in (NOT_CHECKED, UNRESTORED)
+    return isinstance(why, str) and (why in (NOT_CHECKED, UNRESTORED, UNFINISHED)
                                      or why.startswith((NAMED_BY, HELD_WITH)))
 
 
@@ -146,9 +170,12 @@ class Run:
         except Exception:  # noqa: BLE001 — no alias is matched then; names still are
             self._root_real = None
         self._named: dict[str, str] = {}      # key → the Do that named it ("issue_A")
+        self._recorded: set[str] = set()      # …those named by the record of a beat only (#1295)
         self._everyone: set[str] = set()      # Dos that named the root (_ROOT: this record)
-        self._stopped: dict[str, set[str]] = {}   # key → what its own Do named (_ROOT: root)
-        self._unrestored: dict[str, str] = {}   # key → its SUMMARY.md, §9 not put back (#710)
+        # key → what its own Do named (_ROOT: the root; `unfinished.RECORD_DIR`: that directory)
+        self._stopped: dict[str, set[str]] = {}
+        self._unrestored: dict[str, str] = {}   # key → its SUMMARY.md, not put right (#710)
+        self._on_disk: set[str] = set()       # …those their record holds after the run (#1296)
         # Each bundle the run scheduled → its edges as the run scheduled it: (its prerequisite
         # ids, its `Conflicts with` ids), or None where its brief did not read then. A key not
         # here was never on the run's schedule.
@@ -268,21 +295,34 @@ class Run:
 
     def name(self, by: Path, paths: Iterable[object]) -> None:
         """What #1038 named in the Do of bundle ``by``: each changed bundle, or the root. A
-        path this cannot place names the root: all of it. ``by`` is stopped from then on."""
+        path this cannot place names the root: all of it. The record of a beat (#1295) names the
+        bundle it is of, and the directory of the records itself names none. ``by`` is stopped
+        from then on."""
         with self._lock:
             mine = by.name
             with contextlib.suppress(Exception):
                 mine = self._key(by) or mine
             said: set[str] = set()
             for p in paths:
+                record = False
                 try:
                     key = self._key(p)
+                    if key == unfinished.RECORD_DIR:
+                        name = os.path.basename(os.fspath(p))
+                        if name == key:
+                            said.add(key)
+                            continue
+                        record, key = True, unfinished.whose(name)   # None: it does not tell
                 except Exception:  # noqa: BLE001 — cannot place it: all of it
                     key = None
                 if key is None or key == "" or key == "completed":
                     self._everyone.add(mine)   # the root, or a path it cannot place: all of it
                     said.add(_ROOT)
                 elif key != mine:
+                    if not record:
+                        self._recorded.discard(key)
+                    elif key not in self._named:
+                        self._recorded.add(key)
                     self._named.setdefault(key, mine)
                     said.add(key)
             if said:
@@ -386,7 +426,7 @@ class Run:
         for key in sorted(self._stopped):   # a stopped one that is held has its hold's line
             if key not in self._said and key not in self._begun and self._cause(key) is None:
                 self._said.add(key)
-                stops.append(_stop_line(key, self._stopped[key], self._root))
+                stops.append(_stop_line(key, self._stopped[key], self._root, self._recorded))
         return direct + withs + stops
 
     def _hold_line(self, key: str, why: str) -> str:
@@ -397,9 +437,9 @@ class Run:
                        or (why[len(HELD_WITH):], "it may depend on or `Conflicts with`"))
             return _held_line(name, on.rsplit("/", 1)[-1], how, pushed=pushed)
         if why == UNRESTORED:
-            return _line(key, f"its §9 could not be put back as it was before a sign-off "
-                              f"session, nor SUMMARY.md moved aside (#710), so "
-                              f"{self._unrestored[key]} is to be repaired", pushed=pushed)
+            return _line(key, f"its SUMMARY.md cannot be shown to be right again after a sign-off "
+                              f"session (#710), so {self._unrestored[key]} is to be repaired",
+                         pushed=pushed, on_disk=key in self._on_disk)
         if why == NOT_CHECKED:
             by = sorted(k for k in self._everyone if k and k != key)
             text = (f"{NOT_CHECKED}: this run could not work out what it holds, so it holds "
@@ -408,7 +448,9 @@ class Run:
                          f"root {self._root} once its builder stopped, so every bundle under "
                          f"it but that Do's own counts as named")
         else:
-            text = f"{why}'s Do as changed while its builder ran unconfined"
+            text = (f"{why}'s Do, as the record of a beat on it changed while its builder ran "
+                    "unconfined" if key in self._recorded else
+                    f"{why}'s Do as changed while its builder ran unconfined")
         return _line(key, text, pushed=pushed)
 
     def _prune(self) -> None:
@@ -472,12 +514,18 @@ def _listing(root: str) -> list[str]:
     return sorted(keys)
 
 
-def _line(key: str, why: str, *, pushed: bool) -> str:
+def _line(key: str, why: str, *, pushed: bool, on_disk: bool = False) -> str:
     """The stderr line a bundle's hold begins with. It reads nothing of the bundle, so it
-    holds whatever state the Do left it in."""
+    holds whatever state the Do left it in. ``on_disk``: a record holds the bundle once the run
+    is over too, and the line that follows this one names it (``flow._unrestored``)."""
     name, iid = key.rsplit("/", 1)[-1], _id(key)
-    return (f"flow: {name} held — {why}: its state must not be trusted, so this run reads, "
-            f"builds, signs off, publishes, folds and reports nothing more from it (this run "
+    head = (f"flow: {name} held — {why}: its state must not be trusted, so this run reads, "
+            f"builds, signs off, publishes, folds and reports nothing more from it")
+    if on_disk:
+        return (f"{head}. Its record on disk holds it for later commands too; the next line says "
+                f"how to release it.{_stands(pushed)} `pdca sweep` reclaims any worktree this run "
+                f"left for it.")
+    return (f"{head} (this run "
             f"only: nothing on disk records the hold).{_stands(pushed)} Check it by hand before "
             f"any later command touches it, `pdca publish {iid}` included: each reads it as its "
             f"files now stand, so a later `pdca flow` may skip it as complete, build it from "
@@ -500,11 +548,19 @@ def _stands(pushed: bool) -> str:
             if pushed else "")
 
 
-def _stop_line(key: str, said: Collection[str], root: str) -> str:
-    """The stderr line of a bundle the run stops because its own Do named ``said``."""
+def _stop_line(key: str, said: Collection[str], root: str, recorded: Collection[str]) -> str:
+    """The stderr line of a bundle the run stops because its own Do named ``said``: those of
+    ``recorded`` by the record of a beat on them only, and the directory of the records itself."""
     name, iid = key.rsplit("/", 1)[-1], _id(key)
-    others = sorted(k for k in said if k != _ROOT)
+    others = sorted(k for k in said if k not in (_ROOT, unfinished.RECORD_DIR)
+                    and k not in recorded)
     what = [f"named {', '.join(others)} as changed"] if others else []
+    records = sorted(k for k in said if k in recorded)
+    if records:
+        what.append(f"named the record of a beat on {', '.join(records)} as changed")
+    if unfinished.RECORD_DIR in said:
+        what.append(f"named {os.path.join(root, unfinished.RECORD_DIR)}, the directory in which "
+                    "beats keep their records, as changed")
     if _ROOT in said:
         what.append(f"could not check the bundle root {root} once the builder stopped")
     return (f"flow: {name} is not driven again in this run — its Do, whose builder ran "
@@ -518,20 +574,22 @@ def _stop_line(key: str, said: Collection[str], root: str) -> str:
 # -- the module's face: each answers for the run of the calling context ----------------------
 
 def held(d: object) -> str | None:
-    """Why the current run reaches bundle ``d`` no more — it holds it, or stopped it — or
-    None (no run, or neither). No side effect, never raises: what cannot be answered
-    answers held."""
+    """Why nothing may be read from bundle ``d``: the current run holds it, or stopped it, or
+    its record on disk holds it, in a run or outside one (:data:`UNFINISHED`, #1294); else
+    None. No side effect, never raises: what cannot be answered answers held."""
     run = _RUN.get()
-    return None if run is None else run.cause(d)
+    why = None if run is None else run.cause(d)
+    if why is None and unfinished.found(d) is not None:
+        why = UNFINISHED
+    return why
 
 
 def unheld(paths: Iterable[Path]) -> list[Path]:
-    """``paths`` — what a scan of the bundle root found — without each one the current run
-    holds or stopped; all of them outside a run. No side effect, never raises for a path:
-    one whose hold cannot be answered is left out."""
-    run = _RUN.get()
-    found = list(paths)
-    return found if run is None else [p for p in found if run.cause(p) is None]
+    """``paths`` — what a scan of the bundle root found — without each one that :func:`held`
+    answers for: the current run holds or stopped it, or its record on disk holds it, in a run
+    or outside one (#1297). No side effect, never raises for a path: one whose hold cannot be
+    answered is left out."""
+    return [p for p in paths if held(p) is None]
 
 
 def holding() -> list[str]:
@@ -542,21 +600,25 @@ def holding() -> list[str]:
 
 def scheduled() -> list[Path]:
     """Every bundle on the current run's schedule that it neither holds nor stopped; ``[]``
-    outside a run. No side effect."""
+    outside a run. One that its record on disk holds is among them: the run scheduled it.
+    No side effect."""
     run = _RUN.get()
     if run is None:
         return []
     with run._lock:
         members = run._members()
-    return unheld(members)
+    return [d for d in members if run.cause(d) is None]
 
 
-def scheduled_conflicts(d: Path) -> list[str] | tuple[str, ...] | None:
+def scheduled_conflicts(d: Path, *, unread: bool = False
+                        ) -> list[str] | tuple[str, ...] | None:
     """For a bundle the current run holds or stopped, the ``Conflicts with`` ids it was
     scheduled with (none if it never was; :data:`ANY` when its brief did not read then);
-    None — read its brief — for any other bundle, or outside a run. No side effect."""
+    None — read its brief — for any other bundle, or outside a run. ``unread``: that brief was
+    to be read and cannot be, so these ids are given for a bundle the run does not hold too: one
+    that its record on disk holds (#1297). No side effect."""
     run = _RUN.get()
-    if run is None or run.cause(d) is None:
+    if run is None or not unread and run.cause(d) is None:
         return None
     try:
         edges = run.edges(d)
@@ -612,10 +674,11 @@ def named(d: Path, paths: Iterable[object]) -> None:
             run._stopped.setdefault(d.name, set()).add(_ROOT)
 
 
-def unrestored(d: Path, summary: Path) -> None:
+def unrestored(d: Path, summary: Path, *, on_disk: bool = False) -> None:
     """Hold bundle ``d`` for the rest of the current run, for :data:`UNRESTORED` (#710): its
-    line names ``summary``. Outside a run: nothing, the caller stops on its own. Never raises:
-    a bundle whose key cannot be worked out is held under its own name."""
+    line names ``summary``. ``on_disk``: its record holds it for later commands too (#1296), so
+    the line does not say otherwise. Outside a run: nothing, the caller stops on its own. Never
+    raises: a bundle whose key cannot be worked out is held under its own name."""
     run = _RUN.get()
     if run is None:
         return
@@ -624,6 +687,8 @@ def unrestored(d: Path, summary: Path) -> None:
         key = run._key(d) or key
     with run._lock:
         run._unrestored.setdefault(key, str(summary))
+        if on_disk:
+            run._on_disk.add(key)
     run.begin()
 
 

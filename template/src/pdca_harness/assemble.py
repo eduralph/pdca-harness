@@ -18,6 +18,7 @@ from typing import NamedTuple
 from . import brief, doctor, signoff, size_signal, state
 from .config import Config
 from .gates import PENDING, canonical_elements, pending_item
+from .leaf_confine import _quoted
 
 # The two kinds of §6 item (issue #264).
 #   IMPL  — an implementation defect the BUILDER can fix by iterating Do.
@@ -277,9 +278,9 @@ def leaf_status(artifact_text: str) -> str:
 def _one_line(value: str) -> str:
     """A brief value flattened to one line, for a context that cannot hold a newline.
 
-    Only the SUMMARY title uses this: it is a Markdown `#` heading, so the two-space
+    The SUMMARY title uses this: it is a Markdown `#` heading, so the two-space
     continuation indent :func:`_item` applies would render as literal text rather than a
-    wrapped list item (#336).
+    wrapped list item (#336). So does a §6 row that quotes what an operator wrote (#982).
     """
     return " ".join(value.split())
 
@@ -459,6 +460,41 @@ def reviewer_vendor_item(d: Path, cfg: Config) -> str:
             "re-run Check with a reviewer of another family")
 
 
+def unconfined_items(d: Path) -> list[str]:
+    """One §6 row for each Check leaf the harness spawned without confining it (#982).
+
+    Told from what ``leaves._Unconfined`` recorded as each was spawned, never from the
+    configuration, which may have changed since. A leaf that is only on record as about to start
+    may have run, and its row says no more than that. A record's name says which leaf it is of,
+    so one that cannot be read still gets that leaf a row."""
+    rows = []
+    for record in state.unconfined_records(d):
+        name = record.name.removeprefix(state.UNCONFINED_PREFIX).removesuffix(".json")
+        leaf = ("Check's reviewer" if name == "review" else
+                f"Check's advisory {_quoted(name.removeprefix('advisory-'))}")
+        try:
+            runs = state.unconfined_runs(record)
+        except (OSError, ValueError) as exc:
+            rows.append(f"{leaf}: its confinement is not known, as its record "
+                        f"{_quoted(record.name)} cannot be read "
+                        f"({getattr(exc, 'strerror', None) or exc}) — treat it as a leaf the "
+                        "harness did not confine: check what it could reach on the machine it ran "
+                        "on, then tick this")
+            continue
+        for run in runs:
+            which = f", number {run['nth']} with this id and family" if run["nth"] > 1 else ""
+            ran = "ran unconfined" if run["started"] else (
+                "may have run unconfined (Check recorded that it was about to start this leaf, "
+                "not whether it did)")
+            rows.append(f"{leaf} (family {_quoted(run['family'])}{which}) {ran}: the harness "
+                        "cannot vouch for any sandbox between your credentials and the code such "
+                        "a leaf re-runs; accepted by [leaves.sandbox] posture_reason "
+                        f"{_quoted(run['posture_reason'])} — confirm that this holds for this "
+                        "patch, then tick this; to have the leaf confined, run it as a claude or "
+                        "codex leaf (docs 05, the leaf sandbox)")
+    return [_one_line(row) for row in rows]
+
+
 def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     """Every §6 item for this bundle, tagged IMPL / HUMAN, in the order §6 renders them.
 
@@ -497,6 +533,8 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
     vendor = reviewer_vendor_item(d, cfg)
     if vendor:
         items.append(NeedsHumanItem(vendor, HUMAN, no_verdict=True))
+    # Nor is a leaf that ran unconfined (#982), and for the same reasons this is no verdict.
+    items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in unconfined_items(d)]
     # A gate that COULD NOT RUN is not builder-fixable — a rebuild cannot supply the missing
     # mechanic — so it is HUMAN regardless of its (gate-kind) element: it never causes an
     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check

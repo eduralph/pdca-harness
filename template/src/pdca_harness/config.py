@@ -272,10 +272,11 @@ class Config:
     # ([leaves.sandbox] posture_reason, issue #917). `pdca doctor` gives every command-mode
     # Check reviewer, advisory and plan advisory a posture row; one the harness does not confine,
     # or one the two grants above widen, is a REQUIRED failure there until this records why —
-    # then a WARN quoting it, which `--strict` still escalates. One reason for the whole
-    # instance; a leaf the harness will not spawn, or a claude plan advisory under a flow
-    # variable that refuses a Check leaf, stays required whatever it says. Stripped; "" (the
-    # default) ⇒ no reason recorded.
+    # then a WARN quoting it, which `--strict` still escalates. Check goes by it too (#982): a
+    # reviewer or advisory the harness does not confine runs only while this says why, and §6
+    # quotes it. One reason for the whole instance; a claude or codex leaf the harness refuses to
+    # spawn, or a claude plan advisory under a flow variable that refuses a Check leaf, stays
+    # required whatever it says. Stripped; "" (the default) ⇒ no reason recorded.
     leaf_posture_reason: str = ""
     # WHY this instance accepts a Check reviewer of the builder's own vendor family
     # ([leaves.reviewer] same_family_reason, issue #710): until it says so, `pdca doctor` fails
@@ -736,15 +737,17 @@ class Config:
                   "`network_access = true`, unquoted.", file=sys.stderr)
         leaf_network_access = _net is True
         # …and the operator's reason for accepting a weaker leaf sandbox (issue #917). It turns a
-        # REQUIRED `pdca doctor` posture row into a WARN, so it fails CLOSED like the grant above:
-        # only a string with text in it counts (stripped). A non-string, empty or whitespace-only
-        # value is reported and treated as ABSENT, so those rows stay required.
+        # REQUIRED `pdca doctor` posture row into a WARN and lets Check run a leaf the harness
+        # does not confine (#982), so it fails CLOSED like the grant above: only a string with
+        # text in it counts (stripped). A non-string, empty or whitespace-only value is reported
+        # and treated as ABSENT, so those rows stay required and that leaf is not run.
         _reason = leaves.get("sandbox", {}).get("posture_reason")
         leaf_posture_reason = _reason.strip() if isinstance(_reason, str) else ""
         if _reason is not None and not leaf_posture_reason:
             print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
                   f"{_reason!r} — treating it as ABSENT (no reason recorded, so `doctor` keeps "
-                  "every weaker reviewer sandbox posture row required).", file=sys.stderr)
+                  "every weaker reviewer sandbox posture row required, and Check runs no leaf the "
+                  "harness does not confine).", file=sys.stderr)
         # …and the operator's reason for a Check reviewer of the builder's own vendor family
         # (issue #710). It turns a REQUIRED row into a WARN, so it fails CLOSED the same way.
         _sfr = leaves.get("reviewer", {}).get("same_family_reason")

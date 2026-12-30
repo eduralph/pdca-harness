@@ -143,13 +143,14 @@ A base edited after the last read is the same gap as a base tip that moves after
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import integrate, leaves, merged, publish, state
+from . import integrate, leaves, merged, publish, state, unfinished
 from .config import Config
 
 # Patchable indirection so a test can drive the wait loop below with no real wall-clock
@@ -720,6 +721,7 @@ def _remarks_block(d: Path, pr_url: str, wait_secs: int, merge_error: str) -> st
                   "(`gh api graphql`)", file=sys.stderr)
         return ""
     try:
+        unfinished.before_write(d, only=(state.MERGE_REMARKS,))    # nothing was merged (#1297)
         leaves._replace_record(d / state.MERGE_REMARKS, json.dumps({
             "pr_url": pr_url,
             "mergeStateStatus": "BLOCKED",
@@ -729,7 +731,7 @@ def _remarks_block(d: Path, pr_url: str, wait_secs: int, merge_error: str) -> st
             "changes_requested_by": changes,
         }, indent=2) + "\n")
         written = f"The remarks are written to {d / state.MERGE_REMARKS}"
-    except OSError as e:
+    except (OSError, unfinished.Unsettled) as e:
         written = f"The remarks could not be written to {d / state.MERGE_REMARKS} ({e})"
     parts = []
     if threads:
@@ -756,11 +758,13 @@ def _target_base(cfg: Config, d: Path, pr_url: str) -> tuple[str, str]:
     or no usable ``Repo + branch target`` in it, there is no target and the PR is refused. A
     target that is a branch another bundle of this batch published (#411 route 2,
     ``publish._batch_branch_producer``) is refused before this asks the host anything,
-    whatever base the PR is on; so is every target while a ``pdca flow`` run holds a bundle
-    (#1127), whose record it does not read. Otherwise the PR's base is read (``_pr_head``); a
+    whatever base the PR is on; so is every target while a bundle under the bundle root is held
+    (#1127, #1297), whose record it does not read. Otherwise the PR's base is read (``_pr_head``); a
     PR on another base is retargeted (``gh pr edit --base``) and its base read again, and only
     a read that reports ``target`` lets the merge go on. ``_merge_one`` calls this before the
     ready-mark, so a refusal leaves the PR draft or ready, as it found it: nothing to undo."""
+    if line := unfinished.stop_line(d):   # by now: the host was asked since (#1297)
+        return "", line.removesuffix(".")
     if not (d / "brief.md").is_file():
         return "", ("it has no brief.md, so there is no target base to check its PR's base "
                     "against")
@@ -770,7 +774,7 @@ def _target_base(cfg: Config, d: Path, pr_url: str) -> tuple[str, str]:
                     f"{target!r}), so there is no target base to check its PR's base against")
     producer = publish._batch_branch_producer(cfg, d, repo_spec, target)
     if isinstance(producer, publish.HeldProducer):   # a held bundle may be it (#1127)
-        return "", str(producer)
+        return "", producer.removesuffix(".")
     if producer:
         return "", (f"its target base `{target}` is the branch {producer} produced in this "
                     f"batch, not a shared base. {publish.MERGE_BASE_FIX}")
@@ -782,6 +786,8 @@ def _target_base(cfg: Config, d: Path, pr_url: str) -> tuple[str, str]:
     # From here the brief is right and the PR is not, so the way out is on the host.
     fix = (f"Retarget the PR to `{target}` on the host, or check that this `gh` login may "
            "edit it")
+    if line := unfinished.settle(d, only=()):   # the new base is to go into publish.json (#1297)
+        return "", line.removesuffix(".")
     print(f"   PR base `{base}` is not its target base `{target}` — retargeting it")
     print(f"→ gh pr edit {pr_url} --base {target}")
     edit = subprocess.run(["gh", "pr", "edit", pr_url, "--base", target],
@@ -805,8 +811,18 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     post-merge base fetch across bundles that share a checkout. ``mark`` (``merge_wave``
     only, issue #839) records that a merge-mode run opened this PR as a non-final wave.
     ``held`` ("<dependent> is held") is the pre-wave merge of a prerequisite, where the run
-    goes on: each refusal says that and what clears it, in place of its "STOP" (``_next``)."""
-    if state.state(d) != state.COMPLETE:
+    goes on: each refusal says that and what clears it, in place of its "STOP" (``_next``).
+
+    A bundle held by the record of an unfinished beat (:mod:`unfinished`) is refused first, as
+    its files do not show what was accepted (#1297). A record that holds nothing goes only once
+    the PR has merged, so an attempt that ends in any other way leaves it, and it still shows what
+    a row that outlived its driver writes. Each write here to the bundle asks for itself, and leaves
+    the one file it writes out of that record. Before the ready-mark and before the merge the bundle
+    is judged once more."""
+    st = state.state(d)    # before the record is asked, so what it is held by is not missed
+    if unfinished.stopped(d, "merge"):
+        return 1
+    if st != state.COMPLETE:
         return 0  # not accepted — nothing of this bundle's to merge
     patch = d / "patch.diff"
     if not patch.is_file() or not patch.read_text(encoding="utf-8").strip():
@@ -816,9 +832,12 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     # merged since, refused for another reason, or no longer blocked by remarks never leaves
     # a stale file to act on; only `_remarks_block` writes it, for this attempt's own stop.
     # A dry run attempts nothing, so it leaves the file alone.
-    if not dry_run:
+    if not dry_run and os.path.lexists(d / state.MERGE_REMARKS):
+        if not unfinished.may_write(d, "merge", only=(state.MERGE_REMARKS,)):
+            return 1
         (d / state.MERGE_REMARKS).unlink(missing_ok=True)
     rec = publish._publish_record(d)
+    pub = integrate._published_ref(d)    # now too: once marked below, no record covers that file
     pr_url = rec.get("pr_url") if rec else None
     repo_spec = rec.get("repo") if rec else None
     if not pr_url:
@@ -863,6 +882,8 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     # later run read; a PR left unmarked by one is the safe default (its dependents hold
     # until it merges), so it stops nothing.
     if mark and rec.get("merge_eligible") is not True:
+        if not unfinished.may_write(d, "merge", only=("publish.json",)):
+            return 1
         rec["merge_eligible"] = True
         rec[merged.MARKED_PATCH] = merged.patch_hash(d)
         try:
@@ -918,10 +939,22 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     # The host now reports the PR on `target`, so the record must too: `merged.merged_into`
     # compares the record's `base` with a dependent's target, and a record still naming the
     # base the PR was published against (an integration line, say) would hold every
-    # dependent of this PR once it merges, in this run and later ones.
+    # dependent of this PR once it merges, in this run and later ones. Held by now, the bundle
+    # stops this attempt even where the PR was just moved: the next one reads that base from the
+    # host again, and records it (#1297).
     if rec.get("base") != target:
+        if not unfinished.may_write(d, "merge", only=("publish.json",)):
+            return 1
         rec["base"] = target
-        (d / "publish.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        try:
+            leaves._replace_record(d / "publish.json", json.dumps(rec, indent=2) + "\n")
+        except OSError as e:
+            end = _next(held, "STOP: later waves are NOT run, and the PR is left draft or ready, "
+                              "as it was. Fix that, then re-run (the run resumes idempotently).",
+                        "the PR is left draft or ready, as it was; fix that, then re-run")
+            print(f"\n!!! merge: {d.name} ({pr_url}) was NOT merged — its target base `{target}` "
+                  f"could not be written to publish.json ({e}). {end}\n", file=sys.stderr)
+            return 1
 
     # The publisher opens every PR as a draft (STOP discipline), but `gh pr merge` refuses a
     # draft — so in merge mode a non-final wave's PRs must be readied before they can advance
@@ -931,6 +964,8 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     # and keeps its draft for the human's ready-mark. Idempotent: `gh pr ready` on an
     # already-ready PR is a no-op. Fail-closed like the merge itself — if it can't be readied,
     # it can't be merged.
+    if not unfinished.may_act(d, "merge"):   # nothing on the host was readied yet
+        return 1
     print(f"→ gh pr ready {pr_url}")
     ready = subprocess.run(["gh", "pr", "ready", str(pr_url)], capture_output=True, text=True)
     if ready.returncode != 0:
@@ -968,7 +1003,6 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
         # fold reads it. A `"stacked"` record (whose remote may be neither the base remote
         # nor `origin`) never gets here: it was refused above before the head was read
         # (issue #658); `_remotes` keeps its remote for a caller passing such a `pub`.
-        pub = integrate._published_ref(d)
         # Issue #500: every read is held to the target base `_target_base` put the PR on, so
         # a base edited on the host since is refused before anything is updated against it.
         head, tip, behind, why = _base_read(cfg, repo, pub, str(pr_url), target=target)
@@ -1046,6 +1080,10 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
                            "re-run to bring it up to date and verify it again", held)
         cmd += ["--match-head-commit", head]
 
+    # Once more, as the waits above can take long (#1297). The PR is readied by now, so this
+    # returns it to draft like any refusal here.
+    if line := unfinished.settle(d, only=()):
+        return _refuse(d, pr_url, line.removesuffix("."), held, _THAT)
     print(f"→ {' '.join(cmd)}")
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -1067,6 +1105,9 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
               f"that requires up-to-date branches. {end}\n", file=sys.stderr)
         _undo_ready(pr_url)
         return 1
+    # Only now does the record go (#1297). A bundle that is held by then stops no wave: its PR is
+    # merged, and whatever depends on it waits until it is released, as it is not COMPLETE.
+    unfinished.step_done(d, "merge", done="the merge")
     # Refresh the base so the NEXT wave's worktree resets to the merged result.
     if repo_spec and repo_spec not in fetched:
         repo = publish._checkout_path(cfg, repo_spec)

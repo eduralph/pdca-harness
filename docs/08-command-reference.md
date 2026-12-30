@@ -73,12 +73,15 @@ is a single cycle; several ids run as [dependency waves](07-crosscutting.md#wave
 briefing any unbriefed id in one shared Plan session first; no ids plus
 `--from-csv` lets the planner pick the batch from the export. A split parent in
 the set hands its children to the run ([07](07-crosscutting.md#size--split)).
-Re-issuing the same command resumes a run that stopped.
+Re-issuing the same command resumes a run that stopped. If one of the ids reads `HELD`,
+the run drives none of them, says why on one line and exits 1. A held bundle that the run
+only comes across (in a `--from-csv` batch, or as a split's child) is named and left out,
+and the rest goes on ([05](05-check.md#what-commands-do-with-a-held-bundle)).
 
 | Option | What it does |
 |---|---|
 | `--from-csv FROM_CSV` | Tracker export that seeds the interactive Plan of unbriefed ids. |
-| `--from-briefs FROM_BRIEFS` | Initialize any missing bundle from `DIR/<id>.md` before driving. |
+| `--from-briefs FROM_BRIEFS` | Initialize any missing bundle from `DIR/<id>.md` before driving. If the record of an unfinished beat stops any of them, each one in the way is named, no bundle is made, no record is removed, and the command exits 1. |
 | `--rehearse` | Dry run: stub leaves and stub gates in an isolated bundle root (`.rehearse/`), publish dry-run. No model, no `cargo`, no network ([02](02-rehearse-offline.md)). |
 | `--no-publish` | Don't open the draft PR after an accept. |
 | `--no-act` | Skip the Act leaf (Act runs by default once `act_cadence` cycles have frozen). |
@@ -99,7 +102,11 @@ target, checked for each bundle the run accepted and each finished id it names,
 so the same command exits 3 again until that bundle is published
 ([07](07-crosscutting.md#waves-in-execution)). That re-check belongs to
 `pdca flow <ids>`: a `--from-csv` sweep resumes in-flight bundles only and never
-sees a COMPLETE one.
+sees a COMPLETE one. A run that had to stop at a bundle for the record of an
+unfinished beat exits 1, whatever state that bundle reads. So does a run at whose
+end one of its bundles reads `HELD`: its last lines name that bundle, the record
+and how to release it
+([11](11-troubleshooting.md#a-bundle-stops-where-you-did-not-expect)).
 
 Covered in: [index](README.md#the-whole-cycle-in-one-command), [03](03-plan.md#how-to-use),
 [07](07-crosscutting.md#waves-in-execution).
@@ -119,7 +126,12 @@ rows a `flow` run left `pending` (`rounds = "settled"`), or re-assembles SUMMARY
 after a `pdca gates` run re-ran them, under the bundle's drive claim, and exits
 non-zero while they are unsettled, while a live run holds that claim, or when
 `patch.diff` is no longer the snapshot the rows ran on
-([05](05-check.md#settled-rows)). Covered in: [02](02-rehearse-offline.md).
+([05](05-check.md#settled-rows)). A bundle reads `HELD` when a driver died while a builder,
+a sizer or gate rows ran on it, or did not undo what they did, and its files differ from
+before.
+On such a bundle it runs nothing, says on one line which files differ and how to
+release it, and exits 1 ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+Covered in: [02](02-rehearse-offline.md).
 
 ### `pdca init-issue` — seed a bundle from a brief you already wrote
 
@@ -131,7 +143,9 @@ Creates `results/issue_<id>/` and copies the file given by `--from-brief` in as
 its `brief.md`, so the bundle starts `PLANNED`. The flag is required: to start
 from a ticket, use `flow <id>`, which plans. This bypasses the planner leaf and
 its advisory review, so it is for the offline toy brief, for hand-authored
-briefs, and for tests. Covered in: [02](02-rehearse-offline.md), [03](03-plan.md#how-to-use).
+briefs, and for tests. If a bundle stood there before and left the record of an
+unfinished beat, that record is removed first; if it cannot be, no bundle is made and
+the command exits 1. Covered in: [02](02-rehearse-offline.md), [03](03-plan.md#how-to-use).
 
 ### `pdca signoff` — record the human verdict (§9)
 
@@ -154,8 +168,11 @@ Exactly one disposition is required.
 | `--no-publish` | Record the accept and stop at `COMPLETE`. |
 
 **Refusals, all exit 1:** no `SUMMARY.md` yet; `--accept` while any §6
-NEEDS-HUMAN item is unchecked (the C6 guard, which lists the open items); a
-SUMMARY with no §9 section. The other three dispositions are not guarded. On an
+NEEDS-HUMAN item is unchecked (the C6 guard, which lists the open items, and
+names the record of an unfinished beat that has to go before you tick one); a
+SUMMARY with no §9 section; a bundle that reads `HELD`, whatever the disposition
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+Nothing else guards the other three dispositions. On an
 accept that publishes, the exit code is publish's. Covered in:
 [05](05-check.md#signing-off--the-four-dispositions), [05](05-check.md#the-c6-accept-guard).
 
@@ -171,7 +188,16 @@ contribution check against the drafted commit message and PR body, push, open a
 **draft** PR, write `publish.json`. A failing host-CI row or contribution check
 refuses the push. So does a checkout whose git configuration or hooks changed while
 a publisher session was open, and one with a file staged that is not in its work
-tree; the message says what to do ([03](03-plan.md#stop-discipline), 6).
+tree; the message says what to do ([03](03-plan.md#stop-discipline), 6). What is
+committed and sent are the message and the body that passed the contribution check: if
+one of them changes while it runs, it runs once more, and refuses the push if that
+happens again.
+
+A bundle that reads `HELD` is not published, nor its `--dry-run` printed: one line says
+why, and the exit code is 1. It is 1 too if the push is done, but the bundle is held by
+then or `publish.json` could not be written: the line says that it is done and what to do.
+While any bundle is held, merge and none mode also refuse to publish the others
+([05](05-check.md#what-commands-do-with-a-held-bundle)).
 
 | Option | What it does |
 |---|---|
@@ -191,7 +217,9 @@ usage: pdca record [-h] [--dry-run] [issue_ids ...]
 Commits every bundle whose cycle is over — `COMPLETE`, `DISCONTINUED`,
 `RESOLVED` — as one batch commit; with `[records] mode = "pr"` it pushes a
 `records/<date>` branch and opens one draft PR instead. A named id that is not
-terminal is excluded, loudly. Needs the `[records]` table in `pdca.toml`; once
+terminal is excluded, loudly; so is one that reads `HELD`, with the record that holds
+it, and the exit code is what it is without that one
+([05](05-check.md#what-commands-do-with-a-held-bundle)). Needs the `[records]` table in `pdca.toml`; once
 enabled, publish triggers it too. `--dry-run` prints the plan. Covered in:
 [05](05-check.md#publishing-the-accepted-change).
 
@@ -204,7 +232,12 @@ usage: pdca revert [-h] [--dry-run] [--by BY] issue_id
 Reads the bundle's `publish.json`: a **merged** PR gets a draft revert PR that
 reverse-applies the bundle's own `patch.diff` onto the base; an **open** PR is
 withdrawn (`gh pr close --delete-branch`). The revert PR stays a draft for you.
-`--by` is recorded in `revert.json`. Covered in: [05](05-check.md#publishing-the-accepted-change).
+`--by` is recorded in `revert.json`. Nothing is undone for a bundle that reads `HELD`, as
+its `publish.json` and `patch.diff` are no evidence then: one line says why, and the exit
+code is 1 ([05](05-check.md#what-commands-do-with-a-held-bundle)). It is 1 too if the PR was
+closed or the revert PR opened, but the bundle is held by then or `revert.json` could not be
+written: the line says that it is done and what to do. Covered in:
+[05](05-check.md#publishing-the-accepted-change).
 
 ## Look at state
 
@@ -218,7 +251,10 @@ One line per bundle, cheap-first: state, id, and markers — `[N NEEDS-HUMAN]`
 or `[cheap: confirm]` on a bundle awaiting sign-off, `[blocked-by: …]` for an
 unsatisfied `Depends on`, `[oversized]` from the size signal, and for a
 `COMPLETE` bundle `[PR <url>]` (with `↑<base>` when the PR is stacked),
-`[unpublished]`, or `[close: no PR]`. With an id, that bundle only. Exit 0.
+`[unpublished]`, or `[close: no PR]`. A bundle that reads `HELD` shows no marker,
+as none of its files is read: `pdca run <id>` prints which files differ and how to
+release it ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)).
+With an id, that bundle only. Exit 0.
 Covered in: [index](README.md#the-whole-cycle-in-one-command), [05](05-check.md#publishing-the-accepted-change).
 
 ### `pdca queue` — the sign-off burn-down
@@ -239,7 +275,8 @@ usage: pdca waves [-h] [issue_ids ...]
 Prints the dependency-wave plan `flow` would run for the given ids (none: every
 in-flight briefed bundle) without building anything. An unschedulable graph — a
 cycle, an unresolved `Depends on`, a `Merges with` group under merge mode — is
-reported as `unschedulable:` with exit 1. Covered in:
+reported as `unschedulable:` with exit 1. So is an id that reads `HELD`, with the line
+that says why; with no ids, held bundles are left out. Covered in:
 [03](03-plan.md#ordering-and-routing-the-batch), [07](07-crosscutting.md#waves-in-execution).
 
 ### `pdca size` — the a-priori size estimate
@@ -267,7 +304,9 @@ order), materializes the child bundles, rewrites the proposal's sibling labels
 to real ids, writes `split-lineage.json` everywhere, and closes the parent with
 `close-disposition` = `split`. Acceptance is transactional: everything is
 validated before any issue is filed or file written. A bundle already two
-splits deep is refused unless `--force`. Normally the planner runs both from
+splits deep is refused unless `--force`. So is one that reads `HELD`, in both halves
+and with `--force` too: one line says why, no issue is filed, and the exit code is 1
+([05](05-check.md#what-commands-do-with-a-held-bundle)). Normally the planner runs both from
 inside the Plan session. Covered in: [07](07-crosscutting.md#the-split).
 
 ## Gates and checks
@@ -291,7 +330,9 @@ CI step running `--working-tree` goes red on it too. After a Check round that
 deferred a `rounds = "settled"` row, a run on that bundle keeps the round's pin
 and cannot clear a refusal: accept waits for `pdca run <id>` to re-assemble
 SUMMARY from the rows it re-ran, and rows re-run on other bytes leave it refused
-until iterate-do ([05](05-check.md#settled-rows)). Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
+until iterate-do ([05](05-check.md#settled-rows)). On a bundle that reads `HELD` no
+row runs, one line says why, and the exit code is 1
+([05](05-check.md#an-unfinished-gate-run-holds-the-bundle)). Covered in: [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles),
 [05](05-check.md#the-gates-run-automatically).
 
 ### `pdca registry-check` — a manifest line must point at a touched path
@@ -333,7 +374,8 @@ decision stands, and a changed result in either direction is a signal, not a
 verdict. A gating row that was `pass` and is now `fail` is a `regression`; one
 that was already gating when it passed and is now `unverifiable` is
 `lost_verification`, with its own verdict line: the gate can no longer verify
-what the frozen record says passed.
+what the frozen record says passed. On a bundle that reads `HELD` no gate runs, one line
+says why, and the exit code is 1 ([05](05-check.md#what-commands-do-with-a-held-bundle)).
 
 ### `pdca drift` — which published patches no longer apply
 
@@ -356,7 +398,8 @@ Materializes the bundle's patched tree from `patch.diff` and runs the
 project's `[manual_test].cmd` from it, inheriting your terminal, with no
 timeout — you quit the app to return. Advisory: it changes nothing in the
 bundle. Needs `[driver].worktree` on and a configured command; otherwise it
-prints a hint. Covered in: [05](05-check.md#trying-the-build-by-hand--pdca-try-id).
+prints a hint. The patch of a bundle that reads `HELD` is not run: one line says why, and
+the exit code is 1 ([05](05-check.md#what-commands-do-with-a-held-bundle)). Covered in: [05](05-check.md#trying-the-build-by-hand--pdca-try-id).
 
 ## Act
 
@@ -428,6 +471,8 @@ config:
   harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
   naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
   records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)).
+  Until it does, Check does not run a reviewer or advisory that the harness does
+  not confine ([05](05-check.md#a-leaf-the-harness-does-not-confine)).
   For a codex reviewer or advisory it runs `codex sandbox` under the leaf's
   policy, as each spawn does first: one that would be refused then is `MISSING`
   here ([05](05-check.md#the-codex-leafs-own-policy));
@@ -483,7 +528,11 @@ action: a closed issue resolves a notes-only bundle (`RESOLVED`) or
 discontinues one awaiting sign-off; a `COMPLETE` or `DISCONTINUED` bundle whose
 issue is still open gets it commented and closed; a merged PR on an unaccepted
 bundle is reported, never auto-accepted. Dry run by default; `--apply`
-executes. `--repo OWNER/REPO` names the tracker when it is not the configured
+executes. For a bundle that reads `HELD` nothing is planned, written or closed, and its
+line says why. If you named it, the exit code is 1, in a dry run too; with no ids, that
+alone does not change the exit code, nor does a bundle that is held only once `--apply` is
+at work ([05](05-check.md#what-commands-do-with-a-held-bundle)).
+`--repo OWNER/REPO` names the tracker when it is not the configured
 GitHub source; `--by` is the §9 attribution for discontinue records. A missing
 or unauthenticated `gh` aborts before any write. Covered in:
 [07](07-crosscutting.md#housekeeping-sweep--cleanup).

@@ -19,9 +19,17 @@ One contribution is one directory, `results/issue_<id>/`. Its artifacts — `bri
 `publish.json` and the iteration archives — are the whole state (ADR-0003).
 
 Every bundle file has exactly one owner: Plan, Do, the driver, Check or sign-off
-(`state.EVIDENCE_OWNERS`, `state.py:228`). A file counts as evidence only if its owner wrote
-it. **[OPEN]** the owner is enforced around Do and the sizer only; the files themselves carry
-no provenance yet (#854, 0.61).
+(`state.EVIDENCE_OWNERS`, `state.py:257`). A file counts as evidence only if its owner wrote
+it. The driver enforces that around the four processes that can write a bundle and are not the
+driver: the builder, a sizer pass, the gate rows, and the sign-off session for §9. Each has a
+record on disk while its comparison is owed, and a bundle that changed meanwhile is held for every
+command (ADR-0026, #1294 to #1297).
+
+**[OPEN]** The files carry no provenance of their own, so these stay open: a write after the
+driver's last comparison (#1289); a write into another bundle than the one the process was started
+for, unless an unconfined builder made it and the Do lived to see it (#1038); a gate row that
+rewrites or removes the record, as rows run as the driver's own user; and who approved a §6 tick or
+a decision that a session wrote.
 
 ## 8.2 Beats and leaves
 
@@ -224,7 +232,7 @@ reach in any state, so 0.60 narrowed what each leaf can reach and what the drive
 | sizer | May leave only `sizing.json`; anything else is removed and the build refused (#918). |
 | reviewer, advisory (claude) | Always under the seeded policy: sandbox on and fail-closed, the named credential locations and environment tokens denied to sandboxed commands (#935, #936). A command named in `[leaves.sandbox].unsandboxed_commands` runs outside it; `pdca doctor` flags that. |
 | reviewer, advisory (codex) | Codex's own sandbox, under a permission profile the harness puts on the argv: the same credential locations and tokens denied to its commands, no approval asked for. `codex sandbox` must show before each spawn that the profile holds, or the leaf does not run (#981). `[leaves.sandbox].network_access` opens its network; `pdca doctor` flags that. |
-| reviewer, advisory (gemini) | The vendor's own sandbox. `pdca doctor` fails its "reviewer sandbox posture" row until `posture_reason` records why that is accepted (#917). |
+| reviewer, advisory (gemini, or another family whose argv the harness has no policy for) | None from the harness, so it is not run until `[leaves.sandbox].posture_reason` records why that is accepted (#982); `pdca doctor` fails its "reviewer sandbox posture" row until then (#917). An accepted one is recorded in the bundle before it is spawned, and §6 says from that record that it ran unconfined. |
 | publisher | The forge and git variables the driver knows of are removed and their config lookups redirected; a copy of the target with no remote (#931, #932). Not sandboxed: it keeps its model login, other credentials under other names, and the home directory, and it can reach the real checkout by its path. Publish therefore refuses a checkout whose git configuration or hooks changed while a publisher session was open (#933). The driver's other git in that checkout does not check this. |
 
 What a leaf writes into an artifact is bounded by a written rule only: "No private
@@ -236,9 +244,13 @@ The sign-off session can edit §9, but what it leaves there is never believed: t
 §9 back once the session ends, and only `signoff.record`, after C6, records an outcome
 (ADR-0025, #710).
 
+A driver killed outright during the session cannot put §9 back. The record it wrote before the
+session then holds the bundle for every later command, if §9 changed (ADR-0026, #1296).
+
 **[OPEN]** known gaps: the interactive leaves have no OS sandbox (#551); a gemini, antigravity
-or custom-family Check leaf is not confined by the harness (#982); bundle files carry no
-provenance, and a driver killed outright during a sign-off session cannot put §9 back (#854).
-All but #551 are on 0.61; proposal 0006 (draft) gives each agent its own least-privilege
+or custom-family Check leaf an operator accepts runs without harness confinement, and §6 says so
+from a bundle file such a leaf could write to as well (#982); bundle files carry no provenance,
+with what that leaves open in [§8.1](#81-the-bundle) (#1289).
+Proposal 0006 (draft) gives each agent its own least-privilege
 identity. A codex Check leaf is not given the read denies the operator wrote into their own
 codex or Claude Code configuration (docs 05).

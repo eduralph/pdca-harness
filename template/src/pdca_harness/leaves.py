@@ -72,6 +72,7 @@ from . import lane
 from . import progress
 from . import sources
 from . import state
+from . import unfinished
 from . import worktree
 from .config import Config, LeafConfig, check_leaf_concurrency_value, memory_max_value
 # Do's input safety (the bundle hold, copy-in, the bundle audit and planted-file scrub, and
@@ -84,21 +85,23 @@ from .do_safety import (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, DO_OUTPUT_ENV, DO_OUT
                         DoRefused, _Audit, _COMMONDIR, _CONFIG_HEADER, _CONFIG_KEY, _CONFIG_PLAIN,
                         _CONFIG_READ_MAX, _CONFIG_TRUE, _COPY_IN_PREFIX, _CopiedIn, _GIT_LINKED,
                         _GIT_LINK_FILES, _GIT_MOVED, _GitLinks, _HOLD_FILE_MAX, _HOLD_TOTAL_MAX,
-                        _HeldNode, _Hold, _LINK_READ_MAX, _PAST_PLAN, _PUT_BACK_PREFIX,
+                        _HeldNode, _Hold, _LINK_READ_MAX, _OpenDir, _PAST_PLAN, _PUT_BACK_PREFIX,
                         _REMOVING_PREFIX, _SANDBOX_FAMILIES, _SPARSE_KEYS, _Seed, _WRAPPER_WRITES,
                         _after_builder_line, _audit_bundle, _audit_known, _audit_or_known,
                         _audited, _backlink, _bring_in, _builder_left, _bundle_listing,
                         _clean_after_builder, _commondir_ok, _config_lines, _content, _copy_in,
                         _copy_in_left_unsafe, _delete_aside, _dest_refusal, _dir_id,
-                        _do_owned_names, _entry_nodes, _fenced, _fingerprint, _git_hold_before_do,
-                        _git_links, _git_redirects, _git_symlinks, _gitdir_change, _give_mode,
-                        _in_place_target, _inert, _inside, _is_link, _is_snapshot, _lane_expected,
-                        _lane_git, _left_to_do, _link_state, _lmode, _lstat_id, _make_parents,
-                        _mine, _moved, _moves_work_tree, _name_moved, _new_copy, _new_output_dir,
-                        _not_git_line, _odd_past_plan, _output_base, _output_entries, _plain,
-                        _plantable, _planted_line, _put_back, _put_back_entry, _put_back_file,
-                        _put_back_said, _put_back_tree, _read_entries, _read_held, _read_max,
-                        _refuse, _refuse_unreadable, _same, _scan_git, _scrub_planted, _settings,
+                        _do_owned_names, _entry_nodes, _entry_symlinks, _fenced, _fingerprint,
+                        _git_hold_before_do, _git_links, _git_redirects, _git_symlinks,
+                        _gitdir_change, _give_mode, _in_place_target, _inert, _inside, _is_link,
+                        _is_snapshot, _lane_expected, _lane_git, _left_to_do, _link_state, _lmode,
+                        _lstat_id, _make_parents, _mine, _moved, _moves_work_tree, _name_moved,
+                        _new_copy, _new_output_dir, _not_git_line, _odd_past_plan, _open_dir,
+                        _open_window,
+                        _output_base, _output_entries, _plain, _plantable, _planted_line,
+                        _put_back, _put_back_entry, _put_back_file, _put_back_in, _put_back_said,
+                        _put_back_tree, _read_entries, _read_held, _read_max, _refuse,
+                        _refuse_unreadable, _same, _scan_git, _scrub_planted, _settings,
                         _static_common, _steps, _swap_in, _take_hold, _undo_copy_in, _unlistable,
                         _unreadable, _walk, _worktree_entries)
 # The reviewer/advisory/plan-advisory leaves' confinement is a module of its own (#1196).
@@ -112,7 +115,8 @@ from .leaf_confine import (_CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS
                            _CREDENTIAL_ENV_PATHS, _CREDENTIAL_HOME_PATHS, _CodexPolicy,
                            _Confinement,
                            _DENIED_ENV_VARS, _KUBECONFIG_VAR, _Kept, _LEAF_VALUE_KEYS,
-                           _LeafNotSpawned, _NAME_UNSAFE, _NOT_CLAUDE_FAMILIES, _PATH_GLOB,
+                           _LeafNotSpawned, _LeafUnaccepted, _NAME_UNSAFE,
+                           _NOT_CLAUDE_FAMILIES, _PATH_GLOB,
                            _PROC_READ_DENY, _REFUSED_ENV, _SEEDED_NETWORK_KEYS,
                            _allow_spellings, _as_named, _at_or_under, _carry_operator_denies,
                            _check_leaf_confinement, _claude_config_dirs, _claude_config_entries,
@@ -123,7 +127,8 @@ from .leaf_confine import (_CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS
                            _entry_read_rules, _harness_read_denies, _holds, _linked_out,
                            _meets, _missing_value,
                            _names_claude_code, _not_allowed, _note_ignored_overrides,
-                           _operator_denies, _physical_twin, _quoted, _reaches, _read_rule,
+                           _operator_denies, _physical_twin, _posture_reason, _quoted,
+                           _reaches, _read_rule,
                            _read_rules_around, _resolves, _rule_name, _rule_path, _sandbox_argv,
                            _seed_plan_sandbox_settings, _seed_sandbox_agents,
                            _seed_sandbox_gate_logs, _seed_sandbox_settings,
@@ -930,7 +935,8 @@ def _invoke(
     command that could not be started (not installed, not executable, a script whose ``#!``
     interpreter is not there, or whose ``#!/usr/bin/env`` line names a command the run's
     ``PATH`` lacks: :func:`_env_shebang_missing`), which raises as the spawn would (#1052).
-    Do's builder uses it to tell a launch that never happened from one whose builder ran.
+    Do's builder uses it to tell a launch that never happened from one whose builder ran, and so
+    does a Check leaf that runs unconfined (:class:`_Unconfined`, #982).
     Under a memory bound the process spawned is the wrapper, which starts whether the leaf's
     command can be executed or not, so with ``on_spawn`` given the wrapper runs that command
     through a probe that says whether its exec succeeded (:func:`_exec_watched`). A wrapper
@@ -940,7 +946,8 @@ def _invoke(
 
     ``preflight``, when given, is called right before the spawn, on every attempt, with the cwd
     and the environment the leaf is about to get (None: this process's). It raises to refuse the
-    spawn: a codex Check leaf's shows there that codex puts its policy in force (#981).
+    spawn: a codex Check leaf's shows there that codex puts its policy in force (#981), and that
+    of one the harness does not confine puts on record that it is about to run (#982).
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     prompt_prefix = _role_injection(cfg, leaf, profile)[1]
@@ -1421,9 +1428,14 @@ class _LeafHarvest:
         by hand. Returns whether it filed the live attempt's artifact — False means the
         placeholder is what the bundle holds."""
         self._error_log = error_log
+        account = kw.get("preflight")
+        if isinstance(account, _Unconfined):   # also told of the start, and of the end (#982)
+            kw["on_spawn"] = account.started
         err = _invoke_leaf_resilient(leaf, workdir, prompt, error_log=error_log,
                                      harvest=self, **kw)
-        if isinstance(err, _LeafNotSpawned):   # refused by its preflight (#981)
+        if isinstance(account, _Unconfined):
+            account.over(err)
+        if isinstance(err, _LeafNotSpawned):   # refused by its preflight (#981, #982)
             self._unavailable(_not_spawned_reason(err), _FAIL_STARTUP)
             return False
         if err is not None:
@@ -1778,7 +1790,8 @@ def _known_targets(cfg: Config) -> list[Path]:
             continue
         if p.is_dir() and p not in out:
             out.append(p)
-    for b in hold.unheld(sorted(cfg.bundle_root.glob("issue_*"))   # not a held one, #1127
+    # Not by a held one's brief, whatever holds it (#1127, #1297).
+    for b in hold.unheld(sorted(cfg.bundle_root.glob("issue_*"))
                          + sorted(cfg.bundle_root.glob("completed/issue_*"))):
         p = _primary_checkout(b, cfg)
         if p is not None and p not in out:
@@ -1860,6 +1873,8 @@ def ensure_notes(cfg: Config, d: Path) -> None:
 # Leaf 0 — Plan (planner, interactive): human feeds documents → writes brief.md.
 # ----------------------------------------------------------------------------
 def do_plan(d: Path, cfg: Config, csv: str | None = None) -> None:
+    if not unfinished.may_write(d, "leaves"):   # nor make the bundle (#1294)
+        return
     d.mkdir(parents=True, exist_ok=True)
     sources.seed(cfg, d)  # seed notes.json + sources/ from the configured providers (#65/#102)
     # The seed above can be what FIRST writes notes.json — including a tracker item
@@ -2657,8 +2672,11 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
     :class:`DoRefused`, whether it exited 0 or failed: the advisory contract covers the
     sizer's own failure, not that. So does a previous verdict that cannot be removed before
     launch, or a bundle that cannot be listed, written to or read then: neither the sizer
-    nor the builder is started.
+    nor the builder is started. The record an unfinished beat left stays until this pass's own
+    takes its place (#1295, :func:`_sizer_hold`), with the verdict left out of it; when that
+    cannot be done, ``unfinished.Unsettled`` stops both as well.
     """
+    unfinished.before_write(d, only=(SIZING_FILE,))
     try:
         (d / SIZING_FILE).unlink(missing_ok=True)
     except OSError as exc:  # left in place, it could be read as this pass's own verdict
@@ -2709,6 +2727,7 @@ class _SizerLaunch(NamedTuple):
     before: dict[str, tuple]  # each audited entry, there or not, with its `_fingerprint`
     owned: list[str]          # Do's paths (`_do_owned_names`), read before launch
     hold: _Hold               # the launch bytes of what can be put back
+    window: unfinished.Window  # on disk: this comparison is owed (#1295)
 
 
 def _sizer_audited(name: str) -> bool:
@@ -2737,7 +2756,8 @@ def _sizer_hold(d: Path, label: str) -> _SizerLaunch:
     path). Raises :class:`DoRefused` — neither this pass nor the builder started — when the
     bundle cannot be listed or written to, or an entry in it read, Do's own paths included:
     a change the sizer made there could not be seen, as an entry that reads "?" before the
-    pass and after it compares equal (:func:`_fingerprint`)."""
+    pass and after it compares equal (:func:`_fingerprint`). Last of all ``before`` goes on disk
+    (#1295, :func:`_open_window`); where it cannot, neither is started."""
     try:
         owned = _do_owned_names(d)
         before = {n: _fingerprint(d / n) for n in os.listdir(d) if _sizer_audited(n)}
@@ -2751,7 +2771,12 @@ def _sizer_hold(d: Path, label: str) -> _SizerLaunch:
     before |= {n: _fingerprint(d / n) for n in owned if _mine(n) and n not in before}
     # Every entry, Do's own paths too: unlike the builder's hold, `[]` leaves none to Do.
     _refuse_unreadable(d, _unreadable(before, []), label)
-    return _SizerLaunch(before, owned, _take_hold(d, before, owned, who=label))
+    held = _take_hold(d, before, owned, who=label)
+    try:
+        return _SizerLaunch(before, owned, held,
+                            _open_window(d, unfinished.SIZER, before, owned))
+    except unfinished.Unrecorded as exc:
+        raise _refuse(d, f"neither the {label} nor the builder was started: {exc}.") from exc
 
 
 def _absent(fp: tuple) -> bool:
@@ -2969,7 +2994,11 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
     it could not be opened, that bundle, and what could not be taken out, put back or looked
     up, are named with the state the bundle reads, not to be trusted; so is a verdict that
     could not be shown gone. An interrupt that landed inside a put-back goes on once the
-    line is out (:meth:`_Hold.raise_stopped`)."""
+    line is out (:meth:`_Hold.raise_stopped`).
+
+    The record of this pass goes once that clean-up is over, however it ends and while the bundle
+    is still open to the driver, if it then reads as it did at launch; else it holds the bundle
+    from here on (#1295, :meth:`unfinished.Window.close`)."""
     before, hold = launch.before, launch.hold
     # Read before anything opens it, so it is still named: the driver could list the bundle
     # and write to it at launch (`_sizer_hold`).
@@ -2981,9 +3010,12 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
         unlisted = err
     shut = sealed or unlisted is not None
     with _opened_to_owner(d) if shut else contextlib.nullcontext() as was:
-        audit = _sizer_audit(d, before, launch.owned)
-        removed, stuck = _scrub_planted(d, audit.planted)
-        hold.settle(d, before, audit.changed)
+        try:
+            audit = _sizer_audit(d, before, launch.owned)
+            removed, stuck = _scrub_planted(d, audit.planted)
+            hold.settle(d, before, audit.changed)
+        finally:
+            stays = launch.window.close()
         verdict_there = _there(d / SIZING_FILE)
         blind = verdict_there is None
         # A verdict is a regular file of its own that the driver can read: anything else
@@ -2993,6 +3025,10 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
         if not (shut or audit.unlisted is not None or odd or blind or removed or stuck
                 or audit.went or audit.unseen or hold.restored or hold.lost):
             hold.raise_stopped()
+            if stays:   # nothing goes on over a record that stays, its verdict included
+                raise _refuse(d, f"after the {label} ran in the bundle, the driver found nothing "
+                                 "there to take out or put back, but the builder was not "
+                                 f"started.{stays}") from failed
             return
         # A pass that left a finding gives no verdict: it is taken out — from a bundle that
         # pass shut too — and never stamped, so the next beat spawns the sizer again rather
@@ -3079,7 +3115,7 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
     exc = _refuse(d, f"the {label} ran in the bundle{how} and changed more in it than its "
                      f"verdict ({SIZING_FILE}): {'; '.join(said)}. None of it is evidence: "
                      f"{verdict}, the builder was not started, and the bundle reads {now}."
-                     f"{distrust}{rerun}")
+                     f"{distrust}{stays}{rerun}")
     hold.raise_stopped()
     raise exc from failed
 
@@ -3087,6 +3123,7 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
 def _stub_sizer(d: Path) -> dict | None:
     """Offline placeholder: a deterministic `ok` verdict so the suite stays green with no
     model, and so `combine()` is exercised on the stub path exactly as on the real one."""
+    unfinished.before_write(d, only=(SIZING_FILE,))   # as before a real pass (#1294)
     verdict = {"band": "ok", "independent_outcomes": [], "proposed_seams": [],
                "confidence": "low", "stub": True}
     (d / SIZING_FILE).write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
@@ -3156,6 +3193,8 @@ def do_split(d: Path, cfg: Config) -> int:
     if st in (state.COMPLETE, state.DISCONTINUED, state.RESOLVED):
         print(f"split: {d.name} is {st} — refusing to split a frozen bundle",
               file=sys.stderr)
+        return 1
+    if not unfinished.may_write(d, "split"):   # this and the splitter write from here on (#1297)
         return 1
     # Clear any previous proposal FIRST: `_invoke` ignores an interactive leaf's exit code,
     # so a cancelled rerun would otherwise leave the old file in place and report success,
@@ -3328,6 +3367,11 @@ def _record_loop_attempt(d: Path, n: int, builder: LeafConfig, cfg: Config) -> N
         pass
 
 
+#: What a Do itself writes into its bundle on the way to its builder: the logs it clears, or
+#: writes when it fails before then, the rubric snapshot and the attempt ledger.
+_BEFORE_LAUNCH = (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, rubric_mod.SNAPSHOT, "loop-telemetry.json")
+
+
 def do_build(d: Path, cfg: Config) -> None:
     # Route the builder FIRST, then dispatch on the SELECTED backend's mode — a variant /
     # escalation entry may set its own mode, so keying the command-vs-stub decision on
@@ -3351,6 +3395,12 @@ def do_build(d: Path, cfg: Config) -> None:
         # its hooks from running, an instance config that could never be seeded, or a host
         # where its sandbox cannot start (#950's probe) — before the lane lock and any git.
         _builder_sandbox_hold(d, cfg, builder)
+    # Behind those refusals and before this Do's first write (#1294): the record of an unfinished
+    # beat would take what the driver writes for that beat's doing. A builder has a record of its
+    # own (#1295), which takes that one's place right before it is launched. Until then, with a
+    # lane to wait for and a tree to build, what that beat started may still write here, so the
+    # record stays, and only what this Do writes meanwhile is left out of it.
+    unfinished.before_write(d, only=_BEFORE_LAUNCH if builder.mode == "command" else None)
     # Clear a stale tail from a prior attempt before EITHER backend runs — an iterate-do
     # archives it with its attempt, but a rebuild that didn't archive (a resumed run, a
     # backend switched to stub) would otherwise leave a log at the top level that describes
@@ -3369,8 +3419,9 @@ def do_build(d: Path, cfg: Config) -> None:
     # those failures with NO bundle-local trace at all — worse than before, since the stale
     # log was already cleared above — so a post-mortem was back to terminal scrollback for the
     # one failure mode most likely to hit a whole wave (#286 review).
-    # What the command path got to, for the report: `owned`, `staging` (#976); and for the
-    # lane's put-back, `base`, `launch`, `spawned` (#1052).
+    # What the command path got to, for the report: `owned`, `staging` (#976), `window` (#1295);
+    # for the lane's put-back, `base`, `launch`, `spawned` (#1052); and `links`, to be let go of
+    # (#1129).
     run: dict = {}
     try:
         # The lane lock (#296 review) spans ensure + the whole builder invocation, so an
@@ -3396,7 +3447,7 @@ def do_build(d: Path, cfg: Config) -> None:
             pass  # never let error-capture mask the real failure
         with contextlib.suppress(Exception):  # …nor may the report of what it left
             _report_failed_do(d, run.get("staging"), run.get("owned", ()),
-                              refused=isinstance(exc, DoRefused))
+                              refused=isinstance(exc, DoRefused), window=run.get("window"))
         raise
 
 
@@ -3505,8 +3556,8 @@ def _drop_output_dir(cfg: Config, out: Path, *, only_if_empty: bool = False,
         _output_base(cfg).rmdir()  # only succeeds when empty
 
 
-def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
-                      refused: bool = False) -> None:
+def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *, refused: bool = False,
+                      window: unfinished.Window | None = None) -> None:
     """What a failed Do left, and what a plain re-run would do next (#537). Since #976 a
     failed Do copies nothing in: the builder's work stays in its output directory, kept
     when it holds anything, and named with the names read before launch (``owned``).
@@ -3516,6 +3567,10 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
     (:func:`state.state`), never inferred from which files are present: a bundle left
     holding patch.diff reads BUILT (state.py:347-364), and ``driver.advance`` then runs
     Check on it, not Do (driver.py:76). Reporting only — nothing here deletes anything.
+
+    ``window``: this Do's record on disk. Where the driver found nothing wrong, and only that
+    file could not be removed, no re-run gets anywhere until it is gone (#1295): the advice
+    begins with it, and goes by the bundle's files for the rest.
     """
     issue = d.name.removeprefix("issue_")
     # A refusal's line says what is in the bundle (a copy-in it could not take out again,
@@ -3534,10 +3589,21 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
         held = state.later_beat_evidence(d)
     except OSError:
         held = []
-    if now == state.HELD:   # read off no file: the `pdca flow` run driving it stopped it
+    stuck = window.stuck if window is not None else ""
+    if stuck and hold.held(d) == hold.UNFINISHED:   # that file cannot even be read
+        now = state._state(d)
+    kept = None if stuck else unfinished.found(d)
+    if kept is not None:   # by its record (#1295), which outlives a run that stopped it too
+        advice = (f"a plain re-run (`pdca run {issue}`) alone does not help, as the bundle is "
+                  "held for every later command. "
+                  f"{unfinished.ways_out(kept, named='in the lines above')}.")
+    elif now == state.HELD:   # read off no file: the `pdca flow` run driving it stopped it
         advice = ("the `pdca flow` run driving it reads it no further (#1127); its `flow:` "
                   "line says why, and what to check by hand before a plain re-run (`pdca "
                   f"run {issue}`).")
+    elif now == state.BUILT and stuck:
+        advice = (f"the bundle reads {now}, so a plain re-run (`pdca run {issue}`) runs CHECK "
+                  "on its patch.diff, not Do.")
     elif now == state.BUILT:
         advice = (f"the bundle now reads {now}, so a plain re-run (`pdca run {issue}`) runs "
                   "CHECK on that unfinished patch.diff, not Do. To rebuild instead, move "
@@ -3555,6 +3621,10 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
     else:  # Do ran at PLANNED and copied nothing in: only what the builder did explains it
         advice = (f"the bundle reads {now} only because of what the builder did; do NOT "
                   "trust that state — put right by hand the files named above.")
+    if stuck:
+        advice = (f"first delete {stuck} by hand: the driver found nothing wrong in the bundle, "
+                  "but until then every later command stops at it, a plain re-run too. After "
+                  f"that: {advice}")
     print(f"leaves: {d.name} — next: {advice}", file=sys.stderr)
 
 
@@ -4932,7 +5002,8 @@ _SIBLINGS_SERIAL = ("A run that writes another bundle while an unconfined builde
                     "sign-off in another shell, another lane of a flow) refuses that Do the "
                     f"same way: {_SERIALLY}.")
 #: Added to the identity of a directory under the bundle root that is closed to this user
-#: (:func:`_closed`): it is compared by that identity alone, as nothing under it is read.
+#: (:func:`_closed`), or is the ``blind`` one of :func:`_sibling_walk`: it is compared by that
+#: identity alone, as nothing under it is read.
 _CLOSED = "closed"
 #: What a symbolic link under the bundle root leads to when nothing stands there
 #: (:func:`_led_to`).
@@ -4949,6 +5020,7 @@ class _Siblings(NamedTuple):
     own: str                 # this Do's bundle, by its path under root
     chain: dict[Path, tuple]  # each step of the way to root (:func:`_dir_id`, #1089)
     ids: dict[str, tuple]    # each entry under root but own (:func:`_sibling_walk`)
+    beat: set[str]           # the files there of this Do's own record (`unfinished`, #1295)
 
 
 class _Unwalked(Exception):
@@ -5031,7 +5103,8 @@ def _leads_to_dir(got: tuple) -> bool:
     return stat.S_ISLNK(got[2]) and isinstance(got[-1], tuple) and stat.S_ISDIR(got[-1][2])
 
 
-def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
+def _sibling_walk(root: Path, own: str | None, *,
+                  blind: str | None = None) -> dict[str, tuple] | None:
     """Every entry under ``root`` but ``own`` and what lies under it, by its ``/``-joined path
     under ``root``, with its identity (:func:`_lstat_id`, ``ctime`` included): read by
     ``lstat``, no link followed, no content read, no depth that stops it. A symbolic link also
@@ -5056,7 +5129,9 @@ def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
     what it read stands still, raises :class:`_Unwalked`, never read as "not there" nor as "as
     before": ``root`` itself that cannot be read or listed, a directory that can be searched
     but not listed (what is in it can be changed by name, unseen), a listing that stops
-    part-way, an entry that cannot be read, a link that leads where nothing can be read."""
+    part-way, an entry that cannot be read, a link that leads where nothing can be read. Only
+    directory ``blind``, where that may not be listed, is recorded as a closed one is, and the
+    walk goes on: its caller takes nothing in it for unchanged then."""
     def read(p: Path, rel: str) -> tuple:  # the root followed as configured, nothing else
         if rel:
             return _lstat_id(p, ctime=True, strict=True)
@@ -5112,11 +5187,13 @@ def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
                     names = [e.name for e in listing]
             except OSError as exc:
                 held(here, rel, pre)
-                raise _Unwalked(here, (
-                    f"can be searched but not listed ({exc}): what is in it can be changed by "
-                    "its name unseen, so make it listable (`chmod u+r`)" if rel else
-                    f"could not be listed ({exc})") if isinstance(exc, PermissionError) else
-                    f"could not be listed whole ({exc})") from exc
+                closed = rel == blind and isinstance(exc, PermissionError)
+                if not closed:
+                    raise _Unwalked(here, (
+                        f"can be searched but not listed ({exc}): what is in it can be changed by "
+                        "its name unseen, so make it listable (`chmod u+r`)" if rel else
+                        f"could not be listed ({exc})") if isinstance(exc, PermissionError) else
+                        f"could not be listed whole ({exc})") from exc
         dirs: list[tuple[str, tuple]] = []
         for name in names:
             sub = f"{rel}/{name}" if rel else name
@@ -5242,7 +5319,7 @@ def _sibling_take(root: Path, d: Path) -> _Siblings:
             raise _Unwalked(step, f"could not be read{err}, on the way to it")
         raise _Raced(step, "moved while what stands under the bundle root was read, on the "
                            "way to it")
-    return _Siblings(root, own, chain, ids)
+    return _Siblings(root, own, chain, ids, unfinished.own_entries(d))
 
 
 def _bundle_under(rel: str) -> str:
@@ -5259,6 +5336,9 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
     own, printed here as it is found, whatever the builder's exit, and its path returned. A
     directory made or changed with entries in it that differ is named through those entries
     (``completed/`` made to hold a new archive is that archive's line, not one of its own).
+
+    The records of unfinished beats lie there too (:mod:`unfinished`); what differs among them is
+    no bundle's own change, and is named as what it is (:func:`_records_changed`, #1295).
 
     The walk is held to the tree recorded at launch: each step of the way to the root must
     stand as it did then (1089's rule, :func:`_dir_id`) before the walk and again once it is
@@ -5278,7 +5358,7 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
         if (step := moved()) is not None:
             why = (f"{json.dumps(str(step))}, on the way to it, no longer stands as it did when "
                    "the builder launched")
-        elif (now := _sibling_walk(root, rec.own)) is None:
+        elif (now := _sibling_walk(root, rec.own, blind=unfinished.RECORD_DIR)) is None:
             why = "it stood there at launch and does not now"
         elif (step := moved()) is not None:
             why = f"{json.dumps(str(step))}, on the way to it, moved while it was walked"
@@ -5300,6 +5380,7 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
     def is_dir(ident: tuple) -> bool:
         return stat.S_ISDIR(ident[2])
 
+    records = _records_changed(d, rec, now, found)
     parents = {rel.rpartition("/")[0] for rel in found}
     groups: dict[str, list[str]] = {}
     for rel in sorted(found):
@@ -5328,15 +5409,112 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
                   f"Do's bundle, {status}{listed}. Its state must not be trusted: check it by "
                   "hand, as nothing was undone or written there. "
                   f"{_SIBLINGS_SERIAL}", file=sys.stderr, flush=True)
-    return [root / key for key in groups]
+    return [*(root / key for key in groups), *records]
+
+
+def _records_changed(d: Path, rec: _Siblings, now: dict[str, tuple],
+                     found: dict[str, str]) -> list[Path]:
+    """:func:`_siblings_changed`, for the directory in which unfinished beats leave their records
+    (:data:`unfinished.RECORD_DIR`, #1295). ``found`` says how each entry under the bundle root
+    differs from launch in ``now``: what lies there is taken out of it, named, and returned.
+
+    This Do's own record, which the driver writes after the root was recorded, is no change.
+    Any other is, as one that is gone would hide that its bundle is held: it is named as the
+    record it is, on a line for each bundle, not as a change to that bundle, and one path of it
+    is returned. A lock file counts with the record beside it, and one that was made shows that
+    a record came and went.
+
+    Whatever else differs there, the directory itself with it, says nothing of any bundle: a
+    lock that a beat long over left, a file no beat makes, another mode. It gets one line, with
+    the way out, and the directory's own path is returned. Its times alone, which change as
+    this Do's own record is written, are no change."""
+    root, was, at = rec.root, rec.ids, unfinished.RECORD_DIR
+    for rel in rec.beat:
+        found.pop(rel, None)
+    there = {rel: found.pop(rel) for rel in sorted(found) if rel.split("/", 1)[0] == at}
+    then, here = was.get(at), now.get(at)
+    seen = here is not None and stat.S_ISDIR(here[2]) and here[-1] != _CLOSED
+    itself = there.pop(at, None) is not None and not (
+        seen and (then is None or then[:3] == here[:3]))
+    beats: dict[str | None, list[str]] = {}
+    rest: list[str] = []
+    for rel, how in there.items():
+        name, record = rel[len(at) + 1:], f"{rel.rpartition('.')[0]}.json"
+        if unfinished.of_a_beat(name) and (how == "made" or record in was or record in now):
+            beats.setdefault(unfinished.whose(name), []).append(rel)
+        else:
+            rest.append(rel)
+    # Not there, though it may only be out of sight: the walk looks at nothing past a link, nor in
+    # a directory that is closed or cannot be listed.
+    said_as = {"made": "was made", "changed": "changed",
+               "gone": "is gone" if seen or here is None else "can no longer be seen there"}
+    if itself or rest:
+        said, more = [], ""
+        if itself:
+            modes = [f"{stat.S_IMODE(ident[2]):04o}" for ident in (then, here) if ident]
+            said.append("it is gone" if here is None else
+                        "a symbolic link stands in its place" if stat.S_ISLNK(here[2]) else
+                        "what stands in its place is no directory" if not stat.S_ISDIR(here[2])
+                        else "another directory stands in its place"
+                        if then is not None and then[:2] != here[:2] else
+                        f"its mode {f'was {modes[0]} and ' if then else ''}is {modes[-1]}")
+        if rest and seen:
+            said.append("files there that are no record differ: " + ", ".join(
+                f"{json.dumps(rel[len(at) + 1:])} {said_as[there[rel]]}"
+                for rel in rest[:_SIBLING_PATHS_SHOWN])
+                + (f" and {len(rest) - _SIBLING_PATHS_SHOWN} more"
+                   if len(rest) > _SIBLING_PATHS_SHOWN else ""))
+        if not beats:
+            more = (" No other bundle's record there differs from launch." if seen else
+                    " No other bundle had a record there at launch.")
+        if here is not None and not seen and not stat.S_ISLNK(here[2]):
+            more += f" Every bundle reads {state.HELD} until the driver can look into it."
+        way_out = unfinished.ways_out(unfinished.Held(root / at, [], ""))
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — since the bundle root was recorded, just before this "
+                  f"unconfined builder launched, {json.dumps(str(root / at))}, the directory in "
+                  f"which beats keep their records, itself changed: {'; '.join(said)}.{more} "
+                  f"{way_out}, then re-run.", file=sys.stderr, flush=True)
+    for of, rels in beats.items():
+        how = "; ".join(f"{json.dumps(str(root / rel))} {said_as[there[rel]]}" for rel in rels)
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — since the bundle root was recorded, just before this "
+                  "unconfined builder launched, the record of a beat on "
+                  f"{of or 'another bundle, which its name does not tell,'} changed: {how}. That "
+                  "is not that bundle itself, but it says whether what is in it may be taken for "
+                  "evidence, so its state must not be trusted: check it by hand, as nothing was "
+                  f"undone or written there. {_SIBLINGS_SERIAL}", file=sys.stderr, flush=True)
+    return [*([root / at] if itself or rest else []),
+            *(root / min(rels, key=lambda rel: not rel.endswith(".json"))
+              for rels in beats.values())]
 
 
 def _siblings_said(strayed: list[Path]) -> str:
-    """What a refusal says of the bundles :func:`_siblings_changed` named (#1038): never the
-    git-redirect wording, as those are separate findings."""
-    return (f"{json.dumps([str(p) for p in strayed])} — outside this Do's bundle, under the "
-            "bundle root — changed since it was recorded just before the builder launched, or "
-            f"could not be checked (named above): their state must not be trusted; {_SERIALLY}")
+    """What a refusal says of the bundles :func:`_siblings_changed` named (#1038), and of the
+    records and their directory (#1295): never the git-redirect wording, as those are separate
+    findings."""
+    where = [p for p in strayed if p.name == unfinished.RECORD_DIR]
+    records = [p for p in strayed if p.parent.name == unfinished.RECORD_DIR]
+    bundles = [p for p in strayed if p not in where and p not in records]
+    said = []
+    if bundles:
+        said.append(f"{json.dumps([str(p) for p in bundles])} — outside this Do's bundle, under "
+                    "the bundle root — changed since it was recorded just before the builder "
+                    "launched, or could not be checked (named above): their state must not be "
+                    "trusted")
+    if records:
+        said.append(f"{json.dumps([str(p) for p in records])} — the record of a beat on another "
+                    "bundle — changed since the bundle root was recorded just before the builder "
+                    "launched, or could not be checked (named above): the state of the bundle it "
+                    "is of must not be trusted")
+    if said:
+        said.append(_SERIALLY)
+    if where:
+        said.append(f"{json.dumps(str(where[0]))} — the directory in which beats keep their "
+                    "records — itself changed since the bundle root was recorded just before the "
+                    "builder launched (named above, with the way out): the driver has to be able "
+                    "to read and write there before a re-run")
+    return "; ".join(said)
 
 
 def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
@@ -5349,7 +5527,7 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
     :func:`_lane_head_kept` — after :func:`_git_redirects`, whatever that found and put
     back, so a branch the builder pointed the lane's HEAD at is taken off however else it
     tampered there. ``settle``: False between two attempts of one Do, when a retry may still
-    be spawned in the lane, so its launch record stays (#1052). Neither goes through a
+    be spawned in the lane, so its launch record stays (#1052). Neither writes or runs git in a
     directory that no longer stands as it did at launch (:func:`_moved`, #1089); a path both
     name is returned once. Then, for a Do whose builder ran unconfined, ``watch``, its launch
     record of the bundle root (:func:`_sibling_record`): the bundles outside this Do's that
@@ -5573,6 +5751,10 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
                 _settle_launch(run["launch"])
             _put_back_branch(d, lane_wt, held, was=run.get("base"))
         raise
+    finally:
+        # The directories the git record holds open for the checks after the builder (#1129).
+        if run.get("links") is not None:
+            run["links"].kept.close()
 
 
 def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, target: Path,
@@ -5580,8 +5762,8 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     """:func:`_do_build_command` from the lane's reset on: isolation, the builder's launch and
     what follows once it stops. ``run`` also receives the ``base`` a reused lane's HEAD was
     detached at (``worktree.ensure``), ``launch``, the lane whose launch this Do recorded
-    (``worktree.record_launch``), and ``spawned``, how many builder processes have started
-    (#1052)."""
+    (``worktree.record_launch``), ``links``, what :func:`_git_links` recorded, and ``spawned``,
+    how many builder processes have started (#1052)."""
     # Isolate Do in a per-cycle worktree off the base (issue #94) so the host's
     # primary checkout is never mutated. None ⇒ no worktree; a real checkout whose base ref
     # won't resolve RAISES (#235).
@@ -5646,7 +5828,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # What tells git where the edited tree's repository is (#1029), recorded after the last
         # git the driver runs before launch; checked once the builder stops. It may refuse, so
         # it comes before the driver's own Do-time writes into the bundle.
-        links = _git_links(d, wt, target)
+        links = run["links"] = _git_links(d, wt, target)
         # Where and how the builder runs (#1054): a claude builder's cwd is seeded here, from
         # what was just recorded, or Do is refused before an attempt is counted.
         launch = _builder_launch(d, cfg, builder, profile, out, edit_root, links, env)
@@ -5662,9 +5844,10 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # else changed while it was read is taken again (`_Raced`). A root that does not
         # stand, this bundle not under it, a link to a directory there, what cannot all be
         # recorded (`_Unwalked`) or a root that changed on every try refuses Do here, before
-        # the attempt is counted; nothing the driver writes from here to the spawn lies there
-        # (the attempt ledger and the rubric snapshot are this bundle's, the lane's launch
-        # record lies beside the lane).
+        # the attempt is counted; nothing the driver writes from here to the spawn lies there but
+        # this Do's own record (`_open_window`), which that check tells from any other (the attempt
+        # ledger and the rubric snapshot are this bundle's, the lane's launch record lies beside
+        # the lane).
         watch = _sibling_record(d, cfg) if launch.unconfined else None
         if launched is not None:
             # The launch, on disk beside the lane before the builder is spawned (#1052): a
@@ -5701,6 +5884,14 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             raise _refuse(d, f"the claude builder's seed no longer reads back as the driver "
                              f"wrote it: {why}; it is never run on a seed the driver could not "
                              "verify, and was not started.")
+        # Last of all, that listing goes on disk too (#1295): a driver killed from here on, before
+        # it has judged what the builder left, leaves a bundle that is held if any of it
+        # changed, never one that reads as what was planted in it. Each way this Do ends closes
+        # it (`_bring_in`, `_after_builder_line`).
+        try:
+            hold.window = run["window"] = _open_window(d, unfinished.DO, before, owned)
+        except unfinished.Unrecorded as exc:
+            raise _refuse(d, f"the builder was not started: {exc}.") from exc
     except BaseException:
         _drop_output_dir(cfg, out)  # nothing was launched: nothing in it is the builder's
         raise
@@ -5819,7 +6010,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
         refused = _refuse(d, line or (
             f"after the builder failed on attempt {halt.attempt - 1}, {why}, so attempt "
-            f"{halt.attempt} was not started and nothing was copied in."))
+            f"{halt.attempt} was not started and nothing was copied in.{hold.judged()}"))
         hold.raise_stopped()
         raise refused from None
     except OSError as unwritable:
@@ -6332,37 +6523,134 @@ def review_never_ran(d: Path) -> bool:
 
 def _not_spawned_reason(exc: _LeafNotSpawned) -> str:
     """Why the harness did not spawn a Check leaf, as its placeholder and error log say it."""
-    return (f"{exc}; so the harness did NOT spawn the leaf: it would have re-run the "
-            "bundle's code outside the sandbox policy that keeps your credentials from it"
+    return (f"{exc}; so the harness did NOT spawn the leaf: {exc.otherwise}"
             ).replace("<!--", "<! --")
 
 
 def _not_spawned_record(reason: str) -> str:
     """The error log's record of a leaf not spawned for ``reason``, before it is settled."""
-    return ("----- not spawned: the harness could not confine the leaf to the sandbox policy "
-            f"it must run under -----\n{state.neutralize_leaf_text(reason)}\n\n")
+    return ("----- not spawned: the harness did not start the leaf -----\n"
+            f"{state.neutralize_leaf_text(reason)}\n\n")
+
+
+#: The records of leaves that ran unconfined which an earlier Check left and this round's fresh
+#: one could not remove (``gates.drop_unconfined_records``, #982), by name, with why. A leaf is
+#: not spawned while its own is among them: §6 would tell this Check's leaf from it. Set by
+#: :func:`run_check_leaves`; each leaf of a concurrent round runs in a copy of its context.
+_STUCK_RECORDS: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
+    "stuck_records", default={})
+
+
+class _Unconfined:
+    """What the bundle says of ONE Check leaf the harness spawns without confining it (#982): its
+    entry in the leaf's record (:func:`state.unconfined_record`), which §6 has its row from
+    (``assemble.unconfined_items``). It never says more than the harness knows, so a launch that
+    was only about to happen is not told as one that did:
+
+    * called as the spawn's ``preflight`` (:func:`_invoke`), it writes the entry before each
+      spawn, ``started`` false. A leaf it cannot write one for is not spawned;
+    * :meth:`started`, the spawn's ``on_spawn``: the leaf's process is there, so ``started`` is
+      true. A driver killed before that leaves it false, and §6 says that the leaf may have run;
+    * :meth:`over`, once its attempts are: a command that could not be started ran nothing, so
+      its entry goes, and §6 says "leaf did not run" alone.
+
+    The record is a list, as ``[[leaves.advisory]]`` tables can share an id, and with it this
+    file: ``family`` and ``nth`` (:func:`_nth_alike`) tell their entries apart, and they never run
+    at once (:func:`_check_width`). Another leaf's entry stays as it is. So does a start of this
+    leaf's that an interrupted run of this Check recorded (#369), until it has started again."""
+
+    def __init__(self, error_log: Path, family: str, nth: int, reason: str) -> None:
+        self._record = state.unconfined_record(error_log)
+        self._mine = {"family": family, "nth": nth, "posture_reason": reason, "started": False}
+        self._found: list[dict] | None = None   # what the record held before the first spawn
+
+    def __call__(self, _cwd: Path, _env: dict[str, str] | None) -> None:
+        try:
+            if self._found is None:
+                self._found = state.unconfined_runs(self._record)
+            self._put(self._runs())
+        except (OSError, ValueError) as exc:
+            raise _LeafNotSpawned(
+                "the harness cannot confine the leaf, and could not record in the bundle's "
+                f"{self._record.name} that it runs unconfined ({exc})",
+                "it would have run with nothing in the bundle to say how") from exc
+
+    def started(self) -> None:
+        self._mine["started"] = True
+        self._update(self._runs())
+
+    def over(self, err: Exception | None) -> None:
+        """The leaf's attempts are over; ``err`` is how the last one failed, None for exit 0."""
+        if self._found is None:
+            return   # it never came to a spawn, or its record could not be read: nothing written
+        if err is None:
+            self._mine["started"] = True   # it ran, even if its runner reported no start
+        if self._mine["started"]:
+            self._update(self._runs())   # once more: the leaf could write this file as it ran
+        elif _failure_class(err) == _FAIL_STARTUP:
+            self._update(self._found)
+
+    def _runs(self) -> list[dict]:
+        """The entries found, with this leaf's own in place of what they said of it."""
+        mine = self._mine
+        return [*(run for run in self._found
+                  if (run["family"], run["nth"]) != (mine["family"], mine["nth"])
+                  or (run["started"] and not mine["started"])), mine]
+
+    def _put(self, runs: list[dict]) -> None:
+        if runs:
+            _replace_record(self._record, json.dumps(runs, indent=2) + "\n")
+        else:
+            self._record.unlink(missing_ok=True)
+
+    def _update(self, runs: list[dict]) -> None:
+        """:meth:`_put` once the leaf may have run, when a write that fails can refuse nothing."""
+        try:
+            self._put(runs)
+        except OSError as exc:
+            print(f"{progress.line_prefix()}leaves: could not update {self._record.name} "
+                  f"({exc}); §6 will go by what it says now", file=sys.stderr)
+
+
+def _nth_alike(cfg: Config, spec: dict, leaf_id: str) -> int:
+    """Which of the ``[[leaves.advisory]]`` tables with this id and ``spec``'s family it is, from
+    1 (:class:`_Unconfined`)."""
+    def family(s: dict) -> str:
+        return str(s.get("family") or "").strip()
+    alike = [s for s in cfg.advisory_leaves
+             if (s.get("id") or "advisory") == leaf_id and family(s) == family(spec)]
+    return next((n for n, s in enumerate(alike, 1) if s is spec), 1)
 
 
 def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: Path,
-                      unavailable: Callable[[str, str], None]):
+                      unavailable: Callable[[str, str], None], nth: int = 1):
     """Both Check sites' one reading of ``leaf`` (#936): seed ``sandbox`` and return the leaf to
-    spawn, the profile it spawns with, its sandbox flags and its ``preflight`` (:func:`_invoke`;
-    None but for codex); or ``None`` when it is NOT spawned.
+    spawn, the profile it spawns with, its sandbox flags and its ``preflight`` (:func:`_invoke`:
+    a codex leaf's proof, #981; the :class:`_Unconfined` of one that is not confined, ``nth`` of
+    its id and family, #982; None for any other); or ``None`` when it is NOT spawned.
     That is filed as a leaf that never ran: ``_FAIL_STARTUP`` through the site's own
     ``unavailable``, as a spawn's ``OSError`` is (:func:`_failure_class`), never
     ``_FAIL_SANDBOX`` (only the vendor's evidence sets it), the error log written FIRST and
     SETTLED, so ``review_never_ran``, the CHECKED-resume skip and the §6 placeholder take
-    their existing routes; a stale memory log is cleared, as the retry loop does. A codex leaf
-    whose preflight refuses it (#981) is filed the same way, by that loop and
-    :meth:`_LeafHarvest.run`: in the same words, settled, ``_FAIL_STARTUP``."""
+    their existing routes; a stale memory log is cleared, as the retry loop does. A leaf whose
+    preflight refuses it is filed the same way, by that loop and :meth:`_LeafHarvest.run`: in the
+    same words, settled, ``_FAIL_STARTUP``. No refusal removes a record of an earlier spawn."""
     try:
+        record = state.unconfined_record(error_log).name
+        if why := _STUCK_RECORDS.get().get(record):
+            raise _LeafNotSpawned(
+                f"the harness could not remove {record}, an earlier Check's record of this leaf "
+                f"({why})", "§6 would have shown that record as this Check's (remove it by "
+                "hand, then re-run)")
         confine = _check_leaf_confinement(cfg, leaf)
         seeded = _seed_sandbox_settings(cfg, sandbox, confine.profile, confined=confine.confined,
                                         deny_always=confine.deny_always)
         if confine.codex is not None:
             return confine.leaf, confine.profile, confine.codex.argv(), confine.codex.prove
+        preflight = None if confine.confined else _Unconfined(
+            error_log, leaf.family.strip(), nth, confine.accepted)
         return leaf, confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
-                                                    confined=confine.confined), None
+                                                    confined=confine.confined), preflight
     except _LeafNotSpawned as exc:
         reason = _not_spawned_reason(exc)
     memory_log = _memory_log_for(error_log)
@@ -6460,7 +6748,9 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             stream_json=True,  # Tier 3 (no-op unless the reviewer family has a stream)
             env=env, extra_argv=extra_argv, cfg=cfg, on_event=bash,
             profile=profile,   # the pinned built-in one for a confined leaf (#936)
-            preflight=preflight,   # a codex leaf's: its policy is in force, or it is refused
+            # A codex leaf's: its policy is in force, or it is refused. One that is not
+            # confined: the bundle says so first, or it is refused (#982).
+            preflight=preflight,
         )
 
 
@@ -6581,7 +6871,9 @@ def _unavailable_classification(failure: str, error_log: Path | None) -> str:
                 "launched at all (the binary is absent, or not executable), or the harness did "
                 "not launch it: the harness could not write the sandbox policy the leaf must "
                 "run under, or the leaf's command is not one the harness can confine, or codex "
-                "did not keep to that policy when the harness tried it (the error "
+                "did not keep to that policy when the harness tried it, or no recorded reason "
+                "accepts running this leaf unconfined, or the harness could not keep the "
+                "bundle's record of which leaves run unconfined (the error "
                 "log names which). Either way nothing reviewed the diff — this is NOT an empty "
                 "verdict. A plain re-run will fail the same way: fix the leaf's `argv` / PATH, "
                 "or what the error log names, first (`pdca doctor` checks each command leaf's "
@@ -6897,7 +7189,8 @@ def _check_width(cfg: Config, n: int, advisory_ids: list[str]) -> tuple[int, str
       round, a resumed one that does not run the reviewer included;
     * two advisory leaves with one id (``advisory_ids``) share one artifact, error log and
       memory log (:func:`advisory_artifact`), and each run starts by unlinking that log — run
-      one after another, the last one's account wins, as it always has.
+      one after another, the last one's account wins, as it always has. They also write one
+      record of how they ran, when they are not confined (:class:`_Unconfined`, #982).
 
     One rule for both of its readers. The runner (:func:`run_check_leaves`) asks it of a
     round's selected leaves. ``pdca doctor``'s memory budget asks it of the leaves that
@@ -6953,7 +7246,21 @@ def run_check_leaves(d: Path, cfg: Config, *, resume: bool = False,
 
     At a width above 1 the leaves run in :func:`_run_pooled`. Each reads the same frozen
     inputs into its own sandbox and writes only its own artifact and logs, so concurrency
-    changes timing, never outcomes."""
+    changes timing, never outcomes.
+
+    A fresh round starts with no record of a leaf an earlier Check ran unconfined (#982): its
+    gate run dropped them, and what would not go is tried again here. A leaf whose own stays is
+    not spawned (:data:`_STUCK_RECORDS`). A resume keeps them: they are this Check's own."""
+    token = _STUCK_RECORDS.set({} if resume else gates.drop_unconfined_records(d))
+    try:
+        _run_round(d, cfg, resume, before_advisory)
+    finally:
+        _STUCK_RECORDS.reset(token)
+
+
+def _run_round(d: Path, cfg: Config, resume: bool,
+               before_advisory: Callable[[], None] | None) -> None:
+    """:func:`run_check_leaves`'s round, one leaf after another or pooled."""
     review_due = not resume or review_never_ran(d)
     if _configured_width(cfg) != 1:
         picks, lapse = (_advisory_picks(d, cfg, only_missing=resume)
@@ -7125,7 +7432,8 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, 
         def unavailable(reason: str, failure: str) -> None:
             _advisory_unavailable(d, leaf_id, reason, failure=failure, error_log=error_log)
 
-        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable)) is None:
+        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable,
+                                     nth=_nth_alike(cfg, spec, leaf_id))) is None:
             return
         leaf, profile, flags, preflight = got
         # Same #419 shape as _run_review_sandboxed: a bundle with a patch gets a
@@ -7765,8 +8073,9 @@ def _brief_snapshot(cfg: Config) -> dict[str, str]:
     `do_plan_batch` so a single-bundle session's PLAN reach is snapshotted the same
     way a batch session's is, #480). An unfilled template copy is NOT briefed (round
     2 — the same placeholder semantics as `state.state()`, #113): the session
-    replaces it with a real brief that must get its plan review. A bundle a running
-    flow holds (#1127) is in neither this nor `_fresh_plan_briefs`: never read or reviewed."""
+    replaces it with a real brief that must get its plan review. A bundle that is held, by a
+    running flow (#1127) or by the record of an unfinished beat (#1297), is in neither this nor
+    `_fresh_plan_briefs`: never read or reviewed."""
     return {d.name: _brief_sha(d) for d in hold.unheld(cfg.bundle_root.glob("issue_*"))
             if (d / "brief.md").exists() and not brief.is_placeholder(d / "brief.md")}
 

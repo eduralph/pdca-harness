@@ -8,9 +8,13 @@ reads the result via :mod:`pdca_harness.state`.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from pathlib import Path
 from typing import NamedTuple
+
+from . import unfinished
 
 # Canonical §9 outcome tokens written into SUMMARY.md. The token → bundle-state
 # mapping lives in :mod:`pdca_harness.state` (which owns the state names); this
@@ -359,6 +363,7 @@ def ensure_needs_human_item(summary_path: Path, item: str) -> bool:
     if not head[-1].endswith("\n"):
         head[-1] += "\n"
     lines[start:end] = head + [f"- [ ] {item}\n"] + body[cut:]
+    unfinished.before_write(summary_path.parent)   # only for a row that is added (#1294)
     summary_path.write_text("".join(lines), encoding="utf-8")
     return True
 
@@ -393,6 +398,7 @@ def reopen_needs_human_item(summary_path: Path, item: str) -> bool:
             if (body.startswith(box)
                     and " ".join(body[len(box):].split()).casefold() == want):
                 lines[i] = line[:len(line) - len(body)] + "- [ ]" + body[len(box):]
+                unfinished.before_write(summary_path.parent)
                 summary_path.write_text("".join(lines), encoding="utf-8")
                 return True
     return False
@@ -444,7 +450,9 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
     The contract is that this function records or it raises — never "returns having changed
     nothing", which is what let a `--accept` exit 0 over a bundle it did not sign off. Callers
     all handle the raise (``cli._signoff`` reports and exits 1; ``flow._apply_decision``
-    quarantines the summary so the bundle reassembles).
+    quarantines the summary so the bundle reassembles). Raises ``unfinished.Unsettled``, with
+    nothing written either, when the record of an unfinished gate run stands in the way (#1294):
+    asked last, so that a sign-off refused for anything else leaves that record.
     """
     outcome = ACTION_TO_OUTCOME[action]
     problem = unrecordable(summary_path)
@@ -516,6 +524,7 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
     # By line position, not by finding §9's text: a note above it can quote a §9 that is
     # byte-for-byte the real one, and the first match of that text is the quote (#710).
     lines[start:end] = [updated]
+    unfinished.before_write(summary_path.parent)
     summary_path.write_text("".join(lines), encoding="utf-8")
 
 
@@ -529,6 +538,16 @@ def _around(lines: list[str]) -> tuple[list[str], list[str], int] | None:
     above = next((line for line in reversed(lines[:own.start]) if line.startswith("## ")), "")
     return (above.split(), "".join(lines[own.end:own.end + 1]).split(),
             sum(names(line, SIGNOFF_HEADING) for line in lines[:own.six]))
+
+
+def signoff_digest(text: str) -> str:
+    """A digest of all that :func:`put_back_signoff` goes by in SUMMARY.md's ``text``: two texts
+    have the same one exactly when it finds nothing to put back in the one from the other. So the
+    record of a sign-off session (#1296, :mod:`unfinished`) can be compared by it later on."""
+    lines = text.splitlines(keepends=True)
+    span = _section_span(lines, SIGNOFF_HEADING)
+    seen = [_around(lines), None if span is None else lines[slice(*span)]]
+    return hashlib.sha256(json.dumps(seen).encode("ascii")).hexdigest()
 
 
 def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
@@ -558,12 +577,10 @@ def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
     return True if now == signoff_section(before) else None
 
 
-def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]:
-    """Add back, open, each §6 row that was open in ``before``, SUMMARY.md's text before a
-    sign-off session, and that C6 no longer sees although ``after``, its text as the session left
-    it, still has it, open: in an example (:func:`_rows`), or outside §6, in §9 too, which has
-    been put back since (:func:`put_back_signoff`). Returns them. So an example's box can be left out of
-    C6 without a stray fence, or one put around a row, clearing what nobody ticked (#710)."""
+def hidden_rows(before: str, after: str) -> list[str]:
+    """Each §6 row that was open in ``before``, SUMMARY.md's text before a sign-off session, and
+    that C6 no longer sees although ``after``, its text as the session left it, still has it,
+    open: in an example (:func:`_rows`), or outside §6, in §9 too (#710)."""
     lines = after.splitlines()
     span = _section_span(lines, NEEDS_HUMAN_HEADING)
     if span is None:
@@ -577,10 +594,26 @@ def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]
     seen = {row_of(lines[i]) for i in rows if lines[i].lstrip().startswith(_BOXES)}
     unseen = {row_of(line) for i, line in enumerate(lines)
               if i not in rows and line.lstrip().startswith("- [ ]")}
-    hidden = [row for row in needs_human_rows(before, ("- [ ]",)) if row[5:] in unseen - seen]
+    return [row for row in needs_human_rows(before, ("- [ ]",)) if row[5:] in unseen - seen]
+
+
+def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]:
+    """Add back, open, each of :func:`hidden_rows`, also one that the session moved into §9, which
+    has been put back since (:func:`put_back_signoff`). Returns them. So an example's box can be
+    left out of C6 without a stray fence, or one put around a row, clearing what nobody ticked
+    (#710)."""
+    hidden = hidden_rows(before, after)
     for row in hidden:
         ensure_needs_human_item(summary_path, row[5:].strip())
     return hidden
+
+
+def only_signoff_differs(before: str, now: str) -> bool:
+    """Whether SUMMARY.md, which reads ``now`` after a sign-off session, is right again as soon as
+    §9's own lines read as in ``before``, its text before that session (#1296): §9 stands where it
+    stood, and the session hid no §6 row (:func:`hidden_rows`)."""
+    was, lines = (text.splitlines(keepends=True) for text in (before, now))
+    return _around(lines) == _around(was) and not hidden_rows(before, now)
 
 
 def _section(text: str, heading: str, *, whole_on_missing: bool) -> str:
