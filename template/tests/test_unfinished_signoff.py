@@ -1424,16 +1424,17 @@ class OneBundleUnderTwoNames(_SignoffCase):
 
     @unittest.skipIf(_ROOT, "root writes a directory whatever its mode")
     def test_a_row_that_is_hidden_too_counts_whatever_the_run_sees_by_a_link(self) -> None:
-        """A copy that is as the bundle was, or nothing. So §9 put back does not release it."""
-        for other in ("5", "9"):
+        """A copy that is as the bundle was, or nothing. So §9 put back does not release it, also
+        where the run has the bundle by that link alone."""
+        for other, alone in (("5", False), ("9", False), ("9", True)):
             for gone in (False, True):
-                with self._beside(other, the_link=f"is gone: {gone}") as (d, link):
+                with self._beside(other, the_link=f"is gone: {gone}, alone: {alone}") as (d, link):
                     self.addCleanup(self._open, d)
                     copy, at = shlex.quote(str(self.out / f"copy-{other}")), shlex.quote(str(link))
                     self._session((f"rm {at}\n" if gone else
                                    f"cp -R {shlex.quote(str(d))} {copy}\nln -sfn {copy} {at}\n")
                                   + _hides(d) + _accepts(d) + _shuts(d))
-                    got = self._pdca("flow", "7", other, "--no-publish")
+                    got = self._pdca("flow", *(() if alone else ("7",)), other, "--no-publish")
                     self._open(d)
                     self._clear()
                     self.assertEqual(got.returncode, 1, got.stderr)
