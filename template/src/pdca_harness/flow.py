@@ -307,7 +307,7 @@ def _only_section_9(one: _Offered, what: str) -> bool:
     was put back, so SUMMARY.md does not show it any more. Raises where one cannot be read."""
     before = one.before
     return before is not None and _OPENS_AGAIN not in what and all(
-        signoff.only_signoff_differs(before, (d / "SUMMARY.md").read_text(encoding="utf-8"))
+        signoff.only_signoff_differs(before, unfinished.read_summary(d))
         for d in dict.fromkeys((*one.names, *one.window.recorded())))
 
 
