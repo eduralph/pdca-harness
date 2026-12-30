@@ -43,7 +43,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import act, cleanup, flow, hold, integrate, leaves, merged, publish, state
+from pdca_harness import (act, cleanup, flow, hold, integrate, leaves, merged, publish, state,
+                          waves)
 from pdca_harness import record as recording
 from pdca_harness.config import Config
 from tests.test_unfinished_gate_run import (_ROOT, _Case, _plants, _tick, _tree, _write, FORGED,
@@ -982,6 +983,30 @@ class ScansAndGuards(_Commands):
         hold.scoped(asks)(Config.load(self.root))
         self.assertEqual(said, [["issue_7", "issue_8"]])
 
+    def test_no_brief_that_went_or_changed_takes_a_scheduled_conflict_away(self) -> None:
+        """Only 7 says that it conflicts with 8, which would be built without its work."""
+        for now in (None, "# another brief\n"):
+            with self.subTest(brief=now):
+                self._afresh()
+                both = [self._bundle(built=True, brief="- **Conflicts with:** 8\n"),
+                        self._bundle("8", built=True)]
+                self._configure(row=self._script(waits=True))
+                self._killed("gates", "7")
+                said = []
+
+                def asks(cfg: Config) -> dict:
+                    hold.schedule(drive=both, waves=[both])
+                    hold.capture(both)
+                    (both[0] / "brief.md").unlink()
+                    if now is not None:
+                        _write(both[0], {"brief.md": now})
+                    said.append(waves.conflict_map(cfg, both))
+                    return {}
+
+                hold.scoped(asks)(Config.load(self.root))
+                self.assertEqual(self._reads(), state.HELD)
+                self.assertEqual(said, [{"issue_7": {"issue_8"}, "issue_8": {"issue_7"}}])
+
     def test_the_base_guards_refuse_while_there_is_one(self) -> None:
         """Its record can say that it produced the branch, and is no evidence. An archived bundle
         counts, also under a root that has the archive's name itself."""
@@ -1364,6 +1389,21 @@ class RefusingDoesNotRelease(_Commands):
         self.assertIn("--undo", self._asked()[-1])
         said, = (ln for ln in got.stderr.splitlines() if "was NOT merged" in ln)
         self.assertIn("issue_7", said)
+
+    def test_and_before_a_push(self) -> None:
+        """That is on a base which has to be shared, where nothing goes onto a bundle's branch."""
+        for mode in ("merge", "none"):
+            with self.subTest(mode=mode):
+                self._afresh()
+                other = self._clean_leftover(state.COMPLETE, _published(branch="other"))
+                _write(self._reach(state.COMPLETE, "8"), TEXTS)
+                self._configure(driver=f'wave_mode = "{mode}"\n')
+                self._host()
+                self._git_at("commit", _plants(other, {"tracker-comment.md": "planted\n"}))
+                got = self._run("publish", "8")
+                self.assertTrue((other / "tracker-comment.md").exists(), got.stderr)
+                self.assertEqual((got.returncode, self._on_host()), (1, []), got.stderr)
+                self.assertIn("may be a branch that a held bundle produced: issue_7", got.stderr)
 
     def test_so_is_what_is_planted_before_a_push_onto_the_branch_of_a_pr(self) -> None:
         theirs = self._their_pr()

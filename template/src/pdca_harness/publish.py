@@ -392,21 +392,20 @@ def publish(
     # — and retargets it to `base`, or refuses. Same shape as the `Stacks on` refusal above
     # (stderr, return 1, nothing pushed). Stack mode — the default — is untouched: chaining
     # onto a predecessor is correct there, because nothing is ever merged for you.
-    if cfg.wave_mode == "merge":
-        refusal = _merge_base_refusal(cfg, d, repo_spec, pr_base, base)
-        if refusal:
-            print(refusal, file=sys.stderr)
-            return 1
     # None mode's base guard (#927), the same shape, on the same records as route 2: a target
     # base that is a branch another bundle published builds on that bundle's work, which
     # `[driver].wave_mode = "none"` puts under no bundle (a declared edge waits for the merge
     # into the dependent's base, #844). Matched by the branch name alone
     # (:func:`_none_base_refusal`).
-    if cfg.wave_mode == "none":
-        refusal = _none_base_refusal(cfg, d, base)
-        if refusal:
-            print(refusal, file=sys.stderr)
-            return 1
+    # Both guards are asked once more right before the push (#1297), as `not_shared`.
+    def not_shared() -> str:
+        return (_merge_base_refusal(cfg, d, repo_spec, pr_base, base)
+                if cfg.wave_mode == "merge" else
+                _none_base_refusal(cfg, d, base) if cfg.wave_mode == "none" else "")
+
+    if refusal := not_shared():
+        print(refusal, file=sys.stderr)
+        return 1
     steps = [
         git("fetch", "origin" if stack_branch else base_remote),
         git("checkout", "-B", branch, checkout_base),
@@ -523,6 +522,10 @@ def publish(
             # have written since. Its record goes only once `publish.json` is written, and stays
             # then too if no PR could be opened (#1297).
             if c[3] == "push" and not unfinished.may_act(d, "publish"):
+                return 1
+            # Another bundle can be held since the base guard read its publish record.
+            if c[3] == "push" and (refusal := not_shared()):
+                print(refusal, file=sys.stderr)
                 return 1
             print("→ " + " ".join(c[3:]))  # drop the `git -C <repo>` prefix in the echo
             if subprocess.run(c, input=_message(c, texts)).returncode != 0:
