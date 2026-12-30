@@ -734,6 +734,11 @@ class Window:
                 self._release()
         return self._said
 
+    def recorded(self) -> list[Path]:
+        """Each bundle path that a record of the open window is of: of a link, both its own and
+        that of what it led to when the window was opened."""
+        return [r.at for r in self._open]
+
     def _held(self) -> list[tuple[_Record, Held]]:
         """Each of the window's records that holds the bundle as it stands, with why."""
         return [(r, why) for r in self._open
