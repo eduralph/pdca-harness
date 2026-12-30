@@ -1033,6 +1033,34 @@ class ADoThatEnds(_DoCase):
         self.assertEqual(len(seen), 2, "want what stood there for each of two attempts")
         self.assertEqual(seen[0], seen[1])
 
+    def _fails_once(self, first: str, then: str, **kw) -> str:
+        """A builder whose first attempt does ``first`` and fails, and whose retry does ``then``."""
+        return self._script(f"if mkdir {shlex.quote(str(self.out / 'once'))} 2>/dev/null; then\n"
+                            f"{first}\nexit 1\nfi\n{then}", **kw)
+
+    def test_a_record_the_first_attempt_took_away_stands_again_for_the_retry(self) -> None:
+        """So a driver killed while the retry runs leaves a bundle that is held."""
+        records = f"{shlex.quote(str(self.results / RECORDS))}/*.json"
+        for does in (f"rm {records}", f"for r in {records}; do echo '{{}}' > $r; done"):
+            with self.subTest(first_attempt=does.split()[0]):
+                self._afresh()
+                d = self._bundle()
+                self._configure(builder=self._fails_once(does, _plants(d, PLANTS), waits=True))
+                self._killed(*RUN, code=RETRIES_AT_ONCE)
+                self.assertTrue((d / "SUMMARY.md").exists(), "the retry did not run")
+                self._assert_held(d, *FORGED)
+
+    @unittest.skipIf(_ROOT, "root writes a directory whatever its mode")
+    def test_no_retry_is_started_where_it_cannot_be_written_again(self) -> None:
+        self._bundle()
+        at = shlex.quote(str(self.results / RECORDS))
+        self._configure(builder=self._fails_once(f"rm {at}/*.json; chmod 500 {at}", BUILDS))
+        with self._records_shut():
+            line = self._refused_do(code=RETRIES_AT_ONCE)
+        self.assertIn("was changed or taken away while", line)
+        self.assertEqual((self.out / "ran").read_text("utf-8").count("\n"), 1, self.said)
+        self.assertFalse((self.results / "issue_7" / "patch.diff").exists(), self.said)
+
     def test_each_sizer_pass_has_a_window_and_then_the_builder(self) -> None:
         d = self._bundle()
 
