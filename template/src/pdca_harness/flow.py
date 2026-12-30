@@ -300,14 +300,15 @@ def _end_signoff(one: _Offered, *, today: str) -> str:
 
 
 def _only_section_9(one: _Offered, what: str) -> bool:
-    """Is §9 all that is wrong in SUMMARY.md, under each name of bundle ``one``, after the sign-off
-    session (:func:`signoff.only_signoff_differs`)? Not where ``what`` could not be done is to open
-    a §6 row again: one that the session moved into §9 went as that was put back, so SUMMARY.md
-    does not show it any more. Raises where one cannot be read."""
+    """Is §9 all that is wrong in SUMMARY.md, under each name of bundle ``one`` and at each path its
+    records are of, after the sign-off session (:func:`signoff.only_signoff_differs`)? The session
+    can have made a link lead elsewhere, and what it led to is held as well. Not where ``what``
+    could not be done is to open a §6 row again: one that the session moved into §9 went as that
+    was put back, so SUMMARY.md does not show it any more. Raises where one cannot be read."""
     before = one.before
     return before is not None and _OPENS_AGAIN not in what and all(
         signoff.only_signoff_differs(before, (d / "SUMMARY.md").read_text(encoding="utf-8"))
-        for d in one.names)
+        for d in dict.fromkeys((*one.names, *one.window.recorded())))
 
 
 #: What :func:`_put_back_signoff` is to do, for a line that says it could not.

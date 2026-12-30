@@ -344,8 +344,9 @@ def conflict_map(cfg: Config, bundles: list[Path]) -> dict[str, set[str]]:
     The one place a ``Conflicts with`` edge is read. For a bundle the calling ``pdca flow``
     run holds (#1127, :mod:`hold`), its brief is not read again: its edges are the ones the
     run scheduled it with (:func:`hold.scheduled_conflicts`) — none for one it never
-    scheduled, and every bundle of the batch for one whose brief did not read then. The same
-    goes for one that its record on disk holds, where its brief cannot be read now (#1297).
+    scheduled, and every bundle of the batch for one whose brief did not read then. One that its
+    record on disk holds keeps those too, beside what its brief says now, if it can still be read:
+    a brief that went or was changed takes no edge away (#1297).
     """
     names = {b.name for b in bundles}
     conflicts: dict[str, set[str]] = {b.name: set() for b in bundles}
@@ -353,15 +354,17 @@ def conflict_map(cfg: Config, bundles: list[Path]) -> dict[str, set[str]]:
         declared = hold.scheduled_conflicts(b)
         if declared is None:
             bp = b / "brief.md"
-            if not bp.exists():
-                continue
+            kept = hold.scheduled_conflicts(b, unread=True)     # None outside a run
+            if kept is not None and hold.held(b) is None:
+                kept = None
             try:
-                declared = brief.conflicts_with(bp)
+                declared = brief.conflicts_with(bp) if bp.exists() else []
             except (OSError, ValueError):   # ValueError covers a bad decode
-                if hold.held(b) is not None:
-                    declared = hold.scheduled_conflicts(b, unread=True)
-                if declared is None:
+                if kept is None:
                     raise
+                declared = []
+            if kept is not None:
+                declared = kept if kept is hold.ANY else [*kept, *declared]
         if declared is hold.ANY:
             declared = [n.removeprefix("issue_") for n in names]
         for cid in declared:
