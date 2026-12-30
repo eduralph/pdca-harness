@@ -1351,6 +1351,20 @@ class RefusingDoesNotRelease(_Commands):
                     self._run(*args)
                     self.assertEqual(json.loads((d / "publish.json").read_bytes())["base"], "main")
 
+    def test_so_is_what_is_planted_in_another_bundle_before_a_merge(self) -> None:
+        """The base was found to be no bundle's branch before the PR was made ready."""
+        other = self._clean_leftover(state.COMPLETE, _published(branch="other"))
+        d = self._reach(state.COMPLETE, "8")
+        _write(d, {**TEXTS, "publish.json": json.dumps(MARKED)})
+        self._configure(driver=MERGES)
+        self._host(at={"pr ready": _plants(other, {"tracker-comment.md": "planted\n"})})
+        got = self._run("merge", "8")
+        self.assertEqual((got.returncode, self._on_host()), (1, ["pr ready", "pr ready"]),
+                         got.stderr)
+        self.assertIn("--undo", self._asked()[-1])
+        said, = (ln for ln in got.stderr.splitlines() if "was NOT merged" in ln)
+        self.assertIn("issue_7", said)
+
     def test_so_is_what_is_planted_before_a_push_onto_the_branch_of_a_pr(self) -> None:
         theirs = self._their_pr()
         d = self._clean_leftover(state.COMPLETE, TEXTS, brief=ONTO)
