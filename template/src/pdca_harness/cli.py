@@ -772,7 +772,8 @@ _UNBUILT_HOLDS = frozenset({_BASE_HOLD, flow.UNMERGED_HOLD})
 #: SUMMARY.md §9 the run could not put back after a sign-off session, nor move aside (#710,
 #: ``hold.UNRESTORED``): its files may read COMPLETE, so the run must not report success. Or a
 #: bundle the run stopped at because the record an unfinished gate run left there could not be
-#: removed (#1294, ``hold.UNFINISHED``): it reads AWAITING_SIGNOFF, but nobody was asked.
+#: removed (#1294, ``hold.UNFINISHED``): it reads AWAITING_SIGNOFF, but nobody was asked. Or that
+#: of its own sign-off session could not be written, or removed (#1296): nothing was applied.
 _FAILED_REASONS = frozenset({"rewritten", "unchecked", hold.UNRESTORED, hold.UNFINISHED})
 
 

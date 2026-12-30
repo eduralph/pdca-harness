@@ -8,6 +8,8 @@ reads the result via :mod:`pdca_harness.state`.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from pathlib import Path
 from typing import NamedTuple
@@ -538,6 +540,16 @@ def _around(lines: list[str]) -> tuple[list[str], list[str], int] | None:
             sum(names(line, SIGNOFF_HEADING) for line in lines[:own.six]))
 
 
+def signoff_digest(text: str) -> str:
+    """A digest of all that :func:`put_back_signoff` goes by in SUMMARY.md's ``text``: two texts
+    have the same one exactly when it finds nothing to put back in the one from the other. So the
+    record of a sign-off session (#1296, :mod:`unfinished`) can be compared by it later on."""
+    lines = text.splitlines(keepends=True)
+    span = _section_span(lines, SIGNOFF_HEADING)
+    seen = [_around(lines), None if span is None else lines[slice(*span)]]
+    return hashlib.sha256(json.dumps(seen).encode("ascii")).hexdigest()
+
+
 def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
     """Make §9 read as in ``before``, SUMMARY.md's text before a sign-off session, again (#710).
     True when it had to be put back; False when it reads so already, or there is no SUMMARY.md to
@@ -565,12 +577,10 @@ def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
     return True if now == signoff_section(before) else None
 
 
-def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]:
-    """Add back, open, each §6 row that was open in ``before``, SUMMARY.md's text before a
-    sign-off session, and that C6 no longer sees although ``after``, its text as the session left
-    it, still has it, open: in an example (:func:`_rows`), or outside §6, in §9 too, which has
-    been put back since (:func:`put_back_signoff`). Returns them. So an example's box can be left out of
-    C6 without a stray fence, or one put around a row, clearing what nobody ticked (#710)."""
+def hidden_rows(before: str, after: str) -> list[str]:
+    """Each §6 row that was open in ``before``, SUMMARY.md's text before a sign-off session, and
+    that C6 no longer sees although ``after``, its text as the session left it, still has it,
+    open: in an example (:func:`_rows`), or outside §6, in §9 too (#710)."""
     lines = after.splitlines()
     span = _section_span(lines, NEEDS_HUMAN_HEADING)
     if span is None:
@@ -584,10 +594,26 @@ def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]
     seen = {row_of(lines[i]) for i in rows if lines[i].lstrip().startswith(_BOXES)}
     unseen = {row_of(line) for i, line in enumerate(lines)
               if i not in rows and line.lstrip().startswith("- [ ]")}
-    hidden = [row for row in needs_human_rows(before, ("- [ ]",)) if row[5:] in unseen - seen]
+    return [row for row in needs_human_rows(before, ("- [ ]",)) if row[5:] in unseen - seen]
+
+
+def reopen_hidden_rows(summary_path: Path, before: str, after: str) -> list[str]:
+    """Add back, open, each of :func:`hidden_rows`, also one that the session moved into §9, which
+    has been put back since (:func:`put_back_signoff`). Returns them. So an example's box can be
+    left out of C6 without a stray fence, or one put around a row, clearing what nobody ticked
+    (#710)."""
+    hidden = hidden_rows(before, after)
     for row in hidden:
         ensure_needs_human_item(summary_path, row[5:].strip())
     return hidden
+
+
+def only_signoff_differs(before: str, now: str) -> bool:
+    """Whether SUMMARY.md, which reads ``now`` after a sign-off session, is right again as soon as
+    §9's own lines read as in ``before``, its text before that session (#1296): §9 stands where it
+    stood, and the session hid no §6 row (:func:`hidden_rows`)."""
+    was, lines = (text.splitlines(keepends=True) for text in (before, now))
+    return _around(lines) == _around(was) and not hidden_rows(before, now)
 
 
 def _section(text: str, heading: str, *, whole_on_missing: bool) -> str:
