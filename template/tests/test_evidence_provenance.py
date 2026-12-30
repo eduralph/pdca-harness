@@ -524,7 +524,7 @@ class DoOwnedFilesComeOnlyFromTheOutputDirectory(_Case):
             (outside / "x.py").write_text("not the bundle's\n", encoding="utf-8")
 
         err = self._run(_Fake(d, stage=False, mutate=link_out), d=d, raises=REFUSED)
-        self.assertEqual(state.state(d), state.PLANNED)
+        self.assertEqual(state.state(d), state.HELD)
         self.assertTrue((outside / "x.py").is_file(), "the driver removed a file outside")
         self.assertEqual(len(self._lines_naming(err, '"t/x.py"')), 1, err)
 
@@ -550,13 +550,14 @@ class APlantedLaterBeatFileStopsDo(_Case):
     def test_planted_gates_and_accepted_summary_leave_the_bundle_planned(self) -> None:
         fake = _Fake(self.d, plant={"check-gates.json": GATES_PASS, "SUMMARY.md": ACCEPTED})
         err = self._run(fake, raises=REFUSED)
-        self.assertEqual(state.state(self.d), state.PLANNED)  # base branch: COMPLETE
+        self.assertEqual(state.state(self.d), state.HELD)  # base branch: COMPLETE
         self.assertFalse((self.d / "patch.diff").exists())
         lines = self._lines_naming(err, "check-gates.json", "SUMMARY.md")
         self.assertEqual(len(lines), 1, f"want one line naming the plants:\n{err}")
         self.assertNotIn("starts Do again", err)
         self.assertIn("refused until", err)
-        # The hold: every later advance raises BEFORE the builder is launched…
+        # The hold, on disk too (#1295): every later advance raises BEFORE the builder is
+        # launched…
         calls = fake.calls
         for _ in range(2):
             self._run(fake, raises=REFUSED)
@@ -576,7 +577,7 @@ class APlantedLaterBeatFileStopsDo(_Case):
                 content = None if name == "gate-logs" else "x\n"
                 fake = _Fake(d, plant={name: content})
                 err = self._run(fake, d=d, raises=REFUSED)
-                self.assertEqual(state.state(d), state.PLANNED)
+                self.assertEqual(state.state(d), state.HELD)
                 self.assertTrue(os.path.lexists(d / name), "a held file must stay put")
                 self.assertEqual(len(self._lines_naming(err, json.dumps(name)[1:-1])), 1, err)
                 self._run(fake, d=d, raises=REFUSED)
@@ -610,7 +611,7 @@ class APlantedLaterBeatFileStopsDo(_Case):
         esc = "check-advisory-\x1b[2J\x1b[31mred.md"
         fake = _Fake(self.d, plant={nl: "x\n", esc: "x\n"})
         err = self._run(fake, raises=REFUSED)
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         self.assertNotIn("\x1b", err)
         self.assertNotIn("\n- Outcome: accepted", err)
         self.assertNotIn("\n## 9. Check sign-off", err)
@@ -631,7 +632,7 @@ class APlantedLaterBeatFileStopsDo(_Case):
                 fake = _Fake(d, plant={"check-gates.json": GATES_PASS, "SUMMARY.md": ACCEPTED,
                                        "patch.diff": "--- planted\n"}, raise_=exc)
                 err = self._run(fake, d=d, raises=type(exc))
-                self.assertEqual(state.state(d), state.PLANNED)  # base branch: COMPLETE
+                self.assertEqual(state.state(d), state.HELD)  # base branch: COMPLETE
                 self.assertFalse((d / "patch.diff").exists())
                 self.assertEqual(len(self._lines_naming(err, "check-gates.json")), 1, err)
 
@@ -640,7 +641,7 @@ class APlantedLaterBeatFileStopsDo(_Case):
                                     "check-gates.json": GATES_PASS},
                      result=leaves.LeafError(1, ["x"], output="boom", produced=True))
         err = self._run(fake, raises=leaves.LeafError)
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         self.assertEqual(len(self._lines_naming(err, "SUMMARY.md")), 1, err)
 
     def test_a_deep_directory_beside_the_plants_does_not_stop_the_clean_up(self) -> None:
@@ -662,7 +663,7 @@ class APlantedLaterBeatFileStopsDo(_Case):
                              plant={"check-gates.json": GATES_PASS, "SUMMARY.md": ACCEPTED,
                                     "patch.diff": "--- planted\n"})
                 err = self._run(fake, d=d, raises=REFUSED if result is None else type(result))
-                self.assertEqual(state.state(d), state.PLANNED)  # it read COMPLETE
+                self.assertEqual(state.state(d), state.HELD)  # it read COMPLETE
                 self.assertEqual(len(self._lines_naming(err, "check-gates.json")), 1, err)
 
     def test_an_unwritable_bundle_is_named_as_not_to_be_trusted(self) -> None:
@@ -676,11 +677,11 @@ class APlantedLaterBeatFileStopsDo(_Case):
             now = state.state(self.d)
         finally:
             self.d.chmod(0o755)
-        self.assertEqual(now, state.COMPLETE)  # the residual: nothing could be taken out
+        self.assertEqual(now, state.HELD)  # nothing could be taken out: it read COMPLETE (#1295)
         lines = self._lines_naming(err, "check-gates.json")
         self.assertEqual(len(lines), 1, err)
-        self.assertIn(f"reads {state.COMPLETE}; do NOT trust", lines[0])
-        self.assertNotIn("refused until", err)  # a COMPLETE bundle is never re-run
+        self.assertIn(f"reads {state.HELD}; do NOT trust", lines[0])
+        self.assertNotIn("refused until", err)  # nothing it names could be moved out
 
     def test_a_patch_written_into_the_bundle_is_replaced_by_the_staged_one(self) -> None:
         fake = _Fake(self.d, plant={"patch.diff": "--- planted\n"})
@@ -776,7 +777,7 @@ class APlantedLaterBeatFileStopsDo(_Case):
 
         fake = _Fake(self.d, plant={"check-gates.json": GATES_PASS}, mutate=change_rubric)
         err = self._run(fake, raises=REFUSED)
-        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertEqual(state.state(self.d), state.HELD)
         lines = self._lines_naming(err, "check-gates.json", "rubric-snapshot.md")
         self.assertEqual(len(lines), 1, err)
         self.assertIn("check-gates.json", lines[0])

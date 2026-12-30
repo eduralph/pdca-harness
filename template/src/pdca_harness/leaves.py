@@ -97,6 +97,7 @@ from .do_safety import (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, DO_OUTPUT_ENV, DO_OUT
                         _is_snapshot, _lane_expected, _lane_git, _left_to_do, _link_state, _lmode,
                         _lstat_id, _make_parents, _mine, _moved, _moves_work_tree, _name_moved,
                         _new_copy, _new_output_dir, _not_git_line, _odd_past_plan, _open_dir,
+                        _open_window,
                         _output_base, _output_entries, _plain, _plantable, _planted_line,
                         _put_back, _put_back_entry, _put_back_file, _put_back_in, _put_back_said,
                         _put_back_tree, _read_entries, _read_held, _read_max, _refuse,
@@ -2661,8 +2662,8 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
     :class:`DoRefused`, whether it exited 0 or failed: the advisory contract covers the
     sizer's own failure, not that. So does a previous verdict that cannot be removed before
     launch, or a bundle that cannot be listed, written to or read then: neither the sizer
-    nor the builder is started. Behind those refusals the record of an unfinished gate run is
-    removed (#1294), so what the sizer and then the Do write is not compared with it; when that
+    nor the builder is started. The record an unfinished beat left stays until this pass's own
+    takes its place (#1295, :func:`_sizer_hold`), with the verdict left out of it; when that
     cannot be done, ``unfinished.Unsettled`` stops both as well.
     """
     unfinished.before_write(d, only=(SIZING_FILE,))
@@ -2675,7 +2676,6 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
                          f"builder was started. Remove it from {json.dumps(str(d))} by hand, "
                          "then re-run.") from exc
     launch = _sizer_hold(d, label)
-    unfinished.before_write(d)
     try:
         _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label)
     except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat…
@@ -2717,6 +2717,7 @@ class _SizerLaunch(NamedTuple):
     before: dict[str, tuple]  # each audited entry, there or not, with its `_fingerprint`
     owned: list[str]          # Do's paths (`_do_owned_names`), read before launch
     hold: _Hold               # the launch bytes of what can be put back
+    window: unfinished.Window  # on disk: this comparison is owed (#1295)
 
 
 def _sizer_audited(name: str) -> bool:
@@ -2745,7 +2746,8 @@ def _sizer_hold(d: Path, label: str) -> _SizerLaunch:
     path). Raises :class:`DoRefused` — neither this pass nor the builder started — when the
     bundle cannot be listed or written to, or an entry in it read, Do's own paths included:
     a change the sizer made there could not be seen, as an entry that reads "?" before the
-    pass and after it compares equal (:func:`_fingerprint`)."""
+    pass and after it compares equal (:func:`_fingerprint`). Last of all ``before`` goes on disk
+    (#1295, :func:`_open_window`); where it cannot, neither is started."""
     try:
         owned = _do_owned_names(d)
         before = {n: _fingerprint(d / n) for n in os.listdir(d) if _sizer_audited(n)}
@@ -2759,7 +2761,12 @@ def _sizer_hold(d: Path, label: str) -> _SizerLaunch:
     before |= {n: _fingerprint(d / n) for n in owned if _mine(n) and n not in before}
     # Every entry, Do's own paths too: unlike the builder's hold, `[]` leaves none to Do.
     _refuse_unreadable(d, _unreadable(before, []), label)
-    return _SizerLaunch(before, owned, _take_hold(d, before, owned, who=label))
+    held = _take_hold(d, before, owned, who=label)
+    try:
+        return _SizerLaunch(before, owned, held,
+                            _open_window(d, unfinished.SIZER, before, owned))
+    except unfinished.Unrecorded as exc:
+        raise _refuse(d, f"neither the {label} nor the builder was started: {exc}.") from exc
 
 
 def _absent(fp: tuple) -> bool:
@@ -2977,7 +2984,11 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
     it could not be opened, that bundle, and what could not be taken out, put back or looked
     up, are named with the state the bundle reads, not to be trusted; so is a verdict that
     could not be shown gone. An interrupt that landed inside a put-back goes on once the
-    line is out (:meth:`_Hold.raise_stopped`)."""
+    line is out (:meth:`_Hold.raise_stopped`).
+
+    The record of this pass goes once that clean-up is over, however it ends and while the bundle
+    is still open to the driver, if it then reads as it did at launch; else it holds the bundle
+    from here on (#1295, :meth:`unfinished.Window.close`)."""
     before, hold = launch.before, launch.hold
     # Read before anything opens it, so it is still named: the driver could list the bundle
     # and write to it at launch (`_sizer_hold`).
@@ -2989,9 +3000,12 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
         unlisted = err
     shut = sealed or unlisted is not None
     with _opened_to_owner(d) if shut else contextlib.nullcontext() as was:
-        audit = _sizer_audit(d, before, launch.owned)
-        removed, stuck = _scrub_planted(d, audit.planted)
-        hold.settle(d, before, audit.changed)
+        try:
+            audit = _sizer_audit(d, before, launch.owned)
+            removed, stuck = _scrub_planted(d, audit.planted)
+            hold.settle(d, before, audit.changed)
+        finally:
+            stays = launch.window.close()
         verdict_there = _there(d / SIZING_FILE)
         blind = verdict_there is None
         # A verdict is a regular file of its own that the driver can read: anything else
@@ -3001,6 +3015,10 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
         if not (shut or audit.unlisted is not None or odd or blind or removed or stuck
                 or audit.went or audit.unseen or hold.restored or hold.lost):
             hold.raise_stopped()
+            if stays:   # nothing goes on over a record that stays, its verdict included
+                raise _refuse(d, f"after the {label} ran in the bundle, the driver found nothing "
+                                 "there to take out or put back, but the builder was not "
+                                 f"started.{stays}") from failed
             return
         # A pass that left a finding gives no verdict: it is taken out — from a bundle that
         # pass shut too — and never stamped, so the next beat spawns the sizer again rather
@@ -3087,7 +3105,7 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
     exc = _refuse(d, f"the {label} ran in the bundle{how} and changed more in it than its "
                      f"verdict ({SIZING_FILE}): {'; '.join(said)}. None of it is evidence: "
                      f"{verdict}, the builder was not started, and the bundle reads {now}."
-                     f"{distrust}{rerun}")
+                     f"{distrust}{stays}{rerun}")
     hold.raise_stopped()
     raise exc from failed
 
@@ -3095,7 +3113,7 @@ def _after_sizer(d: Path, label: str, launch: _SizerLaunch, *,
 def _stub_sizer(d: Path) -> dict | None:
     """Offline placeholder: a deterministic `ok` verdict so the suite stays green with no
     model, and so `combine()` is exercised on the stub path exactly as on the real one."""
-    unfinished.before_write(d)   # as before a real pass (#1294)
+    unfinished.before_write(d, only=(SIZING_FILE,))   # as before a real pass (#1294)
     verdict = {"band": "ok", "independent_outcomes": [], "proposed_seams": [],
                "confidence": "low", "stub": True}
     (d / SIZING_FILE).write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
@@ -3337,6 +3355,11 @@ def _record_loop_attempt(d: Path, n: int, builder: LeafConfig, cfg: Config) -> N
         pass
 
 
+#: What a Do itself writes into its bundle on the way to its builder: the logs it clears, or
+#: writes when it fails before then, the rubric snapshot and the attempt ledger.
+_BEFORE_LAUNCH = (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, rubric_mod.SNAPSHOT, "loop-telemetry.json")
+
+
 def do_build(d: Path, cfg: Config) -> None:
     # Route the builder FIRST, then dispatch on the SELECTED backend's mode — a variant /
     # escalation entry may set its own mode, so keying the command-vs-stub decision on
@@ -3360,9 +3383,12 @@ def do_build(d: Path, cfg: Config) -> None:
         # its hooks from running, an instance config that could never be seeded, or a host
         # where its sandbox cannot start (#950's probe) — before the lane lock and any git.
         _builder_sandbox_hold(d, cfg, builder)
-    # Behind those refusals and before this Do's first write (#1294): the record of an
-    # unfinished gate run would take what the driver and the builder write for a row's.
-    unfinished.before_write(d)
+    # Behind those refusals and before this Do's first write (#1294): the record of an unfinished
+    # beat would take what the driver writes for that beat's doing. A builder has a record of its
+    # own (#1295), which takes that one's place right before it is launched. Until then, with a
+    # lane to wait for and a tree to build, what that beat started may still write here, so the
+    # record stays, and only what this Do writes meanwhile is left out of it.
+    unfinished.before_write(d, only=_BEFORE_LAUNCH if builder.mode == "command" else None)
     # Clear a stale tail from a prior attempt before EITHER backend runs — an iterate-do
     # archives it with its attempt, but a rebuild that didn't archive (a resumed run, a
     # backend switched to stub) would otherwise leave a log at the top level that describes
@@ -3381,8 +3407,9 @@ def do_build(d: Path, cfg: Config) -> None:
     # those failures with NO bundle-local trace at all — worse than before, since the stale
     # log was already cleared above — so a post-mortem was back to terminal scrollback for the
     # one failure mode most likely to hit a whole wave (#286 review).
-    # What the command path got to, for the report: `owned`, `staging` (#976); for the lane's
-    # put-back, `base`, `launch`, `spawned` (#1052); and `links`, to be let go of (#1129).
+    # What the command path got to, for the report: `owned`, `staging` (#976), `window` (#1295);
+    # for the lane's put-back, `base`, `launch`, `spawned` (#1052); and `links`, to be let go of
+    # (#1129).
     run: dict = {}
     try:
         # The lane lock (#296 review) spans ensure + the whole builder invocation, so an
@@ -3408,7 +3435,7 @@ def do_build(d: Path, cfg: Config) -> None:
             pass  # never let error-capture mask the real failure
         with contextlib.suppress(Exception):  # …nor may the report of what it left
             _report_failed_do(d, run.get("staging"), run.get("owned", ()),
-                              refused=isinstance(exc, DoRefused))
+                              refused=isinstance(exc, DoRefused), window=run.get("window"))
         raise
 
 
@@ -3517,8 +3544,8 @@ def _drop_output_dir(cfg: Config, out: Path, *, only_if_empty: bool = False,
         _output_base(cfg).rmdir()  # only succeeds when empty
 
 
-def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
-                      refused: bool = False) -> None:
+def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *, refused: bool = False,
+                      window: unfinished.Window | None = None) -> None:
     """What a failed Do left, and what a plain re-run would do next (#537). Since #976 a
     failed Do copies nothing in: the builder's work stays in its output directory, kept
     when it holds anything, and named with the names read before launch (``owned``).
@@ -3528,6 +3555,10 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
     (:func:`state.state`), never inferred from which files are present: a bundle left
     holding patch.diff reads BUILT (state.py:347-364), and ``driver.advance`` then runs
     Check on it, not Do (driver.py:76). Reporting only — nothing here deletes anything.
+
+    ``window``: this Do's record on disk. Where the driver found nothing wrong, and only that
+    file could not be removed, no re-run gets anywhere until it is gone (#1295): the advice
+    begins with it, and goes by the bundle's files for the rest.
     """
     issue = d.name.removeprefix("issue_")
     # A refusal's line says what is in the bundle (a copy-in it could not take out again,
@@ -3546,10 +3577,21 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
         held = state.later_beat_evidence(d)
     except OSError:
         held = []
-    if now == state.HELD:   # read off no file: the `pdca flow` run driving it stopped it
+    stuck = window.stuck if window is not None else ""
+    if stuck and hold.held(d) == hold.UNFINISHED:   # that file cannot even be read
+        now = state._state(d)
+    kept = None if stuck else unfinished.found(d)
+    if kept is not None:   # by its record (#1295), which outlives a run that stopped it too
+        advice = (f"a plain re-run (`pdca run {issue}`) alone does not help, as the bundle is "
+                  "held for every later command. "
+                  f"{unfinished.ways_out(kept, named='in the lines above')}.")
+    elif now == state.HELD:   # read off no file: the `pdca flow` run driving it stopped it
         advice = ("the `pdca flow` run driving it reads it no further (#1127); its `flow:` "
                   "line says why, and what to check by hand before a plain re-run (`pdca "
                   f"run {issue}`).")
+    elif now == state.BUILT and stuck:
+        advice = (f"the bundle reads {now}, so a plain re-run (`pdca run {issue}`) runs CHECK "
+                  "on its patch.diff, not Do.")
     elif now == state.BUILT:
         advice = (f"the bundle now reads {now}, so a plain re-run (`pdca run {issue}`) runs "
                   "CHECK on that unfinished patch.diff, not Do. To rebuild instead, move "
@@ -3567,6 +3609,10 @@ def _report_failed_do(d: Path, staging: Path | None = None, owned=(), *,
     else:  # Do ran at PLANNED and copied nothing in: only what the builder did explains it
         advice = (f"the bundle reads {now} only because of what the builder did; do NOT "
                   "trust that state — put right by hand the files named above.")
+    if stuck:
+        advice = (f"first delete {stuck} by hand: the driver found nothing wrong in the bundle, "
+                  "but until then every later command stops at it, a plain re-run too. After "
+                  f"that: {advice}")
     print(f"leaves: {d.name} — next: {advice}", file=sys.stderr)
 
 
@@ -4944,7 +4990,8 @@ _SIBLINGS_SERIAL = ("A run that writes another bundle while an unconfined builde
                     "sign-off in another shell, another lane of a flow) refuses that Do the "
                     f"same way: {_SERIALLY}.")
 #: Added to the identity of a directory under the bundle root that is closed to this user
-#: (:func:`_closed`): it is compared by that identity alone, as nothing under it is read.
+#: (:func:`_closed`), or is the ``blind`` one of :func:`_sibling_walk`: it is compared by that
+#: identity alone, as nothing under it is read.
 _CLOSED = "closed"
 #: What a symbolic link under the bundle root leads to when nothing stands there
 #: (:func:`_led_to`).
@@ -4961,6 +5008,7 @@ class _Siblings(NamedTuple):
     own: str                 # this Do's bundle, by its path under root
     chain: dict[Path, tuple]  # each step of the way to root (:func:`_dir_id`, #1089)
     ids: dict[str, tuple]    # each entry under root but own (:func:`_sibling_walk`)
+    beat: set[str]           # the files there of this Do's own record (`unfinished`, #1295)
 
 
 class _Unwalked(Exception):
@@ -5043,7 +5091,8 @@ def _leads_to_dir(got: tuple) -> bool:
     return stat.S_ISLNK(got[2]) and isinstance(got[-1], tuple) and stat.S_ISDIR(got[-1][2])
 
 
-def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
+def _sibling_walk(root: Path, own: str | None, *,
+                  blind: str | None = None) -> dict[str, tuple] | None:
     """Every entry under ``root`` but ``own`` and what lies under it, by its ``/``-joined path
     under ``root``, with its identity (:func:`_lstat_id`, ``ctime`` included): read by
     ``lstat``, no link followed, no content read, no depth that stops it. A symbolic link also
@@ -5068,7 +5117,9 @@ def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
     what it read stands still, raises :class:`_Unwalked`, never read as "not there" nor as "as
     before": ``root`` itself that cannot be read or listed, a directory that can be searched
     but not listed (what is in it can be changed by name, unseen), a listing that stops
-    part-way, an entry that cannot be read, a link that leads where nothing can be read."""
+    part-way, an entry that cannot be read, a link that leads where nothing can be read. Only
+    directory ``blind``, where that may not be listed, is recorded as a closed one is, and the
+    walk goes on: its caller takes nothing in it for unchanged then."""
     def read(p: Path, rel: str) -> tuple:  # the root followed as configured, nothing else
         if rel:
             return _lstat_id(p, ctime=True, strict=True)
@@ -5124,11 +5175,13 @@ def _sibling_walk(root: Path, own: str | None) -> dict[str, tuple] | None:
                     names = [e.name for e in listing]
             except OSError as exc:
                 held(here, rel, pre)
-                raise _Unwalked(here, (
-                    f"can be searched but not listed ({exc}): what is in it can be changed by "
-                    "its name unseen, so make it listable (`chmod u+r`)" if rel else
-                    f"could not be listed ({exc})") if isinstance(exc, PermissionError) else
-                    f"could not be listed whole ({exc})") from exc
+                closed = rel == blind and isinstance(exc, PermissionError)
+                if not closed:
+                    raise _Unwalked(here, (
+                        f"can be searched but not listed ({exc}): what is in it can be changed by "
+                        "its name unseen, so make it listable (`chmod u+r`)" if rel else
+                        f"could not be listed ({exc})") if isinstance(exc, PermissionError) else
+                        f"could not be listed whole ({exc})") from exc
         dirs: list[tuple[str, tuple]] = []
         for name in names:
             sub = f"{rel}/{name}" if rel else name
@@ -5254,7 +5307,7 @@ def _sibling_take(root: Path, d: Path) -> _Siblings:
             raise _Unwalked(step, f"could not be read{err}, on the way to it")
         raise _Raced(step, "moved while what stands under the bundle root was read, on the "
                            "way to it")
-    return _Siblings(root, own, chain, ids)
+    return _Siblings(root, own, chain, ids, unfinished.own_entries(d))
 
 
 def _bundle_under(rel: str) -> str:
@@ -5271,6 +5324,9 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
     own, printed here as it is found, whatever the builder's exit, and its path returned. A
     directory made or changed with entries in it that differ is named through those entries
     (``completed/`` made to hold a new archive is that archive's line, not one of its own).
+
+    The records of unfinished beats lie there too (:mod:`unfinished`); what differs among them is
+    no bundle's own change, and is named as what it is (:func:`_records_changed`, #1295).
 
     The walk is held to the tree recorded at launch: each step of the way to the root must
     stand as it did then (1089's rule, :func:`_dir_id`) before the walk and again once it is
@@ -5290,7 +5346,7 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
         if (step := moved()) is not None:
             why = (f"{json.dumps(str(step))}, on the way to it, no longer stands as it did when "
                    "the builder launched")
-        elif (now := _sibling_walk(root, rec.own)) is None:
+        elif (now := _sibling_walk(root, rec.own, blind=unfinished.RECORD_DIR)) is None:
             why = "it stood there at launch and does not now"
         elif (step := moved()) is not None:
             why = f"{json.dumps(str(step))}, on the way to it, moved while it was walked"
@@ -5312,6 +5368,7 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
     def is_dir(ident: tuple) -> bool:
         return stat.S_ISDIR(ident[2])
 
+    records = _records_changed(d, rec, now, found)
     parents = {rel.rpartition("/")[0] for rel in found}
     groups: dict[str, list[str]] = {}
     for rel in sorted(found):
@@ -5340,15 +5397,112 @@ def _siblings_changed(d: Path, rec: _Siblings) -> list[Path]:
                   f"Do's bundle, {status}{listed}. Its state must not be trusted: check it by "
                   "hand, as nothing was undone or written there. "
                   f"{_SIBLINGS_SERIAL}", file=sys.stderr, flush=True)
-    return [root / key for key in groups]
+    return [*(root / key for key in groups), *records]
+
+
+def _records_changed(d: Path, rec: _Siblings, now: dict[str, tuple],
+                     found: dict[str, str]) -> list[Path]:
+    """:func:`_siblings_changed`, for the directory in which unfinished beats leave their records
+    (:data:`unfinished.RECORD_DIR`, #1295). ``found`` says how each entry under the bundle root
+    differs from launch in ``now``: what lies there is taken out of it, named, and returned.
+
+    This Do's own record, which the driver writes after the root was recorded, is no change.
+    Any other is, as one that is gone would hide that its bundle is held: it is named as the
+    record it is, on a line for each bundle, not as a change to that bundle, and one path of it
+    is returned. A lock file counts with the record beside it, and one that was made shows that
+    a record came and went.
+
+    Whatever else differs there, the directory itself with it, says nothing of any bundle: a
+    lock that a beat long over left, a file no beat makes, another mode. It gets one line, with
+    the way out, and the directory's own path is returned. Its times alone, which change as
+    this Do's own record is written, are no change."""
+    root, was, at = rec.root, rec.ids, unfinished.RECORD_DIR
+    for rel in rec.beat:
+        found.pop(rel, None)
+    there = {rel: found.pop(rel) for rel in sorted(found) if rel.split("/", 1)[0] == at}
+    then, here = was.get(at), now.get(at)
+    seen = here is not None and stat.S_ISDIR(here[2]) and here[-1] != _CLOSED
+    itself = there.pop(at, None) is not None and not (
+        seen and (then is None or then[:3] == here[:3]))
+    beats: dict[str | None, list[str]] = {}
+    rest: list[str] = []
+    for rel, how in there.items():
+        name, record = rel[len(at) + 1:], f"{rel.rpartition('.')[0]}.json"
+        if unfinished.of_a_beat(name) and (how == "made" or record in was or record in now):
+            beats.setdefault(unfinished.whose(name), []).append(rel)
+        else:
+            rest.append(rel)
+    # Not there, though it may only be out of sight: the walk looks at nothing past a link, nor in
+    # a directory that is closed or cannot be listed.
+    said_as = {"made": "was made", "changed": "changed",
+               "gone": "is gone" if seen or here is None else "can no longer be seen there"}
+    if itself or rest:
+        said, more = [], ""
+        if itself:
+            modes = [f"{stat.S_IMODE(ident[2]):04o}" for ident in (then, here) if ident]
+            said.append("it is gone" if here is None else
+                        "a symbolic link stands in its place" if stat.S_ISLNK(here[2]) else
+                        "what stands in its place is no directory" if not stat.S_ISDIR(here[2])
+                        else "another directory stands in its place"
+                        if then is not None and then[:2] != here[:2] else
+                        f"its mode {f'was {modes[0]} and ' if then else ''}is {modes[-1]}")
+        if rest and seen:
+            said.append("files there that are no record differ: " + ", ".join(
+                f"{json.dumps(rel[len(at) + 1:])} {said_as[there[rel]]}"
+                for rel in rest[:_SIBLING_PATHS_SHOWN])
+                + (f" and {len(rest) - _SIBLING_PATHS_SHOWN} more"
+                   if len(rest) > _SIBLING_PATHS_SHOWN else ""))
+        if not beats:
+            more = (" No other bundle's record there differs from launch." if seen else
+                    " No other bundle had a record there at launch.")
+        if here is not None and not seen and not stat.S_ISLNK(here[2]):
+            more += f" Every bundle reads {state.HELD} until the driver can look into it."
+        way_out = unfinished.ways_out(unfinished.Held(root / at, [], ""))
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — since the bundle root was recorded, just before this "
+                  f"unconfined builder launched, {json.dumps(str(root / at))}, the directory in "
+                  f"which beats keep their records, itself changed: {'; '.join(said)}.{more} "
+                  f"{way_out}, then re-run.", file=sys.stderr, flush=True)
+    for of, rels in beats.items():
+        how = "; ".join(f"{json.dumps(str(root / rel))} {said_as[there[rel]]}" for rel in rels)
+        with contextlib.suppress(Exception):
+            print(f"leaves: {d.name} — since the bundle root was recorded, just before this "
+                  "unconfined builder launched, the record of a beat on "
+                  f"{of or 'another bundle, which its name does not tell,'} changed: {how}. That "
+                  "is not that bundle itself, but it says whether what is in it may be taken for "
+                  "evidence, so its state must not be trusted: check it by hand, as nothing was "
+                  f"undone or written there. {_SIBLINGS_SERIAL}", file=sys.stderr, flush=True)
+    return [*([root / at] if itself or rest else []),
+            *(root / min(rels, key=lambda rel: not rel.endswith(".json"))
+              for rels in beats.values())]
 
 
 def _siblings_said(strayed: list[Path]) -> str:
-    """What a refusal says of the bundles :func:`_siblings_changed` named (#1038): never the
-    git-redirect wording, as those are separate findings."""
-    return (f"{json.dumps([str(p) for p in strayed])} — outside this Do's bundle, under the "
-            "bundle root — changed since it was recorded just before the builder launched, or "
-            f"could not be checked (named above): their state must not be trusted; {_SERIALLY}")
+    """What a refusal says of the bundles :func:`_siblings_changed` named (#1038), and of the
+    records and their directory (#1295): never the git-redirect wording, as those are separate
+    findings."""
+    where = [p for p in strayed if p.name == unfinished.RECORD_DIR]
+    records = [p for p in strayed if p.parent.name == unfinished.RECORD_DIR]
+    bundles = [p for p in strayed if p not in where and p not in records]
+    said = []
+    if bundles:
+        said.append(f"{json.dumps([str(p) for p in bundles])} — outside this Do's bundle, under "
+                    "the bundle root — changed since it was recorded just before the builder "
+                    "launched, or could not be checked (named above): their state must not be "
+                    "trusted")
+    if records:
+        said.append(f"{json.dumps([str(p) for p in records])} — the record of a beat on another "
+                    "bundle — changed since the bundle root was recorded just before the builder "
+                    "launched, or could not be checked (named above): the state of the bundle it "
+                    "is of must not be trusted")
+    if said:
+        said.append(_SERIALLY)
+    if where:
+        said.append(f"{json.dumps(str(where[0]))} — the directory in which beats keep their "
+                    "records — itself changed since the bundle root was recorded just before the "
+                    "builder launched (named above, with the way out): the driver has to be able "
+                    "to read and write there before a re-run")
+    return "; ".join(said)
 
 
 def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
@@ -5678,9 +5832,10 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # else changed while it was read is taken again (`_Raced`). A root that does not
         # stand, this bundle not under it, a link to a directory there, what cannot all be
         # recorded (`_Unwalked`) or a root that changed on every try refuses Do here, before
-        # the attempt is counted; nothing the driver writes from here to the spawn lies there
-        # (the attempt ledger and the rubric snapshot are this bundle's, the lane's launch
-        # record lies beside the lane).
+        # the attempt is counted; nothing the driver writes from here to the spawn lies there but
+        # this Do's own record (`_open_window`), which that check tells from any other (the attempt
+        # ledger and the rubric snapshot are this bundle's, the lane's launch record lies beside
+        # the lane).
         watch = _sibling_record(d, cfg) if launch.unconfined else None
         if launched is not None:
             # The launch, on disk beside the lane before the builder is spawned (#1052): a
@@ -5717,6 +5872,14 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             raise _refuse(d, f"the claude builder's seed no longer reads back as the driver "
                              f"wrote it: {why}; it is never run on a seed the driver could not "
                              "verify, and was not started.")
+        # Last of all, that listing goes on disk too (#1295): a driver killed from here on, before
+        # it has judged what the builder left, leaves a bundle that is held if any of it
+        # changed, never one that reads as what was planted in it. Each way this Do ends closes
+        # it (`_bring_in`, `_after_builder_line`).
+        try:
+            hold.window = run["window"] = _open_window(d, unfinished.DO, before, owned)
+        except unfinished.Unrecorded as exc:
+            raise _refuse(d, f"the builder was not started: {exc}.") from exc
     except BaseException:
         _drop_output_dir(cfg, out)  # nothing was launched: nothing in it is the builder's
         raise
@@ -5730,6 +5893,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
     outside: list[Path] = []  # …in other bundles, for an unconfined builder (#1038)
     unseeded: list[str] = []  # …and in the seed (#1054)
     unfresh: list[str] = []   # …and in a codex builder's TMPDIR (#1031)
+    unrecorded: list[str] = []  # …and in this Do's own record (#1295)
 
     def prompt_for(attempt: int) -> str:
         nonlocal spent
@@ -5760,6 +5924,12 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             # still names it. A retry is not spawned unless the new one reads back empty.
             if launch.tmp is not None and (why := _fresh_builder_tmp(launch.tmp)):
                 unfresh[:] = [why]
+                raise _RetryHalt(attempt)
+            # Last, as at launch: this Do's own record is still on disk (#1295). The attempt
+            # before may have changed it or taken it away, and a driver killed during the retry
+            # would then leave a bundle that nothing holds.
+            if hold.window is not None and (why := hold.window.stands()):
+                unrecorded[:] = [why]
                 raise _RetryHalt(attempt)
         spent = attempt
         if attempt == 1:
@@ -5809,8 +5979,9 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         # landed inside a put-back (#920) — or the lane held what the check before a retry
         # refuses (`between`, #1052), an unconfined attempt changed another bundle
         # (`outside`, #1038), a claude builder's seed no longer read back as the driver
-        # wrote it (`unseeded`, #1054), or a codex builder's TMPDIR could not be made
-        # afresh (`unfresh`, #1031) — so attempt N was not spawned. The refusal is
+        # wrote it (`unseeded`, #1054), a codex builder's TMPDIR could not be made afresh
+        # (`unfresh`, #1031), or this Do's own record is gone and could not be written again
+        # (`unrecorded`, #1295) — so attempt N was not spawned. The refusal is
         # the driver's, not the builder's: `_RetryHalt` got past the wrapper's `except
         # Exception`, so no record was settled to say the builder failed, and this clean-up
         # and its one line are the only ones. An interrupt that landed inside a put-back
@@ -5824,6 +5995,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
             f"{unseeded[0]}" if unseeded else
             "the codex builder's TMPDIR, which each retry gets afresh, "
             f"{unfresh[0]}" if unfresh else
+            f"the record of this Do {unrecorded[0]}" if unrecorded else
             "the bundle could not be shown to read as it did at launch")
         how = (f"failed on attempt {halt.attempt - 1} and was stopped before attempt "
                f"{halt.attempt} started" if hold.stopped is not None else
@@ -5835,7 +6007,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
         _drop_output_dir(cfg, out, only_if_empty=True, seed=seed)
         refused = _refuse(d, line or (
             f"after the builder failed on attempt {halt.attempt - 1}, {why}, so attempt "
-            f"{halt.attempt} was not started and nothing was copied in."))
+            f"{halt.attempt} was not started and nothing was copied in.{hold.judged()}"))
         hold.raise_stopped()
         raise refused from None
     except OSError as unwritable:
