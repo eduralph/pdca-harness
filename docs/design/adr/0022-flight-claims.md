@@ -8,6 +8,11 @@ tags:
 ---
 # 0022. A bundle in flight is claimed by a leased ref in the instance repository; its progress is read from that claim
 
+## Where this stands
+
+Nothing of this is built (#963, milestone 0.70). What exists is the drive claim on one
+host (`template/src/pdca_harness/drive_claim.py`), which the Context describes.
+
 ## Context
 
 An instance's bundles are driven from more than one place. `pdca flow` runs on an operator's
@@ -35,7 +40,7 @@ The one place every driving location already reaches is the instance's git remot
 cross-host claim has to work with what that remote offers: an atomic compare-and-swap on
 refs (`git push --force-with-lease`). It must not depend on one forge's API, because
 instances may live on GitHub, Codeberg or a self-hosted Forgejo. And it must keep the
-driver stdlib-only (ADR-0008).
+driver stdlib-only (ADR-0024).
 
 ## Decision
 
@@ -88,8 +93,9 @@ The commit's tree holds one file, `claim.json`:
 | `touches` | reserved: path globs the bundle expects to change; empty until the issue-selection advisory consumes it |
 
 Every field is written by deterministic driver code. No leaf writes or edits the claim, in
-keeping with the rule ADR-0004 sets for §9. A leaf holds no credential that can push to the
-instance remote (ADR-0021 §3), and the push guard (#962) judges ref-deleting pushes.
+keeping with the rule ADR-0004 sets for §9. A bug-track leaf holds no credential that can
+push to the instance remote (ADR-0021 §3). For the other leaves see the third **[OPEN]**
+below.
 
 A reader MUST ignore fields it does not know. A claim with an unknown major `schema`
 version, or one that does not parse, counts as **live** until its ref's commit is older
@@ -146,6 +152,12 @@ would announce work in progress, and it adds a write the driver would have to fe
 **[OPEN]** The CSV batch's Plan session runs before the batch takes any claim
 (`drive_claim.py:42-46`). Decide whether Plan takes flight claims on the ids it is about to
 plan, or whether this gap stays documented as it is for drive claims.
+
+**[OPEN]** What keeps a leaf from deleting or rewriting a flight ref. This ADR counted on a
+push guard that would judge ref-deleting pushes (#962). That issue was closed as not
+planned, because host branch protection and the builder's confinement cover a push to a
+branch. Branch protection rules name branches, and `refs/pdca/*` is not one; an interactive
+leaf of an ordinary cycle runs with the operator's git login (architecture §8.10, #551).
 
 ## Consequences
 

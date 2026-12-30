@@ -7,35 +7,47 @@ tags:
 ---
 # 5. Building block view
 
-> Living document. The modules of `template/src/pdca_harness/` (43,718 lines at `ff0cedb`;
-> 28,046 at `d6057eb`, when this chapter was first written) and what each is responsible for.
-> Open questions are marked **[OPEN]** inline.
+> Living document. The modules of `template/src/pdca_harness/` (49,128 lines in 51 files at
+> `02a45db`, 2026-12-25; 28,046 at `d6057eb`, when this chapter was first written) and what
+> each is responsible for. Open questions are marked **[OPEN]** inline.
 
 ## 5.1 Components
 
 Grouped by the layer of the [target architecture](../proposals/accepted/0002-target-architecture.md)
 each will move to. Today the three concerns — what the harness *knows*, *decides* and *does* —
-are interleaved, mainly in `flow.py`, `leaves.py`, `integrate.py` and `assemble.py`.
+are interleaved, mainly in `flow.py`, `leaves.py`, `integrate.py` and `assemble.py`. Every
+module is listed once, with its line count at `02a45db`.
 
 | Target layer | Modules today (lines) | Responsibility |
 |---|---|---|
-| Records | `state.py` (522), `brief.py` (382), `signoff.py` (423), `assemble.py` (1,081), `rubric.py` (282), `record.py` (229) | Read state from files; say which beat owns which bundle file (`state.EVIDENCE_OWNERS`); parse briefs and §6/§9; assemble `SUMMARY.md`; commit finished bundles. |
-| Machine | `driver.py` (494), `flow.py` (5,382) | Advance a bundle one beat (`driver`); run whole batches (`flow`). Two drivers exist for one state machine (`flow.flow` and `flow_ids`). |
-| Effects | `leaves.py` (11,470), `gates.py` (1,045), `progress.py` (1,125), `worktree.py` (1,563), `publish.py` (1,708), `sources.py` (324), `families.py` (713), `drive_claim.py` (303), `sweep.py` (404) | Invoke model CLIs with heartbeat and memory caps; confine each leaf and stage, copy in and put back what a builder touches; run gates; manage worktrees and lane git; open draft PRs; fetch tracker sources; per-bundle claims. |
+| Records | `state.py` (562), `brief.py` (382), `signoff.py` (631), `assemble.py` (1,297), `rubric.py` (282), `record.py` (229) | Read state from files; say which beat owns which bundle file (`state.EVIDENCE_OWNERS`); parse briefs and §6/§9; assemble `SUMMARY.md`; commit finished bundles. |
+| Machine | `driver.py` (535), `flow.py` (5,601) | Advance a bundle one beat (`driver`); run whole batches (`flow`). Two drivers exist for one state machine (`flow.flow` and `flow_ids`). |
+| Effects | `leaves.py` (8,254), `do_safety.py` (1,961), `leaf_confine.py` (1,678), `publisher_confine.py` (554), `checkout_baseline.py` (824), `gates.py` (2,110), `progress.py` (1,355), `worktree.py` (1,595), `publish.py` (1,823), `targets.py` (55), `sources.py` (324), `families.py` (892), `drive_claim.py` (305), `sweep.py` (431) | Invoke model CLIs with heartbeat and memory caps (`leaves`); stage, copy in and put back what a builder touches (`do_safety`); confine the Check leaves (`leaf_confine`) and the publisher (`publisher_confine`); read a target checkout's git configuration and hooks around a publisher session (`checkout_baseline`); run gates and refuse a run that wrote to its bundle; manage worktrees and lane git; resolve a brief's target and open draft PRs; fetch tracker sources; per-bundle claims. |
 | Roles | prompts and stubs inside `leaves.py`; `agents/*.md` in the template | What each leaf is told and what it may see. |
-| Policies | `sizing.py` (565), `size_signal.py` (522), `autoiterate.py` (472), `plan_policy.py` (297), `dependency_halt.py` (270), `split.py` (1,340) | Size estimate and signal, auto-iterate eligibility, Plan-exit checks, external-dependency adjudication, splitting. |
-| Orchestration | `waves.py` (630), `integrate.py` (3,408), `merge.py` (1,073), `merged.py` (311), `revert.py` (176), `lane.py`, `queue.py`, `preflight.py` | Wave levelling; the stack-mode integration line, per-bundle bases, the pre-wave carry and the continued-line refresh; merge mode; merged-prerequisite and revert detection; lanes. |
-| Act and housekeeping | `act.py` (873), `triage.py` (613), `cleanup.py` (676), `handoff.py` (695), `revalidate.py`, `drift.py` | Act index and log; PR-review triage into the ledger; tracker cleanup; interactive-session hand-off and exit contracts. |
-| Entry and config | `cli.py` (1,606), `config.py` (1,006), `doctor.py` (1,068), `guard.py`, `registry.py`, `manual_test.py` | The `pdca` command; `pdca.toml`; environment and sandbox-posture checks; the STOP-discipline guard; `pdca try`. |
+| Policies | `sizing.py` (565), `size_signal.py` (522), `autoiterate.py` (488), `plan_policy.py` (297), `dependency_halt.py` (270), `split.py` (1,340) | Size estimate and signal, auto-iterate eligibility, Plan-exit checks, external-dependency adjudication, splitting. |
+| Orchestration | `waves.py` (657), `integrate.py` (3,371), `integ_tree.py` (57), `merge.py` (1,076), `merged.py` (317), `revert.py` (176), `hold.py` (720), `lane.py` (28), `queue.py` (50), `preflight.py` (55) | Wave levelling; the stack-mode integration line, per-bundle bases, the pre-wave carry and the continued-line refresh; the integration worktree's name and lock; merge mode; merged-prerequisite and revert detection; which bundles a run holds; lanes. |
+| Act and housekeeping | `act.py` (873), `triage.py` (613), `cleanup.py` (676), `handoff.py` (695), `revalidate.py` (146), `drift.py` (116) | Act index and log; PR-review triage into the ledger; tracker cleanup; interactive-session hand-off and exit contracts. |
+| Entry and config | `cli.py` (1,676), `config.py` (1,059), `doctor.py` (1,312), `guard.py` (91), `registry.py` (89), `manual_test.py` (104), `__init__.py` (9) | The `pdca` command; `pdca.toml`; environment and sandbox-posture checks; the STOP-discipline guard; `pdca try`. |
 
-Three modules took most of the growth since `d6057eb`. `leaves.py` (4,706 → 11,470) gained the
-builder's staging, the per-family builder sandboxes and the seeded Check-leaf policies;
-`integrate.py` (990 → 3,408) the per-bundle bases, the fold's revert and rewrite checks and
-the continued-line refresh; `flow.py` (2,834 → 5,382) the holds that replace a stopped run.
-#1059 (0.70) splits `leaves.py`.
+`leaves.py` grew from 4,706 lines at `d6057eb` to 11,470 at `ff0cedb` (2026-12-11), with the
+builder's staging, the per-family builder sandboxes and the seeded Check-leaf policies. #1059
+then moved the safety and confinement code out of it, into `do_safety.py`,
+`leaf_confine.py` and `publisher_confine.py`. `leaves` imports each, and none imports
+`leaves` when it loads; two still reach it at run time through `publish` (#1211). That is
+a split along today's shapes, not a migration step; `leaves.py` still holds the runner, the
+prompts and the stubs. `integrate.py` (990 → 3,371) took the
+per-bundle bases, the fold's revert and rewrite checks and the continued-line refresh;
+`flow.py` (2,834 → 5,601) the holds that replace a stopped run; `gates.py` doubled since
+`ff0cedb` (1,045 → 2,110) with the gate rows that run once, on the round that reaches
+sign-off, and the rule that a gate run records only what the driver captured (#909). #1219, #1220 and #1221 ask for the same kind of split of
+`flow.py`, `integrate.py` and `do_safety.py`.
 
-**[OPEN]** The module graph is cyclic (eighteen `# avoid an import cycle` sites). Steps 2–4 of
-the migration remove the cycles by giving each layer one direction of call.
+**[OPEN]** The module graph is cyclic: twelve lazy imports carry a comment that they avoid an
+import cycle, most of them of `publish`, which imports `leaves` when it loads. Calls also run
+against the layers: `state.state` asks `hold` before it reads a file. Steps 2–4 of the
+migration remove the cycles by giving each layer one direction of call; #1224 asks for a
+check that the upward imports can only shrink, and #1223 for one that fails when a module
+has no row in the table above.
 
 ## 5.2 Build-time components
 
@@ -43,7 +55,7 @@ the migration remove the cycles by giving each layer one direction of call.
 |---|---|
 | `copier.yml`, `template/**/*.jinja` | The template and its questions. |
 | `template/PCDA/quality-cycle/` | The model specification, vendored into every instance. |
-| `template/tests/` (about 3,900 tests in 154 files) | Offline driver suite; runs every leaf as a stub. |
+| `template/tests/` (about 4,400 tests in 171 files) | Offline driver suite; runs every leaf as a stub. |
 | `tests/` (root) | Renders the template with Copier, runs `copier update` from the previous release on the same line, and checks the workflow rules. |
 | `tools/live/stack_mode_live.py` | Runs stack mode against a private GitHub sandbox with fixed patches; started by hand, never by CI. |
 | `.github/` | Workflows, the docs checks (`docs-check/`), the triage job (`triage/`) and the list of required checks. |

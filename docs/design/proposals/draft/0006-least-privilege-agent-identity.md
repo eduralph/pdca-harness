@@ -16,6 +16,8 @@ tags:
 > is never edited — a later proposal supersedes it, recorded in `../proposals/README.md`.
 > If a decision is foundational rather than a change, it may instead warrant an ADR.
 
+Code references in this proposal are to `main` @ `02a45db`.
+
 ## Motivation
 
 The loop's GitHub writes (publish, records, reverts) run in the driver's own process with
@@ -24,11 +26,15 @@ maintainer: every repository, every setting, `.github/workflows/**` included. A 
 misled by an issue, a comment or a dependency, or a driver bug, therefore acts with
 the maintainer's full reach.
 
-One instance has already narrowed this. client-rust-pdca's ADR-0006 runs unattended loops as
-a separate OS user (`crpdca`) holding one fine-grained token that is limited to three
-repositories (contents, pull requests, issues). Its sandboxes keep every model leaf and gate
-away from any git credential (ADR-0007), and `doctor` proves the split (`token-scope`,
-`loop-user`). Nothing in the template carries this, and three gaps remain even there:
+One instance has already narrowed this. It runs its unattended loops as a separate OS user
+holding one fine-grained token that is limited to a few repositories (contents, pull
+requests, issues). Its sandboxes keep every model leaf and gate away from any git
+credential, and `doctor` rows of its own prove the split (the token's scope, the loop
+user). The template carries part of the sandbox side: credential read-denies and unset
+tokens for the Check leaves' commands (`template/src/pdca_harness/leaf_confine.py:222-236`)
+and a scrubbed environment for the publisher leaf
+(`template/src/pdca_harness/publisher_confine.py:51-64`). It carries neither the separate
+user, the token nor those rows, and three gaps remain even there:
 
 - **A personal token is long-lived and tied to a person.** It sits on disk for a quarter, and
   commits and pull requests carry a human identity, so bypass lists and review rules cannot
@@ -42,8 +48,8 @@ away from any git credential (ADR-0007), and `doctor` proves the split (`token-s
   `scripts/`, the secret guard and the workflows are changed by the same pull requests as
   everything else, reviewed the same way.
 
-ADR-0021's driver container adds a fourth credential of the same kind: a deploy key with
-write access, which can change workflow files.
+ADR-0021's driver container (§4) adds credentials of the same kind, among them a deploy key
+with write access, which can change workflow files.
 
 ## Threat model
 
@@ -72,10 +78,11 @@ Out of scope, each an assumption the design rests on rather than a threat it def
 - **The loop host.** The loop user gains no privilege beyond its own (root, the key user,
   another loop user), and the host holds no credential of the maintainer's that the loop
   user can read. How a host is hardened, and how that is checked, is the **loop-host
-  baseline**, a separate proposal
-  ([#965](https://github.com/eduralph/pdca-harness/issues/965)); this design only consumes its verdict
+  baseline**, which is to be a proposal of its own
+  ([#965](https://github.com/eduralph/pdca-harness/issues/965), an open issue with no
+  document yet; open question 9); this design only consumes its verdict
   (section 6). In practice: a dedicated host on which the maintainer's own keys and tokens
-  never were.
+  never were (open question 4 on the setup commands the maintainer runs there).
 - **The maintainer**: their own machine, account and second factor, and their own actions
   on their repositories.
 - **GitHub, n8n and ntfy themselves**, and the hosts n8n and ntfy run on.
@@ -96,14 +103,16 @@ this model, or one already listed there, is recorded there rather than designed 
 
 Each owner the loops write to (getwyrd, Ralphovi, eduralph) gets its **own** GitHub App
 (working names `pdca-bot-getwyrd`, …), installed only on that owner and limited to the
-repositories of that owner's instances and targets.
+repositories of that owner's instances and targets. An instance that contributes through a
+fork to a repository of another owner is not covered yet (open question 2).
 
 - **The private key is the long-lived credential.** It signs the JWT that mints installation
   tokens for every installation of its App, so its reach is exactly that App's installation:
   one owner's listed repositories, with the permissions of section 2. One App per owner keeps
   a stolen key from reaching the other owners. The key is readable only by a separate key
   user, never by the loop user that runs the driver and its model leaves (section 5), rotated on a schedule (GitHub allows several active keys, so rotation has no gap),
-  and revoked in the App settings if exposed. The key user holds the App's **only** key:
+  and revoked in the App settings if exposed. The key user holds the App's **only** key
+  (the auditor App of section 2 differs in one point: n8n holds a copy of its key, section 6):
   GitHub offers no API that lists an App's keys, so `pdca setup-identity` and every
   rotation print the minter key's SHA-256 fingerprint for the maintainer to compare with
   the App settings page, which must show that key alone (two during a rotation). The App
@@ -114,7 +123,8 @@ repositories of that owner's instances and targets.
   (n8n sends the reminder through ntfy), the maintainer checks both pages and records the
   date with `pdca setup-identity --attest`, which writes it to a file owned by the key user
   (the command runs through `sudo -u <owner>-keys` from the maintainer's own login, never
-  as the loop user). The minter refuses to mint once that date is older than 35 days, and
+  as the loop user; open question 4 on where that command's code comes from).
+  The minter refuses to mint once that date is older than 35 days, and
   `doctor` reports it. Section 4's known limits record that the check is manual.
 - **Tokens are short-lived.** The driver mints installation tokens just in time, scoped down
   to the repositories the run touches and to **exactly** section 2's permissions (the
@@ -124,7 +134,8 @@ repositories of that owner's instances and targets.
   while a bundle runs for hours (the median was 6.1 hours in proposal 0001), so the driver's
   GitHub client mints a fresh one before each authenticated call once the current one is
   older than 50 minutes; a call that still meets an expired token re-mints once and retries.
-  Model leaves and gates are not handed key or token. The driver never puts the token in its
+  Model leaves and gates are not handed key or token (open question 5 on the leaves and
+  instance scripts that call `gh` today). The driver never puts the token in its
   own environment: git gets it from a credential helper, invoked with
   `-c credential.helper= -c credential.helper=<driver helper>` so that the empty entry resets
   any system, global or repository helper that could otherwise store the token, and each
@@ -181,9 +192,13 @@ repositories of that owner's instances and targets.
   A check made before a git call cannot protect that call if a leaf can rewrite the config
   in between. So the driver never runs git in a repository a leaf can write: it keeps its
   own clone, whose git directory lies outside every leaf's mount namespace, and takes a
-  leaf's work into it as **files of data**: a leaf's output is today an uncommitted
-  change that the publisher applies (`leaves.py`, `publish.py`), so the leaf hands over exactly one
-  **patch file**, written inside its own namespace: it stages everything in its worktree
+  leaf's work into it as **files of data**: a builder's output is today already one file,
+  `patch.diff`, which the model writes to its output directory
+  (`template/src/pdca_harness/leaves.py:5951-5954`), the driver copies into the bundle
+  (`template/src/pdca_harness/do_safety.py:882`) and publish applies with `git apply`
+  (`template/src/pdca_harness/publish.py:366`). So the leaf still hands over exactly one
+  **patch file**, written inside its own namespace (open question 3: proposal 0008 hands
+  over a git bundle instead): it stages everything in its worktree
   (`git add -A`, which takes new untracked files too and leaves out ignored ones) and
   writes `git diff --cached --binary --no-ext-diff --no-textconv <base>`, so commits it
   made, staged and unstaged edits and new files all end up in one diff against the base it
@@ -205,7 +220,8 @@ repositories of that owner's instances and targets.
   leaf's namespace, next to the minter. So every driver git call sets `core.hooksPath` to a
   root-owned directory holding only the hooks the driver runs (the secret guard's
   pre-commit, installed there from a reviewed copy), and the checkout's own hooks
-  directory is never used. The helper is the last line: it runs with `credential.useHttpPath=true`
+  directory is never used (proposal 0008 runs no hook from the driver's git at all; open
+  question 3). The helper is the last line: it runs with `credential.useHttpPath=true`
   and hands out a token only for host `github.com` and a path in the loop's repository
   allowlist, answering `quit=1` to anything else, so a redirect that slips past the check
   fails without the token leaving the machine. Every leaf starts with an environment scrubbed
@@ -215,8 +231,8 @@ repositories of that owner's instances and targets.
   `~/.config/gh`, an `XDG_CONFIG_HOME` elsewhere nor a profile setting can supply a stored
   login) and `GIT_TERMINAL_PROMPT=0`, while
   the model provider's key it needs (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) stays, in its own PID namespace
-  so it cannot read other processes' environments (section 5; ADR-0007's sandbox rules
-  stand).
+  so it cannot read other processes' environments (section 5; the sandbox rules a leaf
+  runs under today stand).
 - **The human is the author and signs off; the bot commits.** A token only authenticates the
   push and the API calls; the commit object keeps whatever identity git is configured with.
   The person who runs the loop sets the design, scope and acceptance, answers for the output
@@ -247,7 +263,10 @@ repositories of that owner's instances and targets.
   a commit without sign-off only when it is the `merge_commit_sha` GitHub reports for a
   merged pull request into that branch **and** has two parents (for a rebase merge,
   `merge_commit_sha` names the last rebased content commit, which needs its sign-off like
-  any other); any other unsigned commit fails. `squash` would
+  any other); any other unsigned commit fails. That is narrower than the check as it
+  stands, which skips every commit with two or more parents so that a merge-forward pull
+  request from a release line passes (`.github/workflows/dco.yml:35-40`, #1176); open
+  question 1 covers the difference. `squash` would
   instead write a new commit under the PR author's name from the PR title and body, so
   `merge` mode accepts only `merge_method = "merge"` or `"rebase"`, and `repo-settings.py`
   refuses `squash`. The driver records the line's tip
@@ -256,12 +275,17 @@ repositories of that owner's instances and targets.
   tip, so no half-made merge is left for the next fold.
 
   The same applies where `merge` mode brings a PR that fell behind up to date: today the
-  driver calls `gh pr update-branch`, which makes GitHub write a merge commit with no human
-  author or sign-off, and the `dco` check would reject it. A local merge of the base would
+  driver calls `gh pr update-branch` (`template/src/pdca_harness/merge.py:980`), which makes
+  GitHub write a merge commit with no human author or sign-off. The `dco` check as it
+  stands skips that commit like every other merge commit
+  (`.github/workflows/dco.yml:35-40`); the narrow exemption above would reject it. A local
+  merge of the base would
   not work either: when the base gained a workflow change, pushing that merge commit
   counts as a workflow edit, which the App's token may not make. The driver therefore
   **rebases** the PR branch onto the new base when the base gained no workflow change since
-  the branch's merge base: each commit is re-created with its author, trailers and the bot
+  the branch's merge base (open question 1: accepted proposal 0007 rules out any rebase,
+  and the refusal named here would also meet the base merges the driver pushes elsewhere):
+  each commit is re-created with its author, trailers and the bot
   as committer, and the driver pushes with `--force-with-lease` to the commit it rebased
   from. The driver namespaces allow force-pushes for this, as `pdca-integration/*` already
   does; the push dismisses stale approvals as usual. When the base **did** gain a workflow
@@ -304,7 +328,8 @@ repositories of that owner's instances and targets.
   name without the human's signing key, so they stay unsigned; with GitHub's vigilant mode
   on they show as "Unverified", and the committer field and trailer are what mark them as the
   loop's. A ruleset that requires signed commits cannot be used on branches the loop pushes to.
-- The Apps replace the personal token of ADR-0006 and the deploy key of ADR-0021 §4.
+- The Apps replace the fine-grained personal token an instance's loop user holds today and
+  the deploy key of ADR-0021 §4 (open question 7 on that section's other credentials).
 
 ### 2. Permissions
 
@@ -351,6 +376,14 @@ Everything here works on GitHub's free plan; PDCA cannot assume a paid one. `mai
 proposal means the instance's `[project].default_branch` (default `main`); `repo-settings.py`,
 the environment policies and the `doctor` rows all take the name from there.
 
+Two templates are involved, and this section draws on both. `repo-settings.py` and the
+`dco`, `docs-check`, `docs-immutability` and `require-linked-issue` workflows belong to the
+project template (`.github/required-checks.txt:2-3` names `scripts/repo-settings.py` there).
+The Copier template under `template/` renders one workflow
+(`template/.github/workflows/check-gates.yml.jinja`) and no `dco` check, no
+`.github/required-checks.txt` and no `CODEOWNERS`. Which of the two ships each piece below
+is open question 11.
+
 - **Public repositories only.** Branch protection and rulesets are enforced on public
   repositories on every plan, but not on private repositories of a free personal account. The
   App is therefore installed only where they are enforced; `doctor` fails an
@@ -361,7 +394,8 @@ the environment policies and the `doctor` rows all take the name from there.
   configured base need not be GitHub's undeletable repository default). The same ruleset
   covers every other branch a brief may target (`Repo + branch target`, such as
   `release/1.x`): `repo-settings.py` takes them from `[publisher].target_branches`
-  (default: only `main`), and the driver refuses a brief whose target is not listed there
+  (default: only `main`; open question 13 on instances with more than one target
+  repository), and the driver refuses a brief whose target is not listed there
   before writing anything. No bypass for the App, required status
   checks from `.github/required-checks.txt` with the strict policy (the PR must be up to date
   with its base branch, `main` or the listed target it merges into, so every check reruns
@@ -376,6 +410,9 @@ the environment policies and the `doctor` rows all take the name from there.
 - **What `CODEOWNERS` covers follows the instance's `[driver].wave_mode`.** PDCA's opt-in
   `merge` mode merges each non-final wave's PR itself so the next wave can build on it (the
   final wave's PR stays a draft for the maintainer); `stack` mode, the default, merges nothing.
+  A third value, `none` (`template/src/pdca_harness/config.py:829-832`,
+  `template/pdca.toml.jinja:149-166`), merges nothing either; the table and the `doctor`
+  rule below do not cover it yet (open question 12).
 
   | `wave_mode` | `CODEOWNERS` covers | The App can merge |
   |---|---|---|
@@ -397,11 +434,13 @@ the environment policies and the `doctor` rows all take the name from there.
   `**/CLAUDE*.md`, `**/GEMINI*.md`, `**/.claude/**`, `**/.codex/**`, `**/.gemini/**`, the
   directory entries themselves (`**/.claude`, `**/.codex`, `**/.gemini`, so adding one as a
   symlink is a governed change too), and
-  the instruction and settings paths of every other family `families.py` configures, which
-  `doctor` takes from that registry so a new family cannot be missed), and every document those prompts tell the agents to obey (`docs/**` and
+  the instruction and settings paths of every other family `families.py` configures; that
+  registry holds no such paths today (`template/src/pdca_harness/families.py:34-101`), so it
+  gains them, and `doctor` takes them from there so a new family cannot be missed), and
+  every document those prompts tell the agents to obey (`docs/**` and
   `PCDA/**` in an instance, which today covers `docs/INTEGRATION.md`, `docs/principles.md`,
   `docs/fork-discipline.md` and `PCDA/quality-cycle.md`). Without this, a merged PR could
-  change the driver that holds the App key, switch off a gate or rewrite the agents'
+  change the driver that draws the App's tokens, switch off a gate or rewrite the agents'
   instructions before the maintainer sees it. Because prompts gain references over time,
   `doctor` follows references transitively: starting from every instruction file above and
   the files under `agents/**`, it collects every repository path they name, then
@@ -438,7 +477,9 @@ the environment policies and the `doctor` rows all take the name from there.
   can turn an ordinary directory into a governed one, and a submodule update replaces every
   file under its mount path while Git and GitHub see only the one gitlink, so `CODEOWNERS`
   patterns written for files inside it (`vendor/policy/AGENTS.md`) never match; such a PR
-  waits for the maintainer. Coverage is judged on the file GitHub actually
+  waits for the maintainer. These refusals are the driver's own, which the threat model
+  takes to be under the adversary's control (open question 8). Coverage is judged on the
+  file GitHub actually
   uses, not on a local parse: the check takes the first of `.github/CODEOWNERS`,
   `CODEOWNERS` and `docs/CODEOWNERS` that exists on that branch (GitHub's order), requires
   it to be under GitHub's 3 MB limit, and requires
@@ -462,7 +503,8 @@ the environment policies and the `doctor` rows all take the name from there.
   of `[publisher].fix_branch_pattern` and `feature_branch_pattern` (defaults `fix/*`,
   `enhancement/*`; force-pushes allowed, for the rebase that refreshes a PR in section 1),
   `pdca-integration/*` for stacked batches (force-pushes allowed there, as
-  `integrate.py` requires), `revert/*` for `pdca revert`, the bug track's branches, and
+  `integrate.py` requires), `revert/*` for `pdca revert`, the bug track's branches
+  (`bug/*` and `bugfix/*` in ADR-0021 §4), and
   `[records].branch` (default `records/*`) when records are published as pull requests, and
   `pdca-doctor/*` for the probe of section 6. Every configured pattern must start with a
   fixed, non-empty prefix ending in `/` (`fix/`, not `{id}-{slug}`) that overlaps neither
@@ -505,8 +547,12 @@ the environment policies and the `doctor` rows all take the name from there.
     data. The tests themselves are the pull request's (they are what it changes), so a
     base-loaded `test-inventory` check fails when the pull request deletes, renames, skips or
     marks as expected-failure a test that exists on the base; such a pull request waits for
-    the maintainer in both modes. The template's `docs-check`, `render-check` and
-    `template-test` move to this pattern.
+    the maintainer in both modes. Of this repository's checks, `docs-check` already runs
+    the base commit's copy of its two checker scripts, but falls back to the pull request's
+    copy when a checker is not on the base (`.github/workflows/docs-check.yml:55-84`); it
+    moves to the whole-closure pattern and loses the fallback. `render-check` renders and
+    tests the pull request's own template and is not a required check today
+    (`.github/required-checks.txt:4-7`); it moves to this pattern if it becomes one.
 - **Tags and releases.** A tag ruleset on `refs/tags/**` restricts creation, update and
   deletion to the maintainer, with **no bypass for anyone else**, GitHub Actions included.
   **Immutable releases** are on for every repository (`PUT /repos/{repo}/immutable-releases`;
@@ -594,7 +640,8 @@ review aid, never the gate.
   bypass configured protection rules"): by default GitHub lets an administrator start
   waiting jobs past the protection rules, which would release secrets and OIDC tokens with
   no approval recorded and no cumulative review. No API sets or reads that setting (neither
-  the REST environment endpoints nor GraphQL's `updateEnvironment`, checked 20.11.2026), so
+  the REST environment endpoints nor GraphQL's `updateEnvironment`, checked 20.11.2026;
+  open question 14 records a later observation that needs confirming), so
   `repo-settings.py` cannot set it and the auditor cannot see it: when `repo-settings.py`
   creates an environment, it stops until the maintainer has turned bypass off in that
   environment's settings and confirmed it, and records the confirmation. Only an admin can
@@ -661,7 +708,8 @@ review aid, never the gate.
   The maintainer reviews against that range, never one `pdca` prints, so the review
   covers the whole range, not the final PR alone.
   This costs ADR-0017's issue triage its automatic run: it either waits for approval or
-  moves to the driver side, where the loop already holds a model key; the pilot decides.
+  moves to the driver side, where the loop already holds a model key; the pilot decides
+  (open question 6).
 - **OIDC trusts environments, not refs.** Any job, on any branch, can request an OIDC token.
   So every cloud trust policy pins the subject to an environment
   in GitHub's **immutable** format, which carries the owner and repository IDs
@@ -670,7 +718,8 @@ review aid, never the gate.
   after 15.07.2026 use that format by default; older ones are opted in (repository or
   organization OIDC setting) by `repo-settings.py` before the App is installed. Policies
   may additionally require the `repository_owner_id` and `repository_id` claims, as
-  ADR-0017's federation rule already does; never to a branch or to `ref:refs/heads/main`:
+  ADR-0017's federation rule already does; never to a branch or to `ref:refs/heads/main`
+  (the subject ADR-0017 §5 itself pins today; open question 6):
   `pull_request_target`, `issue_comment` and `workflow_run` jobs also carry `main` as their
   ref, even when the App caused the event. A token from a job outside a protected
   environment then matches no policy. These policies live with the cloud provider, out of
@@ -705,7 +754,7 @@ review aid, never the gate.
   review never saw. The auditor fails on any workflow that defines an environment job and
   has another trigger, and every approval notice names the run's event so the maintainer
   refuses any other. ADR-0017's issue triage, triggered by `issues`, is the pilot decision
-  above: it runs without an environment or moves to the driver side.
+  above: it runs without an environment or moves to the driver side (open question 6).
 - **Privileged jobs build clean**, and so does every job of their workflow: a job that
   feeds an environment job through `needs` outputs or same-run artifacts could otherwise
   restore a poisoned cache or another run's artifact and pass it on as same-run data. So
@@ -833,7 +882,8 @@ review aid, never the gate.
   token; only the review of the workflow and its dependencies keeps such a fetch out, and
   this is an accepted path for secret exfiltration.
 - **App keys are counted by hand.** No API lists an App's private keys, so that the key
-  user holds the only one rests on the maintainer comparing fingerprints on the App
+  user holds the only one (for the auditor App: the only one, of which n8n holds a copy)
+  rests on the maintainer comparing fingerprints on the App
   settings page at setup and at each rotation (section 1).
 - **Pages settings and content.** An old workflow with `pages: write` may change where a
   site is built from and publish something else; Pages holds no credential, the auditor
@@ -841,7 +891,8 @@ review aid, never the gate.
 - **Environment administrator bypass is confirmed by hand.** No API sets or reads
   "Allow administrators to bypass configured protection rules", so that it is off in every
   environment rests on the maintainer's confirmation when `repo-settings.py` creates the
-  environment; only an admin, the maintainer, can turn it back on (section 4).
+  environment; only an admin, the maintainer, can turn it back on (section 4). Open
+  question 14 asks whether this limit still holds.
 - **Repository-level runner scale sets** idle at zero runners are invisible to the runner
   APIs; that none exists rests on the maintainer's confirmation at setup.
 - **Enterprise runners.** The auditor cannot see enterprise runner groups; the rule that
@@ -861,9 +912,9 @@ review aid, never the gate.
 
 ### 5. The local side
 
-As in client-rust-pdca, generalized: one OS user per unattended loop (`setup-loop-user.sh`
-moves into the template), holding the pipx tools and the secret guard activated as that
-user (the `doctor` secret-guard row, #959, reports it).
+As in the instance the motivation describes, generalized: one OS user per unattended loop
+(the template gains a `setup-loop-user.sh` for it), holding the pipx tools and the secret
+guard activated as that user (the `doctor` secret-guard row, #959, reports it).
 
 The loop user holds **no ambient GitHub credential**: no `gh` login (`~/.config/gh/hosts.yml`),
 no `.git-credentials`, no credential helper or `http.*.extraHeader` in its global, system or
@@ -879,10 +930,10 @@ maintainer's `~/.ssh` and any `SSH_AUTH_SOCK` cannot be opened. Keys of
 the old setup are removed from the account outright, no `url.*.insteadOf` or
 `pushInsteadOf` rewrite, and every remote a plain `https://github.com/` URL with no
 credential in it. Otherwise a leaf or a compromised gate could skip the App and use an
-older, broader personal token or deploy key. Migration removes them (existing loop
-users hold the ADR-0006 personal token today) and, because a copy could sit in any file
+older, broader personal token or deploy key. Migration removes them (an existing loop
+user holds a fine-grained personal token today) and, because a copy could sit in any file
 the loop user can read (a backup, an `.env`) where no file check finds it, **revokes**
-them on GitHub: the ADR-0006 token and every other token that was ever stored on the loop
+them on GitHub: that token and every other token that was ever stored on the loop
 host are deleted in the maintainer's token settings, which `pdca setup-identity` walks the
 maintainer through and records; no API lists a user's own tokens, so section 4's known
 limits record that this is manual, and `doctor` fails on any it finds, checking
@@ -909,7 +960,9 @@ for repositories on the minter's own per-loop allowlist (a file owned by the key
 the caller cannot widen it); the minter logs every request. The minter is **not** one of the
 loop user's pipx tools: it is installed root-owned outside the loop user's home (its own
 virtual environment under `/opt`, its systemd unit and its interpreter included), so
-nothing the loop user can write is ever executed as the key user. For `doctor` it also answers the
+nothing the loop user can write is ever executed as the key user. That rule is stated for
+the minter only; `pdca setup-identity` and `repo-settings.py` also run as the key user, and
+where their code is installed is open question 4. For `doctor` it also answers the
 checks that need the App's JWT (`GET /app`, `GET /app/installations`) and returns their
 results, never the JWT.
 
@@ -927,20 +980,26 @@ As defence in depth, model leaves do not reach the minter at all: every leaf run
 mount and PID namespace (bubblewrap, as Claude Code's sandbox already uses) in which the
 socket's directory, the key user's files and the driver's processes do not exist. `doctor`
 checks this by starting a probe leaf the way the driver starts real ones and failing if that
-leaf can see the socket or any other process. Under the backends of the bug-track runner the same split holds (decision Q4): the
+leaf can see the socket or any other process. Not every leaf has such a namespace today
+(architecture §8.10 lists the gaps; open question 5).
+Under the backends of the bug-track runner the same split holds (decision Q4): the
 key sits with a minter running under its own identity, and the driver receives only
 tokens from it. Attended runs from
-the maintainer's account stay allowed and `doctor` keeps warning about them.
+the maintainer's account stay allowed. `doctor` has no row about them today
+(`template/src/pdca_harness/doctor.py`); it gains one that warns.
 
 Proposal 0008 ([draft](0008-per-role-os-users.md), #1198) narrows the single loop user
 further: the driver, the gates and the leaves run as separate OS users, and only the
-driver's user can reach the minter's socket.
+driver's user can reach the minter's socket. Its §3 also changes two things section 1
+specifies here, the hand-off and the hooks (open question 3).
 
 ### 6. Proof in `doctor`, not trust
 
 Each row reads what GitHub actually grants and fails when the answer is missing or
 ambiguous; none infers a restriction from an error it did not provoke. The rows run before
-every unattended run, so no proof is cached between runs.
+every unattended run, so no proof of theirs is cached between runs. Three checks outside
+these rows do keep a dated result, each named where it occurs: the workflow probe, the
+maintainer-side bypass check and the manual attestations of section 1.
 
 **With the agent App's own token** (it already has Metadata: read, which covers rulesets):
 
@@ -975,8 +1034,8 @@ every unattended run, so no proof is cached between runs.
   attestation) is stored owned by the key user or by root, outside every directory the
   loop user can write; `repo-settings.py` and `pdca setup-identity` write them from the
   maintainer's login through `sudo -u <owner>-keys`, never as
-  the loop user, and the minter refuses to run while any of them is writable by the loop
-  user.
+  the loop user (open question 4), and the minter refuses to run while any of them is
+  writable by the loop user.
 - **Minter allowlist**: the minter returns its effective per-loop allowlist, and the row
   fails unless it equals this loop's configured repositories exactly and is a subset of
   the owner-wide set; the installation covers every loop of the owner, but each loop's
@@ -1011,7 +1070,7 @@ every unattended run, so no proof is cached between runs.
   to `main`. Those lists are visible only with write access to the rulesets, so they are
   checked from the maintainer's side (below).
 - **Reach**: repository access to a canary repository outside the installation is refused
-  (the all-zero-ref probe of `token-scope` suffices for this one: it only asks whether the
+  (an all-zero-ref probe suffices for this one: it only asks whether the
   repository is reachable).
 - **Key files**: the agent and auditor keys are owned by the key user and unreadable to the
   loop user (`doctor`, running as the loop user, fails if it can open either), and nothing
@@ -1210,13 +1269,19 @@ agent App, and the row fails closed if it is not.
 
 ## Alternatives considered
 
-- **Fine-grained personal token (ADR-0006 as is).** Long-lived, tied to a person, and it acts
+- **Fine-grained personal token (the existing instance's setup as is).** Long-lived, tied to
+  a person, and it acts
   as that person for bypass lists. Kept as the fallback for an owner that cannot install an App.
 - **Machine user that works from a fork.** Fork pull requests run CI with no secrets, a
   read-only token and an approval gate, which is the strongest CI isolation. But the account
-  holds long-lived credentials, needs its own login and two-factor setup, and the loop's
-  fold, stack and revert flows assume branches in the target repository. Gated environment
-  secrets (section 4) reach nearly the same isolation without forks.
+  holds long-lived credentials and needs its own login and two-factor setup. The loop's
+  flows do not stand in the way: `stack` mode and `pdca revert` push to `origin`, which is
+  the fork under the Copier default `contribution_model = "fork"` (`copier.yml:154-160`,
+  `template/pdca.toml.jinja:121-135`, `template/src/pdca_harness/publish.py:396-408`,
+  `template/src/pdca_harness/revert.py:105-115`); only `merge` mode needs rights on the
+  target. Gated environment
+  secrets (section 4) reach nearly the same isolation without forks. How a fork instance
+  uses the App at all is open question 2.
 - **Deploy keys per repository.** Write access includes workflows and every branch, and there
   is no API probe of what a key can do.
 - **Only CODEOWNERS, no permission changes.** It catches what the maintainer reviews, but not
@@ -1225,32 +1290,40 @@ agent App, and the row fails closed if it is not.
 ## Graduation criteria
 
 1. **Pilot** on wyrd-pdca and its target wyrd, on a host that meets the loop-host
-   baseline (#965): agent App and auditor App installed, the
+   baseline (#965, not written yet; open question 9): agent App and auditor App installed, the
    instance's driver publishes through the agent App, rulesets and code owners applied,
    secrets moved into environments, and the daily n8n audit alerting through ntfy.
    Done when a full flow (plan to publish) runs on the App token, the `doctor` rows above
    pass and are shown to fail on a token with workflow or admin rights and on a ruleset that
    lists the App as a bypass actor, and `current_user_can_bypass` is confirmed to reach the
    agent App.
-2. **Template**: `repo-settings.py` applies the rulesets, `CODEOWNERS` matching `wave_mode`,
+2. **Template** (open question 11 on which of the two templates each piece lands in):
+   `repo-settings.py` applies the rulesets, `CODEOWNERS` matching `wave_mode`,
    immutable releases and the secret audit, and refuses an App installation on a repository
-   without enforced branch protection; `docs-check`, `render-check` and `template-test` load
+   without enforced branch protection; `docs-check`, and `render-check` if it becomes a
+   required check, load
    their checker closure from the base commit; the `dco` check requires a sign-off matching
    the author and rejects bot sign-offs, and every driver commit site authors and signs off as `[publisher].signoff` (instead of
    `-s`/`--signoff`), commits as the bot and adds the `Assisted-by` trailer;
-   `setup-loop-user.sh` and the App-token minting move into the template; the `doctor` rows
+   the template gains `setup-loop-user.sh` and the App-token minting; the `doctor` rows
    ship with tests against a stub API.
-3. **Roll out** to the other instances through `copier update`, one owner at a time.
+3. **Roll out** to the other instances through `copier update`, one owner at a time
+   (open question 11 on the pieces `copier update` does not carry).
 4. **Before acceptance**, the pilot records where ADR-0017's issue triage runs (approval
-   per run in its environment, or on the driver side) and the proposal is updated with it.
-5. An ADR records the decision; it supersedes ADR-0006's credential section in
-   client-rust-pdca and ADR-0021 §4's deploy key.
+   per run in its environment, or on the driver side) and the proposal is updated with it
+   (open question 6 on the choice, open question 9 on a pilot that precedes acceptance).
+5. An ADR records the decision. How it relates to ADR-0021 §4, which is still Proposed and
+   which proposal 0005 also revises, is open question 10.
 
 ## Security impact
 
-This narrows what an agent-controlled process can change. It adds one untrusted input: the
+This narrows what an agent-controlled process can change. It adds two untrusted inputs to
+a key-holding service under another OS user. One is what the minter's own checks
+read (section 6): API responses, workflow files and release data from repositories the
+adversary can write to, and the document n8n serves; how the minter bounds and parses
+those is open question 15. The other is the
 minter's Unix socket, which accepts requests from the loop user (possibly compromised,
-section 5) into a key-holding service under another OS user. The protocol is a fixed,
+section 5). The protocol is a fixed,
 versioned schema with a small set of request types (mint for a listed repository, run the
 named `doctor` checks), size and rate limits per request, repository names checked
 against the allowlist before any API call, no path, command or URL taken from the request,
@@ -1291,7 +1364,10 @@ this reach in full.
 
 Instances keep working on a personal token or the maintainer's login until they switch; the
 publisher takes the credential from configuration. Rulesets and code owners change what the
-maintainer must review, not what the loop produces. Workflows that read a repository secret
+maintainer must review, not what the loop produces. The credential change does reach the
+loop: a leaf or an instance script that calls `gh` finds no login, and `doctor`'s `gh` row,
+which asks for one today (`template/src/pdca_harness/doctor.py:1186-1190`), has to ask for
+the opposite under an App (open question 5). Workflows that read a repository secret
 on `pull_request` break, and moving the secret into an environment does not bring them back:
 environments admit only `main`, the listed target branches and release tags and need
 approval, so a PR check can never
@@ -1342,9 +1418,130 @@ check is never left depending on an environment.
 
 ## Open questions
 
-None of design; question 4 was settled on 14.11.2026 (below, under decisions). One
-placement is left to the pilot and must be recorded before acceptance (graduation step 4):
-where ADR-0017's issue triage runs.
+The design questions of the first draft are settled under the decisions above; its
+question 4 was settled on 14.11.2026. The questions below came up when the proposal was
+read against `main` @ `02a45db` and against the documents accepted or drafted since. Each
+is **[OPEN]**, and none is decided here.
+
+1. **[OPEN] Rebase in `merge` mode against "no rebase".** Section 1 replaces
+   `gh pr update-branch` with a rebase and a force-push, and narrows the `dco` exemption for
+   merge commits. Accepted proposal 0007 (§6) keeps `update-branch` for merge mode and says
+   "No rebase anywhere"; ADR-0023 repeats it, and `template/src/pdca_harness/merge.py:80-81`
+   gives the reason: a rebase rewrites the commits sign-off reviewed. The `dco` check as it
+   stands exempts every merge commit (`.github/workflows/dco.yml:35-40`, #1176), so nothing
+   rejects the `update-branch` commit unless the exemption is narrowed. Section 1 also says
+   GitHub refuses a pushed merge of a base that gained a workflow change. If that holds, it
+   meets the stack line's refresh merge too
+   (`template/src/pdca_harness/integrate.py:595-598`, #893), and the catch-up merges of
+   proposal 0007 (§2, §3), which this proposal does not handle; the pilot has to confirm
+   the refusal itself.
+2. **[OPEN] Instances that contribute through a fork.** `contribution_model = "fork"` is
+   the Copier default (`copier.yml:154-160`): publish pushes to `origin`, the fork, and
+   opens the pull request on the upstream repository
+   (`template/src/pdca_harness/publish.py:396-408`). Section 1 installs the App only on the
+   owner's own repositories, and sections 3, 4 and 6 assume the maintainer administers the
+   target. Whether an installation token can open a pull request on a repository its App
+   is not installed on, and what a fork instance uses otherwise (the personal-token
+   fallback, a second App on the upstream side, or the fork arrangement the alternatives
+   weigh), is undecided.
+3. **[OPEN] Hand-off and hooks against proposal 0008.** Section 1 takes a leaf's work as one
+   patch file ("No commits or refs cross over") and runs the secret guard's pre-commit from
+   a root-owned `core.hooksPath`. Proposal 0008 §3 hands over git bundle files, has the
+   driver derive `patch.diff` and ignore one the builder wrote, sets
+   `core.hooksPath=/dev/null` and turns hooks into gate rows. Both cannot be the plan of
+   record; which one is, and where the secret guard then runs, is undecided.
+4. **[OPEN] Setup tools that run as the key user.** `pdca setup-identity` and
+   `repo-settings.py` run through `sudo -u <owner>-keys`, and `repo-settings.py check` with
+   the maintainer's admin login (sections 1 and 6). `pdca` is the instance's own command and
+   `scripts/` lies in the instance checkout, both in a tree the threat model takes the
+   adversary to control, while section 5 promises that nothing the loop user can write is
+   executed as the key user. Where these tools are installed, and whether the admin login
+   is ever used on the loop host (the threat model assumes the maintainer's tokens never
+   were there), is undecided.
+5. **[OPEN] `gh` in leaves and instance scripts, and the confinement of every leaf.** Today
+   the builder may push and open a draft pull request
+   (`template/agents/builder.md.jinja:179-182`), the planner searches prior art with
+   `gh pr list` under "the tracker login" (`template/agents/planner.md.jinja:28-35`), plan
+   sources call `gh` (`template/src/pdca_harness/sources.py:224-226`,
+   `template/pdca.toml.jinja:472-497`) and `doctor` asks for a `gh` login
+   (`template/src/pdca_harness/doctor.py:1186-1190`). Section 1 hands leaves and gates no
+   token and section 5 leaves the loop user no login; whether those uses end, go through
+   the driver or get a read-only token is undecided. Section 5 also puts every leaf in its
+   own mount and PID namespace, while architecture §8.10 lists leaves without one (the
+   interactive leaves, #551; the Check leaves of some families, #982; the publisher).
+   Whether this proposal waits for those gaps to close is undecided.
+6. **[OPEN] Where ADR-0017's issue triage runs.** This is the placement the first draft
+   left to the pilot, to be recorded before acceptance (graduation step 4). Section 4
+   states the choice two ways: the triage "waits for approval" in an environment, or it
+   "runs without an environment". The first meets the rule that an environment job may not
+   be triggered by `issues`. The second meets the rule that a cloud trusts only environment
+   subjects, since the triage job signs in through OIDC
+   (`.github/workflows/triage-priority.yml:32-40,79-87`), with the `ref:refs/heads/main`
+   subject of ADR-0017 §5 and a `workflow_dispatch` that declares inputs. By these rules
+   only the driver side or another trigger remains, and ADR-0017, still Proposed, changes
+   with the answer.
+7. **[OPEN] ADR-0021 §4's credentials and the token's scope.** ADR-0021 §4 gives the
+   bug-track driver three GitHub credentials of different reach: a tracker token with no
+   code scopes, a deploy key for `bug/*`, and a target push credential present only where
+   publish runs. Section 1 replaces the deploy key and has the minter request exactly
+   section 2's permissions in every token, so a step that only reads or labels issues
+   holds Contents write. Whether the minter mints narrower tokens by purpose, and what
+   becomes of the other two credentials, is undecided.
+8. **[OPEN] `merge`-mode protections the driver enforces.** The threat model takes the
+   adversary to control the loop user, "the driver included". In section 3 the re-read of
+   `CODEOWNERS` before a merge and the refusal of a pull request that changes a symlink, a
+   gitlink or `.gitmodules` are that driver's own acts, as the final wave's draft state
+   is. Section 3 names the governing set as the enforced boundary, and `.gitmodules` is not
+   in it. Which of these need a rule on GitHub's side and which are accepted as
+   conventions is undecided.
+9. **[OPEN] Pilot before acceptance, and the loop-host baseline.** Graduation step 4 wants
+   a pilot result before acceptance, and the pilot of step 1 needs the minter, the `doctor`
+   rows and `repo-settings.py`, which is most of the implementation; the proposal lifecycle
+   (`docs/design/README.md`, the four document classes) runs draft, accepted, implemented.
+   The pilot also
+   needs a host that meets the loop-host baseline, and the minter refuses tokens without
+   that baseline's verdict (section 6), but the baseline is an open issue (#965) with no
+   document, and proposals 0005 and 0008 each ask where it belongs. What may be built
+   before acceptance, and what the minter checks until the baseline exists, is undecided.
+10. **[OPEN] The ADR and ADR-0021.** The first draft had the ADR of graduation step 5
+    supersede ADR-0021 §4's deploy key. ADR-0019 supersedes whole documents, ADR-0021 is
+    still Proposed and can be edited, and proposal 0005 also plans to supersede or revise
+    it. Whether this proposal's ADR supersedes ADR-0021, is written together with 0005's,
+    or leaves §4 to 0005 is undecided.
+11. **[OPEN] Which template ships what.** Section 3 and graduation step 2 say "template"
+    for pieces in two places: `repo-settings.py` and the `dco`, `docs-check` and
+    `docs-immutability` workflows in the project template; the driver, `doctor` and
+    `pdca.toml` in the Copier template under `template/`. The minter, its unit, the
+    firewall rule and the n8n workflows are in neither, and step 3's `copier update`
+    reaches only the second. Which repository ships each piece, and how the rest is
+    installed and kept current, is undecided; proposal 0009 (draft) would also change how
+    the driver itself is shipped.
+12. **[OPEN] `wave_mode = "none"`.** The table in section 3 and the `doctor` rule that
+    reads `wave_mode` know `stack` and `merge`. `none`
+    (`template/src/pdca_harness/config.py:829-832`) opens each draft pull request against
+    its own base and merges nothing. Whether it takes `stack`'s row unchanged is undecided.
+13. **[OPEN] Target branches per repository.** `[publisher].target_branches` is one list
+    and `[project].default_branch` one name. A brief names `<owner/repo> @ <branch>`
+    (`template/templates/brief.md.tpl:29`), and an instance can publish to several
+    repositories (`[publisher.checkouts]`, `template/pdca.toml.jinja:511-512`) whose default
+    and release branches may differ. Whether the list becomes one per repository is
+    undecided.
+14. **[OPEN] The environments API and administrator bypass.** Section 4 says no API sets or
+    reads "Allow administrators to bypass configured protection rules" (checked
+    20.11.2026) and records the manual confirmation as a known limit. On 26.12.2026
+    `GET /repos/{owner}/{repo}/environments` returned a `can_admins_bypass` field for each
+    environment of a public repository. If that field is this setting and the auditor's
+    token can read it, the auditor can check it and the manual step and its known limit
+    go. This needs confirming against GitHub's documentation, as does whether the
+    environment endpoint can set it.
+15. **[OPEN] What the minter reads and depends on.** Section 5 calls the minter small, but
+    section 6 has it run every auditor check as the key user, on API responses, workflow
+    files and release data from repositories the adversary can write to. The security
+    impact bounds only the socket protocol. Minting needs an RS256 signature and the
+    workflow checks need to read YAML, neither of which Python's standard library offers,
+    and ADR-0024 allows the driver one named dependency. Whether the minter counts as the
+    driver there, what it depends on and how its readers are bounded and tested is
+    undecided.
 
 The assumption that the whole loop user is compromised (section 5) is revisited by
 proposal 0008 (#1198), which splits it into one OS user per role.

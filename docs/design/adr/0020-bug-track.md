@@ -10,6 +10,12 @@ tags:
 ---
 # 0020. Bug track: reported bugs are reproduced as a red test before any fix, verified where the stranger's code never ran, and accepted by merging a bundle pull request
 
+## Where this stands
+
+Nothing of this is built. The bug track is #850, on milestone 0.70; proposal 0003 (draft)
+holds its phases, and the spec `bug-record/v1` is a draft. The one piece that touches
+tooling that runs today, the vulnerability mark of section 8, is #852 and open.
+
 ## Context
 
 An instance's cycles centre on the open milestone, so bug reports either wait for it or
@@ -24,10 +30,16 @@ Four forces shape such a flow.
   proxy for how safely a bug can be fixed without a human deciding the approach.
 - **Issue text is hostile input.** Architecture §8.10 and ADR-0017 already treat tracker
   text as written by strangers. Today a builder leaf reads it with `Edit`, `Write` and
-  `Bash` (§8.10, #710). A flow triggered by new issues makes that path reachable by anyone
-  who can open an issue, and it makes three weaknesses of the current cycle matter: the
-  publisher leaf holds the operator's credentials (#853), evidence files can be written by
-  the thing under test (#854), and the reviewer executes bundle code on the host (#855).
+  `Bash` (§8.10). A flow triggered by new issues makes that path reachable by anyone who
+  can open an issue. When this ADR was written (2026-10-31), three weaknesses of the cycle
+  made that matter: the publisher leaf held the operator's credentials (#853), evidence
+  files could be written by the thing under test (#854), and the reviewer executed bundle
+  code on the host (#855). 0.60 and 0.61 closed the common cases of all three for ordinary
+  cycles (§8.10). What is left is narrower: the publisher keeps its non-forge secrets and
+  is not sandboxed (#929, #551), evidence that a killed driver or a late write leaves behind
+  is still believed (#1287), and a Check leaf of a family the harness cannot confine runs
+  unconfined (#982). The track does not rest on those fixes: it keeps stranger-shaped work
+  off the operator's host altogether (ADR-0021).
 - **Red-before / green-after is already the blocking evidence (ADR-0006).** The C4 gate
   asks whether the defect existed and is gone. For a bug, the red leg can be produced
   before any fix exists, by a leaf other than the builder, and verified by nobody's leaf.
@@ -46,8 +58,9 @@ accept, unchanged. ("Track", not "lane": lanes are the parallel worktrees of §8
 
 ### 1. Stages
 
-1. **Intake.** The priority triage of ADR-0017 runs as today. It adds no labels for this
-   track and gains no permissions.
+1. **Intake.** The priority triage of ADR-0017 runs as today. It adds no `track:*` label
+   and gains no permissions; the visible vulnerability mark of section 8 (#852) is its one
+   addition.
 2. **Summarize.** A leaf with no tools beyond the issue text it is given produces the
    **bug record**'s summary (spec `bug-record/v1`): a plain-language description and
    impact, expected and observed behaviour, the area and the conditions to trigger it, in
@@ -386,3 +399,29 @@ Left open:
 - **[OPEN]** Whether the required check on the bundle pull request reads the record from
   the branch or from a status the driver posts; the former needs no credential, the latter
   no code in the pdca repository's CI.
+- **[OPEN]** Where the maintainer's ticks live. Section 7 puts the §6 checklist in the pull
+  request body and has the required check read the record, but the record has no member
+  for §6 items (spec `bug-record/v1` §1 allows no extension members), and the spec forbids
+  reading state back from rendered Markdown (§10).
+- **[OPEN]** What the driver does with a bundle pull request that was merged while a §6
+  item was open: an administrator's bypass, or a check that was not marked required.
+  ADR-0004's guard is a refusal in code, and ADR-0025 lets only `signoff.record`, after C6,
+  change a bundle's state. Section 7 moves the guard to a status check on the forge and
+  records the outcome from the merge afterwards. It does not say whether the driver
+  evaluates C6 again before it writes §9 and publishes, or which `doctor` row shows that
+  the check is required.
+- **[OPEN]** The outcome `rejected`. §9 knows `accepted`, `merged-wider`, `iterated-to-Do`,
+  `iterated-to-Plan` and `discontinued` today (`signoff.py`). Closing a bundle pull request
+  unmerged needs either a new outcome there or a mapping onto `discontinued`.
+- **[OPEN]** How the track's state relates to ADR-0003, which derives a bundle's state from
+  its files and keeps no state file. The bug record is what the driver believes
+  (section 2). Say whether the record is one of the bundle's files in ADR-0003's sense (the
+  spec's first open question), and what `pdca flow` or `pdca run` does with a bug bundle
+  whose files read `PLANNED`.
+- **[OPEN]** What the poller requires of a target that has no triage bot. Eligibility needs
+  a `priority:*` label and the vulnerability mark, both set by ADR-0017's triage. That bot
+  is tooling of this repository and is not rendered into instances (ADR-0017 §5); a target
+  repository has it only if its project runs its own copy.
+- **[OPEN]** Proposals 0005 and 0006 (drafts) would replace where the jobs run and which
+  credentials the driver holds (ADR-0021 §2 to §4). The sections here that cite ADR-0021
+  follow whichever is decided.

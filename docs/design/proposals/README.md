@@ -8,8 +8,9 @@ tags:
 
 KEP/RFC-style proposals for larger changes and milestone plans. Start one by copying
 [`../templates/proposal.md`](../templates/proposal.md) into `draft/`. Accepted proposals move
-to `accepted/` and are never edited; a later supersession is recorded **here**, not on the
-frozen file.
+to `accepted/` and are not edited. A later supersession is recorded here and by the
+supersession stamp on the old file, which changes nothing else in it (ADR-0019). What was
+decided at acceptance, and what changed since, is recorded below.
 
 An Act delta that changes the architecture (not just a gate, a brief field or a prompt line)
 is filed here as a proposal; its acceptance produces an ADR.
@@ -28,6 +29,10 @@ is filed here as a proposal; its acceptance produces an ADR.
 | [0008](draft/0008-per-role-os-users.md) | Per-role OS users for the loop (driver / gate / leaf split) | draft | [#1198](https://github.com/eduralph/pdca-harness/issues/1198) |
 | [0009](draft/0009-installable-package.md) | Ship pdca-harness as a PyPI package by default, with Copier rendering as an explicit eject | draft | [#1118](https://github.com/eduralph/pdca-harness/issues/1118) |
 | [0010](draft/0010-installable-package-instance.md) | The instance surface of a packaged pdca-harness | draft | [#1118](https://github.com/eduralph/pdca-harness/issues/1118) |
+
+The Tracking column names the issue a proposal was written under. For 0005, 0006, 0009 and
+0010 that issue is closed (#969, #960, #1118): it asked for the draft, and the draft exists.
+These four are still drafts, and no open issue tracks their acceptance.
 
 ## Decisions taken at acceptance
 
@@ -48,6 +53,9 @@ Recorded here because accepted proposals are not edited:
   parser bugs no longer wait for step 1: #606 is on 0.61.5, #608 and #634 on 0.61.6, #644
   on 0.63. The steps, their dependencies and their exit gates are unchanged; the current
   order is in [architecture §9](../architecture/09-build-order-and-roadmap.md).
+- **Steps 1, 2 and 4 moved again** (2026-12-17). Steps 1 and 2 (#712, #711) are back on
+  0.61, and step 4 (#713) moved from 0.70 to 0.67, where it lands before step 5. Every step
+  is again at or after the steps it needs.
 
 ## Candidates
 

@@ -9,6 +9,14 @@ tags:
 ---
 # 0017. Issue priority and automated triage: severity and reach set P0–P3, and a GitHub Action applies it to this repository's issues with one Claude API call per issue
 
+## Where this stands
+
+In force since 2026-10-23, and in the two-job form of section 5 since 2026-10-29. `.github/workflows/triage-priority.yml` runs `.github/triage/triage_priority.py` on every issue that is opened, reopened or edited and has no priority, and on demand for a back-fill. The labels of sections 1 and 2 and the owner table are in `.github/triage/labels.json`, and the rules are repeated in `.github/triage/prompt.md`.
+
+One thing runs that section 5 does not mention: on a pull request that changes the bot or its workflow, a third job runs the script's tests. It runs no model and holds only `contents: read`; the two triage jobs do not run on pull requests.
+
+Not in force: the visible mark for a possible undisclosed vulnerability that ADR-0020 section 8 expects from this bot (#852).
+
 ## Context
 
 pdca-harness has over 150 open issues, from the maintainer, from the instances that run it (Stemma, Wyrd, nl-shell, Autobook) and from review findings deferred out of pull requests. An issue gets `bug`, `enhancement` or `documentation`, and the `new` label while it has no milestone (the Issue triage workflow). Nothing records how urgent it is, so ordering the backlog means rereading issues one by one.
@@ -95,7 +103,7 @@ We will run triage as a GitHub Action, `.github/workflows/triage-priority.yml`, 
 
 The names say *priority* on purpose. The driver already has a `triage` command, `template/src/pdca_harness/triage.py`, which sorts pull-request review findings into the ledger. The two share nothing: this bot is repository CI tooling for this repository's issues and is not rendered into instances.
 
-- **ADR-0008 does not apply to it.** The stdlib-only rule binds the driver rendered into every instance (`template/src/pdca_harness/`). This script runs only in this repository's CI, so it may use the Anthropic SDK, pinned and hash-checked as below.
+- **ADR-0024 does not apply to it.** The stdlib-only rule (ADR-0008, carried on by ADR-0024) binds the driver rendered into every instance (`template/src/pdca_harness/`). This script runs only in this repository's CI, so it may use the Anthropic SDK, pinned and hash-checked as below.
 - **One request per issue.** Claude Sonnet 5.5 at low effort, with no tools, structured JSON output, and the issue title and description capped at fixed lengths; the comment says when it cut the text. The static rules are sent as a cached system prompt. An issue is classified once; an edit triggers a new call only while it carries `needs-triage`.
 - **Two jobs.** The workflow has two jobs, because GitHub scopes the token's permissions per job.
   - `classify` holds `contents: read`, `issues: read` and `id-token: write`. It reads the issue, runs the model, and writes the plan (labels, assignee and comment for each issue) as a workflow artifact. It cannot write to GitHub; `id-token: write` lets it fetch its identity token and nothing more.
@@ -112,7 +120,7 @@ We reject running a model on a subscription in the Action: its credential is a w
 
 ### 6. Known risks run through it
 
-As a check of the scheme rather than real triage, here are holes from architecture §8.10 and §11, and ordinary issues, classified as if each had been reported as a bug:
+As a check of the scheme rather than real triage, here are holes architecture §8.10 and §11 listed when this ADR was written (2026-10-23), and ordinary issues, classified as if each had been reported as a bug. The three R1 rows have since been closed (#710, #1054):
 
 | Issue | Severity / reach | Priority |
 |---|---|---|

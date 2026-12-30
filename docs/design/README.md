@@ -22,7 +22,7 @@ debates are not re-derived in issues.
 |-------|----------|--------|----------------|
 | 1. Specifications | [`specs/`](specs/README.md) | Normative, versioned | Strict; a stable version is never edited, only replaced by a new version |
 | 2. Architecture overview | [`architecture/`](architecture/01-introduction-and-goals.md) | Descriptive, living | Edited continuously; always describes the current system |
-| 3. Decision records (ADRs) | [`adr/`](adr/README.md) | Immutable history | Append-only; superseded, never edited |
+| 3. Decision records (ADRs) | [`adr/`](adr/README.md) | Immutable history | Append-only; an accepted record is superseded, not edited |
 | 4. Enhancement proposals | [`proposals/`](proposals/README.md) | The change process | Draft → accepted → implemented; accepted records are immutable |
 
 ### 1. Specifications (`specs/`)
@@ -31,7 +31,8 @@ Contracts that more than one piece of code depends on, written in RFC 2119 langu
 (MUST / SHOULD / MAY). Write one before a second consumer depends on the format. The
 quality-cycle model in [`template/PCDA/quality-cycle/`](../../template/PCDA/quality-cycle.md)
 is the harness's first specification; it is referenced from `specs/`, not copied, so it keeps a
-single source.
+single source. It is the one exception to the versioning rule: it changes with the harness
+and lists its changes per release (ADR-0018).
 
 ### 2. Architecture overview (`architecture/`)
 
@@ -42,8 +43,10 @@ today, a chapter says so and names the migration step that closes the gap.
 
 ### 3. Architecture Decision Records (`adr/`)
 
-Short, numbered records of *why* a decision was made. An ADR is never edited after
-acceptance; a later ADR supersedes it. Format: the lightweight
+Short, numbered records of *why* a decision was made. An accepted ADR is not edited; a later
+ADR supersedes it, and the old file gets only the supersession stamp (ADR-0019). An ADR can
+be Proposed while its rule is already enforced; it then says so under *Where this stands*.
+Format: the lightweight
 [Nygard-style](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions)
 template. See [ADR-0001](adr/0001-record-architecture-decisions.md).
 
@@ -87,4 +90,4 @@ and keep the structure current:
 3. [`adr/`](adr/README.md) — the founding decisions.
 4. [`architecture/09-build-order-and-roadmap.md`](architecture/09-build-order-and-roadmap.md) — the milestones, the migration steps and where to start.
 
-The architecture chapters describe `main` as of 2026-12-11, the code of `v0.60.0-rc1`.
+The architecture chapters describe `main` as of 2026-12-25 (`02a45db`), after `v0.60.0`.

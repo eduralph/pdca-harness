@@ -1,16 +1,15 @@
 ---
 created: 15.10.2026
 type: index
-# Supersession is recorded in this index only; the old ADR stays as it is (ADR-0001).
-supersession: index-only
 tags:
   - adr
 ---
 # Architecture Decision Records
 
-Numbered, immutable records of significant decisions and *why* they were made. An ADR is
-never edited after acceptance; a later ADR supersedes it, and this index records the
-supersession. Format follows the lightweight Nygard template (see ADR-0001).
+Numbered, immutable records of significant decisions and *why* they were made. An accepted
+ADR is not edited. A later ADR supersedes it: the old file gets the supersession stamp and
+nothing else (ADR-0019), and this index records it. Format follows the lightweight Nygard
+template (see ADR-0001).
 
 ADRs 0001–0008 were backfilled on 2026-10-15: they record decisions the harness had already
 made, each dated to the commit or issue that made it. ADRs 0009–0015 are written as the first
@@ -30,7 +29,8 @@ The rules are in ADR-0001 (lifecycle), ADR-0019 (supersession) and
    dropped.
 3. **Write it from the template.** Copy [`../templates/adr.md`](../templates/adr.md) to
    `NNNN-short-title.md`, keep `status: Proposed` with nothing after it on that line, and
-   write Context, Decision and Consequences. Mark anything still undecided **[OPEN]**.
+   write Where this stands, Context, Decision and Consequences. Mark anything still
+   undecided **[OPEN]**.
 4. **Add it to the index** below, with status `Proposed`, in the same pull request.
 5. **Open the pull request** with `Refs #N` for the issue. Discussion happens there; a
    Proposed ADR may be edited freely, before and after it merges.
@@ -49,6 +49,16 @@ without merging it.
 `docs-check` keeps this index honest: every ADR is listed once, its status here matches its
 frontmatter, and both sides of every supersession agree. Run
 `python3 -I .github/docs-check/adr_index.py` before pushing.
+
+## Proposed, and already in force
+
+`Proposed` says that the architecture board has not accepted the record yet. It does not
+say that nothing follows it. Five Proposed ADRs describe a rule that code or CI already
+enforces, or a plan that an accepted proposal has made the plan of record: 0017, 0018,
+0019, 0023 and 0025. Every Proposed ADR therefore opens with a section, *Where this
+stands*, which says what of it is in force, since when and where it is enforced, and what
+is not built yet. Keep that section current while the ADR is Proposed; the pull request
+that accepts the ADR brings it up to date one last time.
 
 ## Index
 

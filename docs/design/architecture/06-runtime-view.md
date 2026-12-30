@@ -8,7 +8,7 @@ tags:
 # 6. Runtime view
 
 > Living document. How the components work together on the important paths, as of `main` @
-> `ff0cedb`. Open questions are marked **[OPEN]** inline.
+> `02a45db` (2026-12-25). Open questions are marked **[OPEN]** inline.
 
 ## 6.1 The main path: one bundle
 
@@ -39,6 +39,11 @@ stateDiagram-v2
 
 On accept, the publisher leaf drafts the commit message and PR description and the driver
 opens a **draft** PR. Act runs when its cadence is due, over frozen bundles.
+
+`state.state` has one more answer, which is not in the diagram: `HELD`, for a bundle a
+`pdca flow` run holds after a refused Do of that run named a bundle as changed (#1127,
+`hold.py`). It is not one of the file-derived states. Nothing in the bundle is opened for
+it, and none of the transitions above applies while the hold lasts.
 
 ## 6.2 Other important paths
 
@@ -79,10 +84,10 @@ wave is built on depends on `[driver].wave_mode`:
 - **`stack`** (default). Each accepted wave is folded onto the run's integration line
   `pdca-integration/<base>-r<key>` (`integrate.fold`). A later-wave bundle is not built on
   that line. Before each wave the driver works out what the bundle declares, directly or
-  through other bundles (`flow._base_plans`, `flow.py:2024`): its `Depends on` and in-batch
+  through other bundles (`flow._base_plans`, `flow.py:2183`): its `Depends on` and in-batch
   `Depends on (merged)` prerequisites, plus an earlier-wave `Conflicts with` partner. It
   then builds a base holding the fetched target base and exactly those branches
-  (`integrate.build_bundle_base`, `integrate.py:1178`), on the branch `<line>-b<id>`. A
+  (`integrate.build_bundle_base`, `integrate.py:1141`), on the branch `<line>-b<id>`. A
   bundle that declares nothing is built on the real base. A bundle that reaches a *seam*
   keeps the line: a prerequisite carried from an earlier run, an `Onto branch` member, a
   legacy `Stacks on` bundle. Every PR opens against the real base. A finished prerequisite

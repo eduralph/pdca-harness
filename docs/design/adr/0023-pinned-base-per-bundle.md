@@ -9,6 +9,19 @@ tags:
 ---
 # 0023. The base is a pinned commit per bundle; the current main is met only at publish and fold, by merge
 
+## Where this stands
+
+The decision is the plan of record: proposal 0007, which this ADR records, was accepted on
+2026-12-05. None of it is built yet. At `main` @ `02a45db` no step records `base_sha` and
+`[driver].catch_up_base` does not exist. Do, Check, verify and publish still name the base
+by its ref, as the Context describes; verify gets a commit in place of the ref only in a
+round that defers a settled gate row (#1040, `base_pin` in
+`template/src/pdca_harness/gates.py`).
+
+The work is #946 (the pin), #947 (catch-up at publish), #948 (catch-up at the fold) and
+#949 (merged mid-run counts as done), all open on milestone 0.62 under #1049. What holds
+until then is in architecture §8.8.
+
 ## Context
 
 A flow run takes hours, and the target's base branch (`main`) keeps moving while it runs:
@@ -74,6 +87,9 @@ refuses and folds still stop), and rebasing (it rewrites history that dependents
 
 - Check and verify always attest the tree Do built. A mid-run merge to `main` no longer
   causes a red Check or a failed publish.
+- The catch-up merge at publish is made after Check. A PR that was caught up carries a
+  merged tree that no gate of the run judged. The target's own CI on the PR and the human
+  who merges it judge that tree, as they do today for a patch applied on a fresh base.
 - Two bundles of one run can be built on different `main` commits. Each is consistent
   with itself, but a run no longer has a single base it can name.
 - PR branches and the integration line get merge commits from `main`. History is less
@@ -87,3 +103,16 @@ refuses and folds still stop), and rebasing (it rewrites history that dependents
   apply and build on the line bundles a dropped catch-up names (#948).
 - Reversing this later means going back to ref names in every step. The `base_sha`
   records would stay, harmless.
+
+Left open:
+
+- **[OPEN]** What is pinned for a stack-mode dependent. Its build base is the per-bundle
+  base `<line>-b<id>`: the target base plus the branches of the prerequisites it declares
+  (architecture §8.8). Verify gets that branch by name in `PDCA_VERIFY_BASE` today
+  (`gates._base_ladder`, `gates.py:1553` at `02a45db`), and the bundle's `stack-base-tip`
+  records the commit it was at (#593). `base_sha` as defined above is a commit of
+  `<base_remote>/<base>`, which holds none of the prerequisites; exported to verify, it
+  would make the red leg run without them. A prerequisite's published branch can also carry
+  a catch-up merge, so a dependent's base can hold a newer `main` than its own `base_sha`.
+  Say which commit is recorded and exported for a dependent: the head of the base that was
+  built, or `base_sha` with the prerequisites named beside it.
