@@ -85,9 +85,21 @@ def _isolate(d: Path, what: str, fn):
 SIGNOFF_BATCH_SIZE = 5
 
 
-def _chunks(items: list, n: int):
-    for i in range(0, len(items), n):
-        yield items[i:i + n]
+def _signoff_chunks(bundles: list[Path], n: int) -> list[list[Path]]:
+    """``bundles`` in sign-off sessions of up to ``n``, in order, but all names of one bundle, as
+    a link to it is one, in the same session, beside the first of them: what the run may not do
+    under one name it may not do under another (:func:`_open_signoff`), and it can only tell
+    within a session (#1296). Only a bundle with more than ``n`` names makes a longer one."""
+    same: dict[Path, list[Path]] = {}
+    for d in bundles:
+        same.setdefault(_real(d) or d, []).append(d)
+    out: list[list[Path]] = []
+    for names in same.values():
+        if out and len(out[-1]) + len(names) <= n:
+            out[-1] += names
+        else:
+            out.append(list(names))
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -4709,7 +4721,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
                 needing_session.append(d)
             elif applied == UNSETTLED:
                 unsettled.add(d.name)
-        for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
+        for chunk in _signoff_chunks(needing_session, SIGNOFF_BATCH_SIZE):
             # As before a single sign-off (`_signoff_and_apply`), with a record for each bundle
             # (#1296): one that has none is kept out of the session, and its line is out.
             chunk, offered = _open_signoff(cfg, chunk, unsettled)

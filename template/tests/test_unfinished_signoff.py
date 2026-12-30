@@ -1321,6 +1321,24 @@ class OneBundleUnderTwoNames(_SignoffCase):
                     self.assertEqual((self._reads("7"), self._records()),
                                      (state.DISCONTINUED, []), got.stderr)
 
+    def test_nor_where_more_bundles_than_one_session_takes_lie_between_them(self) -> None:
+        """The two names are the first and the last of six, and a session is over five."""
+        for stays in ("1", "7"):
+            with self.subTest(whose_record_stays=stays):
+                self._afresh()
+                d, *_ = self._halted("7", "2", "3", "4", "5")
+                link = self.results / "issue_1"
+                link.symlink_to(d)
+                self._session(_plants(d, {DECISION: "discontinue\nwhy\n"}))
+                got = self._pdca("flow", "1", "2", "3", "4", "5", "7", "--no-publish",
+                                 "--max-passes", "1", code=RECORD_STAYS.format(
+                                     stays=f"issue_{stays}"))
+                self.assertEqual((got.returncode, self._reads("7"), self._reads("1")),
+                                 (1, state.AWAITING_SIGNOFF, state.AWAITING_SIGNOFF), got.stderr)
+                self.assertTrue((d / DECISION).exists(), f"it was applied: {got.stderr}")
+                for b in (d, link):
+                    self._said_of(b, got, "this run applies nothing of it")
+
     def _assert_both_held(self, d: Path, link: Path, got: sp.CompletedProcess) -> None:
         """The run stopped at both names, and so does a later process: each line has the record
         that holds that name."""
