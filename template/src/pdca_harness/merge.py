@@ -1084,6 +1084,10 @@ def _merge_one(cfg: Config, d: Path, *, dry_run: bool, method: str,
     # returns it to draft like any refusal here.
     if line := unfinished.settle(d, only=()):
         return _refuse(d, pr_url, line.removesuffix("."), held, _THAT)
+    # And of every other bundle: `_target_base` found the target to be no bundle's branch from
+    # their publish records, and one that is held since is no evidence of that.
+    if line := publish.held_base_refusal(cfg, d, target):
+        return _refuse(d, pr_url, line.removesuffix("."), held, _THAT)
     print(f"→ {' '.join(cmd)}")
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
