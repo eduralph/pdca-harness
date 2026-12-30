@@ -713,6 +713,8 @@ kernel executes), fails the Do as it does unbounded, and so does a wrapper that 
 it runs the probe, interactive or not. A script whose `#!/usr/bin/env` line names a command
 the builder's `PATH` lacks is looked for before either spawn, since `env` itself would
 start. In each case a reused lane goes back on the branch it held ([04](04-do.md), #1052).
+A Check leaf that runs unconfined starts through the same probe, so that §6 says it ran only
+if its command did ([05](05-check.md#a-leaf-the-harness-does-not-confine), #982).
 
 ### Waves in execution
 

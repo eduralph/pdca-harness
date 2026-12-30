@@ -10,7 +10,8 @@ decides what that sandbox is seeded with and how the leaf is spawned into it:
   carried over from their user settings (:func:`_carry_operator_denies`);
 * whether the harness can confine the leaf at all (:func:`_check_leaf_confinement`,
   :func:`_unconfinable_argv`, :func:`_unconfinable_env`) and the argv it then runs with
-  (:func:`_sandbox_argv`);
+  (:func:`_sandbox_argv`), or whether a recorded reason accepts running it without
+  (:func:`_posture_reason`, #982);
 * the policy a codex leaf runs under instead, on its argv, and the proof that codex puts it in
   force, taken before each spawn (:class:`_CodexPolicy`, #981);
 * the seeded ``.claude/settings.json`` (:func:`_seed_sandbox_settings`,
@@ -910,9 +911,10 @@ def _carry_operator_denies(policy: dict) -> dict:
 # A confined leaf's flag is LITERAL, never a profile's `settings_scope_argv`, which an override
 # can empty or widen to `user,…` (the operator's settings would load beside the policy).
 _CLAUDE_SCOPE_ARGV = ("--setting-sources", "project")
-# Taken at its WORD, argv unread: gemini gets no harness confinement (#982). codex is read by
-# its own rules and runs under a policy of its own (:func:`_codex_confinement`, #981). A Check
-# leaf with NO family is a claude one (round-9 sign-off).
+# Its argv is not read: the harness has no policy for gemini, so it runs only where a recorded
+# reason accepts that (:func:`_posture_reason`, #982). codex is read by its own rules and runs
+# under a policy of its own (:func:`_codex_confinement`, #981). A Check leaf with NO family is a
+# claude one (round-9 sign-off).
 _NOT_CLAUDE_FAMILIES = frozenset({"gemini"})
 # The ALLOW-LIST (docs 05, "The leaf sandbox"). A Check leaf's CONFIGURED argv is confined
 # only when it is, word by word, S1 `claude` or S2 `node` + Claude Code's `cli.js` (each a bare
@@ -937,7 +939,23 @@ _REFUSED_ENV = {
 
 
 class _LeafNotSpawned(Exception):
-    """A Check leaf the harness will not spawn (#936); the message says why."""
+    """A Check leaf the harness will not spawn (#936); the message says why, and ``otherwise``
+    what spawning it all the same would have led to."""
+
+    def __init__(self, why: str, otherwise: str = (
+            "it would have re-run the bundle's code outside the sandbox policy that keeps your "
+            "credentials from it")) -> None:
+        super().__init__(why)
+        self.otherwise = otherwise
+
+
+class _LeafUnaccepted(_LeafNotSpawned):
+    """One the harness has no confinement for, and no recorded reason accepts running it without
+    (#982). ``confinement`` is what it would have run with, for ``pdca doctor``'s row."""
+
+    def __init__(self, why: str, confinement: _Confinement) -> None:
+        super().__init__(why)
+        self.confinement = confinement
 
 
 # ---- #981: the policy a codex Check leaf runs under ------------------------------------------
@@ -1137,12 +1155,14 @@ class _CodexPolicy(NamedTuple):
 
 class _Confinement(NamedTuple):
     """The spawn's one reading of a Check leaf (:func:`_check_leaf_confinement`). One that is
-    neither ``confined`` nor holds a ``codex`` policy is not confined by the harness."""
+    neither ``confined`` nor holds a ``codex`` policy is not confined by the harness: it runs
+    because ``accepted`` says why, and §6 says that it did (#982)."""
     confined: bool                    # always seeded, `_CLAUDE_SCOPE_ARGV`, `profile` pinned
     profile: families.FamilyProfile   # what drives the spawn (`_invoke`'s ``profile``)
     deny_always: bool = False         # seeded #935's deny even when nothing is granted
     codex: _CodexPolicy | None = None   # a codex leaf's own policy, `profile` pinned (#981)
     leaf: LeafConfig | None = None      # …and the leaf to spawn, its sandbox mode off its argv
+    accepted: str = ""                  # an unconfined leaf's `posture_reason` (#982)
 
 
 def _quoted(word: str) -> str:
@@ -1285,6 +1305,13 @@ def _note_ignored_overrides(family: str, table: dict, pinned: families.FamilyPro
                  "`family = \"claude\"` to run on claude's)") + " (#936)", file=sys.stderr)
 
 
+def _posture_reason(cfg: Config) -> str:
+    """The recorded ``[leaves.sandbox] posture_reason``, stripped; ``""`` for none, which anything
+    but a string with text in it is (#917). ``pdca doctor`` and the spawn both ask here."""
+    reason = getattr(cfg, "leaf_posture_reason", "")
+    return reason.strip() if isinstance(reason, str) else ""
+
+
 def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
     """Whether the harness confines this Check reviewer or advisory (#936): the ONE reading of
     the leaf that decides its seed, its scope flag and the profile it spawns with.
@@ -1293,14 +1320,19 @@ def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
       argv is an allowed shape (:func:`_unconfinable_argv`); otherwise :class:`_LeafNotSpawned`
       names the word. An unlisted launcher or option is refused by design.
     * codex: confined under a policy of its own, or refused (:func:`_codex_confinement`, #981).
-    * gemini (:data:`_NOT_CLAUDE_FAMILIES`): taken at its word, seeded as before.
+    * gemini (:data:`_NOT_CLAUDE_FAMILIES`): not confined, its argv not read.
     * any other family: confined in an allowed shape, on the built-in generic profile;
-      otherwise run as before, but always seeded #935's deny (``deny_always``).
+      otherwise not confined, but always seeded #935's deny (``deny_always``).
 
-    An unconfined leaf whose argv names Claude Code gets one stderr warning, nothing more. A
-    confined one is still refused for a leaf value opening with ``-`` (:data:`_LEAF_VALUE_KEYS`)
-    or a refused flow variable (:func:`_unconfinable_env`). It spawns on the BUILT-IN profile:
-    every profile field that adds argv can be overridden, and lands after the argv read here."""
+    A leaf that is not confined runs only where ``[leaves.sandbox] posture_reason`` accepts it
+    (:func:`_posture_reason`), else :class:`_LeafUnaccepted` (#982). The reason accepts nothing
+    else: a claude or codex leaf refused above stays refused. One whose argv names Claude Code
+    gets one stderr warning either way.
+
+    A confined leaf is still refused for a leaf value opening with ``-``
+    (:data:`_LEAF_VALUE_KEYS`) or a refused flow variable (:func:`_unconfinable_env`). It spawns
+    on the BUILT-IN profile: every profile field that adds argv can be overridden, and lands
+    after the argv read here."""
     resolved = cfg.profile(leaf)
     key = (leaf.family or "").strip().lower() or "claude"   # none: a claude one, its table too
     if key == "codex":
@@ -1315,7 +1347,16 @@ def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
             print("leaves: this Check leaf's command names Claude Code, but the harness does "
                   "not confine it to the seeded sandbox policy: set `family = \"claude\"` on it "
                   "(docs 05, the leaf sandbox)", file=sys.stderr)
-        return _Confinement(False, resolved, deny_always=not at_its_word)
+        accepted = _posture_reason(cfg)
+        unconfined = _Confinement(False, resolved, deny_always=not at_its_word, accepted=accepted)
+        if not accepted:
+            raise _LeafUnaccepted(
+                f"the harness cannot confine a leaf of family {_quoted(leaf.family.strip())}"
+                + (" with this command" if why else "")
+                + ", and no `[leaves.sandbox] posture_reason` accepts running it without (run it "
+                "as a claude or codex leaf, or record in that key why you accept it; docs 05, "
+                "the leaf sandbox)", unconfined)
+        return unconfined
     for name in _LEAF_VALUE_KEYS:
         if str(getattr(leaf, name, "") or "").startswith("-"):
             raise _LeafNotSpawned(f"its `{name}` key opens with `-`, so the harness would hand "

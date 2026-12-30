@@ -229,7 +229,7 @@ def _nested_userns_probe() -> tuple[str, str]:
 class _Reading(NamedTuple):
     """One command-mode Check leaf as its spawn reads it (:func:`_check_leaf_readings`)."""
     role: str             # "reviewer" or "advisory:<id>", as its posture row names it
-    confinement: object   # the spawn's `leaves._Confinement`; None when the leaf is refused
+    confinement: object   # the spawn's `leaves._Confinement`; None when no reason could accept it
     refused: str = ""     # why the harness will not spawn it (`leaves._LeafNotSpawned`)
 
 
@@ -245,7 +245,9 @@ def _check_leaf_readings(cfg: Config) -> list[_Reading]:
     configuration Check does not use. That function prints operator warnings on stderr, so it
     runs exactly once per leaf per :func:`run`: the posture rows and :func:`_sandbox_expected`
     both read this result. A leaf the harness REFUSES (``leaves._LeafNotSpawned``) is kept with
-    its reason, never propagated: doctor reports it and does not crash.
+    its reason, never propagated: doctor reports it and does not crash. One refused only for want
+    of a ``posture_reason`` (``leaves._LeafUnaccepted``, #982) keeps its confinement too: its row
+    names what is weaker, and that a recorded reason accepts it.
 
     A codex leaf's reading does not end there (#981): whether codex keeps to the policy is shown
     only by running it, which its spawn does first. So it is run here too, in a temporary
@@ -267,6 +269,8 @@ def _check_leaf_readings(cfg: Config) -> list[_Reading]:
                     confinement.codex.prove(
                         Path(cwd), leaves._spawn_env(None, (), confinement.profile))
             readings.append(_Reading(role, confinement))
+        except leaves._LeafUnaccepted as exc:
+            readings.append(_Reading(role, exc.confinement, str(exc)))
         except leaves._LeafNotSpawned as exc:
             readings.append(_Reading(role, None, str(exc)))
     return readings
@@ -301,10 +305,9 @@ def _posture(cfg: Config, gaps: list[str], fix: str, ok: str) -> tuple[str, str,
     does not make the sandbox OK."""
     if not gaps:
         return OK, ok, False
+    from . import leaves  # lazy: doctor stays import-light
     weaker = "; ".join(gaps)
-    reason = getattr(cfg, "leaf_posture_reason", "")
-    reason = reason.strip() if isinstance(reason, str) else ""   # fail closed: none recorded
-    if reason:
+    if reason := leaves._posture_reason(cfg):   # as the spawn reads it (#982)
         return (WARN, f"{weaker} — accepted by {_POSTURE_REASON} "
                       f"{json.dumps(reason, ensure_ascii=False)}", False)
     return MISSING, f"{weaker} — {fix}, or record why in {_POSTURE_REASON}", True
@@ -361,7 +364,9 @@ def _reviewer_vendor(cfg: Config) -> tuple[str, str, bool] | None:
 
 
 def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]:
-    """The posture row of one Check reviewer or advisory, from its spawn's reading (#917)."""
+    """The posture row of one Check reviewer or advisory, from its spawn's reading (#917). One
+    the harness does not confine is not run until ``posture_reason`` accepts it (#982), and the
+    row says so."""
     if reading.confinement is None:
         # It never runs, so there is no posture to accept: required, whatever the reason says.
         return (MISSING, f"not spawned: {reading.refused} — the harness will not run it until "
@@ -381,7 +386,8 @@ def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]
     if not confined:
         gaps.append("not confined, so no read deny the sandbox enforces ("
                     + ("its argv is not a shape the harness confines" if c.deny_always
-                       else f"a {c.profile.name} leaf reads none of the seeded policy") + ")")
+                       else f"a {c.profile.name} leaf reads none of the seeded policy") + ")"
+                    + (", and Check will not run it" if reading.refused else ""))
     if exempted:
         gaps.append("`unsandboxed_commands` runs its named commands outside the sandbox, where "
                     "they can read your credentials")
@@ -431,7 +437,8 @@ def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
     without these dependencies — this used to wait for an exemption, and said nothing for a
     reviewer that could not start (#917). An UNCONFINED one is seeded them only for a
     `[leaves.sandbox] unsandboxed_commands` exemption on a family with a `settings_scope_argv`,
-    the rule before #936; gemini has none, so it never counts. Nor does codex, whose policy is
+    the rule before #936, whether or not a reason accepts running it yet (#982): recording one is
+    a way out its row offers. gemini has none, so it never counts. Nor does codex, whose policy is
     not the seed's (#981): the proof of it shows that codex's own sandbox starts
     (:func:`_check_leaf_readings`). A leaf the harness REFUSES (`leaves._LeafNotSpawned`) is
     never spawned and has no sandbox to start: it does not count, and its own required posture

@@ -29,6 +29,7 @@ from __future__ import annotations
 import io
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -84,6 +85,7 @@ def _cfg(root: Path, **kw) -> Config:
         issue_id_example="1",
         builder=LeafConfig(mode="stub"),
         reviewer=LeafConfig(mode="stub"),
+        leaf_posture_reason="a fake CLI",   # Check runs no `generic` advisory without one (#982)
         **kw,
     )
 
@@ -271,12 +273,22 @@ class ArrayFormLeafTables(_SpawnRecorder):
         return {"id": leaf_id, "mode": "command", "family": "generic",
                 "argv": list(_LEAF_ARGV), **kw}
 
+    def assertProbed(self, argv: list[str], bound: str, tail: list[str]) -> None:
+        """:meth:`assertWrapped`, where the wrapper starts `tail` through the harness's own exec
+        probe. A Check leaf that runs unconfined is started so (#982), as Do's builder is
+        (#1052): the wrapper starts whether the leaf's command can or not, and §6 says that such
+        a leaf ran only if it did. The probe executes `tail` as it stands."""
+        at = argv.index("--") + 1
+        self.assertEqual(argv[at:at + 4], [sys.executable, "-I", "-c", leaves._EXEC_PROBE])
+        self.assertTrue(argv[at + 4].isdigit(), argv)   # the pipe it answers on
+        self.assertWrapped(argv[:at] + argv[at + 5:], bound, tail)
+
     # -- [[leaves.advisory]] --------------------------------------------------------
     def test_advisory_leaf_honours_its_own_memory_max(self) -> None:
         cfg = _cfg(self.tmp, advisory_leaves=[self._spec("rev", memory_max="2G")])
         setattr(cfg, "leaf_memory_max", _BOUND)
         leaves.run_advisory_leaves(self._bundle("A1"), cfg)
-        self.assertWrapped(self.spawned["argv"], "2G", _LEAF_ARGV)
+        self.assertProbed(self.spawned["argv"], "2G", _LEAF_ARGV)
 
     def test_advisory_leaf_can_opt_out_with_off(self) -> None:
         cfg = _cfg(self.tmp, advisory_leaves=[self._spec("rev", memory_max="off")])
@@ -288,7 +300,7 @@ class ArrayFormLeafTables(_SpawnRecorder):
         cfg = _cfg(self.tmp, advisory_leaves=[self._spec("rev")])
         setattr(cfg, "leaf_memory_max", _BOUND)
         leaves.run_advisory_leaves(self._bundle("A3"), cfg)
-        self.assertWrapped(self.spawned["argv"], _BOUND, _LEAF_ARGV)
+        self.assertProbed(self.spawned["argv"], _BOUND, _LEAF_ARGV)
 
     def test_an_unparseable_advisory_bound_is_validated_not_passed_through(self) -> None:
         """Validated by the same `config.memory_max_value` as the named tables: a
@@ -299,7 +311,7 @@ class ArrayFormLeafTables(_SpawnRecorder):
         err = io.StringIO()
         with redirect_stderr(err):
             leaves.run_advisory_leaves(self._bundle("A4"), cfg)
-        self.assertWrapped(self.spawned["argv"], _BOUND, _LEAF_ARGV)
+        self.assertProbed(self.spawned["argv"], _BOUND, _LEAF_ARGV)
         self.assertIn("memory_max", err.getvalue())
 
     # -- [[leaves.plan_advisory]] ---------------------------------------------------

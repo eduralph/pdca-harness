@@ -471,6 +471,8 @@ config:
   harness confines it and nothing widens it, otherwise REQUIRED `MISSING`
   naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
   records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way)).
+  Until it does, Check does not run a reviewer or advisory that the harness does
+  not confine ([05](05-check.md#a-leaf-the-harness-does-not-confine)).
   For a codex reviewer or advisory it runs `codex sandbox` under the leaf's
   policy, as each spawn does first: one that would be refused then is `MISSING`
   here ([05](05-check.md#the-codex-leafs-own-policy));

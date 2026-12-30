@@ -157,6 +157,17 @@ SETTLE_MARKER = "check-settle.inprogress"
 # from a later configuration, whether the review was independent of the builder.
 REVIEWER_RECORD = "check-reviewer.json"
 
+# The Check leaves the harness spawned without confining them (issue #982): each one's family,
+# the `[leaves.sandbox] posture_reason` that accepted it, and whether it is known to have
+# started. ``leaves._Unconfined`` writes it from just before the spawn on, so §6 says from it how
+# the leaf ran, never from a later configuration. One file per role and leaf id, named after the
+# leaf's error log (:func:`unconfined_record`), so the reviewer, an advisory called `reviewer`
+# and a driver's own note never share one; advisory leaves that share an id do, each with an
+# entry of its own (:func:`unconfined_runs`). A Check that starts afresh drops an earlier one's
+# (``gates.drop_unconfined_records``).
+UNCONFINED_PREFIX = "check-unconfined-"
+UNCONFINED_GLOB = f"{UNCONFINED_PREFIX}*.json"
+
 # Everything Do and Check write, i.e. everything downstream of brief.md. Includes the
 # close marker (issue #60) so an iterate archives it too — reopening a close bundle to a
 # fix path then clears the marker and runs the real Do+Check band.
@@ -215,7 +226,7 @@ DOWNSTREAM_OF_BRIEF = [
 # a cycle ran), so those two answers cannot drift apart. `*.memory.jsonl` is a leaf run's
 # scope telemetry (`leaves._MemoryTelemetry`): per-attempt like its `*.error.log` twin, so
 # it archives with the round it describes — and a bundle can only hold one if a leaf ran.
-DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl")
+DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl", UNCONFINED_GLOB)
 
 # Cycle evidence that must NOT be archived — the one set where "what the archive moves"
 # and "what proves a cycle ran" deliberately differ, so it is deliberately NOT read by
@@ -293,6 +304,7 @@ EVIDENCE_OWNERS: dict[str, str] = {
     GATE_LOGS_DIR: OWNER_CHECK,
     "check-review.md": OWNER_CHECK,
     REVIEWER_RECORD: OWNER_CHECK,
+    UNCONFINED_GLOB: OWNER_CHECK,
     "check-advisory-*.md": OWNER_CHECK,
     "check-*.error.log": OWNER_CHECK,
     "check-*.memory.jsonl": OWNER_CHECK,
@@ -349,6 +361,42 @@ def later_beat_evidence(d: Path, names: Iterable[str] | None = None) -> list[str
     listing = os.listdir(d) if names is None else names
     return sorted(name for name in listing
                   if evidence_owners(name) & LATER_BEAT_OWNERS and not survives_iterate(name))
+
+
+def unconfined_record(error_log: Path) -> Path:
+    """The :data:`UNCONFINED_GLOB` record that pairs with a Check leaf's ``error_log``:
+    ``check-review.error.log`` → ``check-unconfined-review.json``, and
+    ``check-advisory-<id>.error.log`` → ``check-unconfined-advisory-<id>.json``."""
+    leaf = error_log.name.removeprefix("check-").removesuffix(".error.log")
+    return error_log.with_name(f"{UNCONFINED_PREFIX}{leaf}.json")
+
+
+def unconfined_records(d: Path) -> list[Path]:
+    """Bundle ``d``'s :data:`UNCONFINED_GLOB` entries, sorted. Raises ``OSError`` when the
+    bundle cannot be listed, which a glob would report as none."""
+    return [d / name for name in sorted(os.listdir(d))
+            if fnmatch.fnmatchcase(name, UNCONFINED_GLOB)]
+
+
+def unconfined_runs(record: Path) -> list[dict]:
+    """The leaves ``record`` (:func:`unconfined_record`) is about, one entry each: ``family``,
+    ``nth`` (which of the advisory leaves that share this id and family it is, from 1),
+    ``posture_reason`` and ``started``. Empty when nothing is there. Raises ``OSError`` or
+    ``ValueError`` when what is there cannot be read as that: it is never taken for "none"."""
+    try:
+        text = record.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if os.path.lexists(record):   # a link that leads nowhere
+            raise
+        return []
+    kinds = {"family": str, "nth": int, "posture_reason": str, "started": bool}
+    try:
+        runs = json.loads(text)
+        if runs and all(type(run[key]) is kind for run in runs for key, kind in kinds.items()):
+            return runs
+    except (ValueError, LookupError, TypeError, RecursionError):
+        pass
+    raise ValueError("it does not hold what Check writes there")
 
 
 # §9 outcome token → bundle state. state owns the state names, so the mapping

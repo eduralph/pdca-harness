@@ -643,9 +643,11 @@ the gate run is held to the rule the sizer is held to (#918):
   hand, re-run. The files the driver writes before the rows
   (`check-settle.patch`, `check-settle.inprogress`,
   `dependency-adjudication.json`), the two a clean run rewrites (`gate-logs/`,
-  `check-gates.md`) and the files an iterate keeps (`state.SURVIVES_ITERATE`,
-  such as `tracker-comment.md`, `commit-msg.txt` and `pr-description.md`) do
-  not refuse it.
+  `check-gates.md`), the records it removes first
+  ([`check-unconfined-*.json`](#a-leaf-the-harness-does-not-confine)) and the
+  files an iterate keeps (`state.SURVIVES_ITERATE`, such as
+  `tracker-comment.md`, `commit-msg.txt` and `pr-description.md`) do not refuse
+  it.
 - **`pdca gates <id>` takes the bundle's drive claim first**, without waiting,
   as `pdca run` does to settle a round, and runs nothing while another run
   holds it: the watch takes every change to an owned entry for a row's, and
@@ -1085,8 +1087,8 @@ traffic, which is the thing this exists to stop.
 | plan reviewer (claude) | always, sandbox on, `--setting-sources project` | enforced |
 | claude or no-family Check leaf ([below](#the-leaf-sandbox)) | always, sandbox on, `--setting-sources project` | enforced |
 | codex Check leaf ([below](#the-codex-leafs-own-policy)) | with a network grant (`allowLocalBinding`, `allowedDomains`); codex does not read it | enforced by codex's own sandbox: the same locations and variables go on its `argv` |
-| gemini Check leaf with a network grant | yes | none: the CLI does not read the file |
-| other Check leaf the harness does not confine ([below](#the-leaf-sandbox)) | always; a grant only for a family with a `settings_scope_argv` | the `Read(...)` rules bind the Read tool; the `sandbox` blocks bind only when the sandbox is on |
+| gemini Check leaf with a network grant ([when it runs](#a-leaf-the-harness-does-not-confine)) | yes | none: the CLI does not read the file |
+| other Check leaf the harness does not confine ([when it runs](#a-leaf-the-harness-does-not-confine)) | always; a grant only for a family with a `settings_scope_argv` | the `Read(...)` rules bind the Read tool; the `sandbox` blocks bind only when the sandbox is on |
 
 A claude Check leaf whose policy cannot be put in place is not run at all
 ([below](#the-leaf-sandbox)), and neither is a codex one, which gets the
@@ -1245,13 +1247,18 @@ that file and none of your own settings files. When the harness cannot put
 the policy in place, or cannot tell that the leaf will load it, the leaf
 does not run.
 
-**Which leaves this covers.** Only Claude Code Check leaves; a Check leaf
-with no `family` is one. A **codex** Check leaf runs under a policy of its
-own, with the same deny, or it does not run
-([below](#the-codex-leafs-own-policy)). A **gemini** one gets no harness
-confinement (#982): it is taken at its word, its `argv` not read.
-**antigravity**, `generic` and custom-family Check leaves get none either
-(#982), unless their `argv` is one of the shapes below.
+**Which leaves this covers.** Claude Code Check leaves; a Check leaf with no
+`family` is one. Each family, at a glance:
+
+| `family` | Confined | Otherwise |
+|---|---|---|
+| `claude`, or none | by the seeded policy, when its `argv` is one of the shapes below | refused |
+| `codex` | by [a policy of its own](#the-codex-leafs-own-policy), with the same deny | refused |
+| `gemini` | never: its `argv` is not read | runs only with a [`posture_reason`](#a-leaf-the-harness-does-not-confine) |
+| `generic`, `other`, a name of your own | by the seeded policy, when its `argv` is one of the shapes below | runs only with a `posture_reason` |
+
+A CLI with no profile here, such as antigravity, is in the last row: the
+harness has no confinement for it.
 
 **The shapes the harness confines.** It reads the leaf's configured `argv`
 word by word, with no shell parsing:
@@ -1289,15 +1296,8 @@ run, its error log names the word and its position in `argv`, and §6 shows
 
 Under `generic`, `other` or a family name of your own, a leaf in one of
 these shapes is confined as a claude one is. Anything else, an unlisted
-wrapper around Claude Code included, is **not detected**: it is not
-confined and runs as before, its seed holding the credential deny, with no
-grant, the sandbox not turned on and no `--setting-sources`. A family whose
-`[families.<name>]` table sets a `settings_scope_argv` keeps its grants and
-flag as before. When a piece of its `argv` names Claude Code (a word whose
-last part is `claude`, or one holding `@anthropic-ai/claude-code`), a stderr
-warning says the leaf is not confined and should set `family = "claude"`, as
-it does for a gemini leaf whose `argv` names it. The warning changes nothing
-about the run.
+wrapper around Claude Code included, is not confined, and runs only if you
+accept that ([below](#a-leaf-the-harness-does-not-confine)).
 
 A confined leaf spawns with a **built-in** profile, claude's under
 `family = "claude"` or no family, the generic one otherwise (the role prompt
@@ -1441,6 +1441,71 @@ surface. `/usr/bin/bwrap` and every other program keep Ubuntu's restriction.
 The alternative, `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`,
 lifts the restriction for every program on the host. Both are your decision,
 not the harness's.
+
+#### A leaf the harness does not confine
+
+A gemini Check leaf, or one of another family outside the shapes
+[above](#the-leaf-sandbox), re-runs the bundle's code with nothing of the
+harness's between that code and your credentials. So it is **not run** unless
+you accept that (issue #982). Its error log names the family and both ways
+out:
+
+- run the reviewer or advisory as a claude or codex leaf, which the harness
+  confines;
+- or record why you accept it, once for the instance:
+
+  ```toml
+  [leaves.sandbox]
+  posture_reason = "Check runs on a throwaway VM that holds no credentials"
+  ```
+
+This is the same key that accepts a widened sandbox
+([below](#the-codex-leaf-reaches-docker-a-different-way)), so a reason you
+recorded for Docker also lets such a leaf run. It accepts nothing else: a
+claude or codex leaf the harness refuses stays refused.
+
+**An accepted leaf runs, and §6 says so.** Each one adds an open §6 row that
+names it and its family, says it ran unconfined and quotes your reason. It
+blocks `--accept` until you tick it. Like the
+[reviewer's vendor](#the-reviewers-vendor) row it is about this Check, not the
+patch: it never stops an auto-iterate rebuild, is never deferred, and each
+Check decides it again.
+
+The harness seeds such a leaf the credential deny, with no grant, the sandbox
+not turned on and no `--setting-sources`. A family whose `[families.<name>]`
+table sets a `settings_scope_argv` keeps its grants and flag. A gemini leaf is
+seeded only when you set a network grant, and its CLI does not read that file.
+
+The row comes from a record, `check-unconfined-review.json` or
+`check-unconfined-advisory-<id>.json`, which holds the family, the reason and
+whether the leaf started. Check writes it just before it starts the leaf, and
+does not start a leaf it cannot write one for. Once the leaf's command runs, it
+records that too. So:
+
+- a `posture_reason` or `family` you change afterwards does not change the row;
+- a leaf killed part-way keeps its row, even when the resumed Check refuses to
+  run it again;
+- a leaf whose command could not be started has no such row, only "leaf did not
+  run";
+- a leaf on record as about to start, but not as started, has a row saying that
+  it may have run unconfined: the driver was killed in between, or the wrapper
+  of a [memory bound](07-crosscutting.md#bounding-what-a-leaf-may-use) failed
+  before the leaf's command ran;
+- advisories that share an `id` share the record too, and each has its own row;
+- a record that cannot be read gives a row saying that the leaf's confinement
+  is not known.
+
+A record speaks for one Check only. An iterate archives it with the attempt,
+and a Check that starts afresh removes what an earlier one left before its
+first gate runs. A leaf whose earlier record cannot be removed is not run. The
+record is a file in the bundle, so an unconfined leaf can write to it. Check
+writes the leaf's entry again when the leaf is done, but nothing guards the
+file after that (#1289).
+
+When a piece of such a leaf's `argv` names Claude Code (a word whose last part
+is `claude`, or one holding `@anthropic-ai/claude-code`), a stderr warning says
+it is not confined and should set `family = "claude"`. The warning changes
+nothing else.
 
 #### The codex leaf's own policy
 
@@ -1758,8 +1823,9 @@ plan reviewer. Your domain grants (`allowedDomains`, `allowLocalBinding`) do
 not count against it, nor does an `unsandboxed_commands` a codex leaf never
 gets. Anything weaker is a REQUIRED `MISSING` that names what is weaker:
 either row of the table above, or a gemini or other leaf the harness does not
-confine, which has no read deny at all. If you accept that, record why, once
-for the instance:
+confine, which has no read deny at all: as a reviewer or advisory it is
+[not run](#a-leaf-the-harness-does-not-confine). If you accept that, record
+why, once for the instance:
 
 ```toml
 [leaves.sandbox]
@@ -1769,11 +1835,12 @@ posture_reason = "Docker conformance gate needs the socket; see ADR-0007"
 The row is then a `WARN` quoting your reason, and `pdca doctor --strict` still
 fails on it: a recorded reason accepts a weaker sandbox, it does not make it
 OK. A non-string or blank `posture_reason` counts as absent, with a `config:`
-line on stderr. A leaf the harness will not spawn stays `MISSING` whatever
-the reason says. So does a claude plan reviewer while the flow's environment
-sets `CLAUDE_CODE_RESTRICTED` or `NODE_OPTIONS`, the two variables that refuse
-a Check leaf ([the trust boundary](#the-leaf-sandbox)): the plan runner still
-spawns it, and its seed does not hold there. Unset the variable for the flow.
+line on stderr. A claude or codex leaf the harness will not spawn stays
+`MISSING` whatever the reason says. So does a claude plan reviewer while the
+flow's environment sets `CLAUDE_CODE_RESTRICTED` or `NODE_OPTIONS`, the two
+variables that refuse a Check leaf ([the trust boundary](#the-leaf-sandbox)):
+the plan runner still spawns it, and its seed does not hold there. Unset the
+variable for the flow.
 
 Both are moot against a **root-owned** daemon, mind: anything that can talk to
 that socket can start a container with `-v /:/host`, so the filesystem
