@@ -1536,7 +1536,29 @@ repo-scoped gates over each folded integration tip before the next wave builds
 on it — catching a combination that's red even though every fix in it was green
 alone. A re-gate that reaches no verdict (no gating row failed, but one was
 `unverifiable`) stops the run too, under its own `UNVERIFIABLE` line: a tip
-nothing could check is not one to build on. Wyrd runs `wave_mode = "stack"`
+nothing could check is not one to build on. The line that stops the run names
+each gating row that failed or reached no verdict with its evidence line, the
+target, the integration line and the commit tested, and the directory that
+holds the full output of the rows that ran. That directory is
+`process/regate-logs/<line>-<commit>-<start time>/`, one `<id>.log` per row in
+the format of Check's `gate-logs/`. Each re-gate that is not green and has
+output to keep gets a new one, the re-gate of a carried line included, and no
+later run changes or removes it: the same commit red twice leaves both samples,
+which is how you tell a flaky gate from a real failure. Delete old ones by hand;
+the driver never reads them. A green re-gate keeps nothing. The logs end in
+`.log`, which the instance's `.gitignore` ignores.
+
+Sometimes the printed line is the only evidence, and then it says so. It reads
+`no output kept`, with the reason, when no log is on disk: no row ran a
+command (each has a `subcmd` that cannot be delegated), or no log could be
+written. With a directory, a row can still lack its file: the line then gives
+the write error, or the evidence line of a row that never ran a command, an
+advisory one included. The driver does not store that line, so copy it before
+you close the terminal. No failure to keep the logs changes the verdict or the
+stop. A log that was cut off part-way is removed; if it cannot be, the line
+names the directory it is in.
+
+Wyrd runs `wave_mode = "stack"`
 with `merge_method = "merge"` for when a
 human merges the stack — again since 2026-10-01, after two months in `"merge"`
 mode in which one red check on a non-final wave's PR stopped the whole run at
