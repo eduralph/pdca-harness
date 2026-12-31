@@ -297,6 +297,23 @@ line on origin holds a commit the run cannot account for. The message says which
 and what to do; the common fix is to restore the branch or delete the stale
 `pdca-integration/<base>-r<key>` on origin, then re-issue the same command.
 
+**`flow: wave k integration re-gate FAILED — …; STOPPING`**, or
+**`… UNVERIFIABLE — …; STOPPING`**, and **`flow: <bundle> … is not carried onto
+<line>: the re-gate of <line> carrying it is red`** (or `reached no verdict`).
+With `[driver].regate_between_waves`, a repo-scoped gate did not pass on the
+integration line, so nothing more is built on it. The line names each gate with
+its evidence line, the commit tested, and `output kept in <directory>`: open
+`<id>.log` there (under `process/regate-logs/`). The run removes the worktree,
+but the commit is on the named line on origin, so you can check it out and run
+the gate again. An earlier directory for the same commit holds an earlier
+re-gate of it. If the line says `no output kept`, there is no log to open, and
+the line is the only evidence: copy it. It gives the reason, usually an unwritable
+`process/`, or that no gate ran a command. `no log of gate <id>` and `gate <id>
+failed without running a command` mean that this gate alone has no file; the
+second is a `subcmd` with no usable `[gates].runner`. `a combination is
+red` means that two or more fixes are on the line; otherwise look at the one fix
+and at the base first ([07](07-crosscutting.md#waves-in-execution)).
+
 **`merge: <bundle> … was NOT merged — … STOP`** (merge mode). The driver read a
 red, pending or empty check rollup, the branch update failed, or the PR's base
 was not the bundle's target base. The PR is returned to draft; fix CI or the
