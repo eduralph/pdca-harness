@@ -58,12 +58,16 @@ sb = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(sb)
 
 TODAY = "2026-12-10"
-#: The wave loop's stop line for a re-gate that reached no verdict (#1060).
-_WAVE_UNVERIFIABLE = ("flow: wave 0 integration re-gate UNVERIFIABLE — the re-gate of a "
-                      "combination reached no verdict; STOPPING (later waves not run).")
-#: The wave loop's stop line for a red re-gate, unchanged.
-_WAVE_FAILED = ("flow: wave 0 integration re-gate FAILED — a combination is red though each "
-                "fix was green alone; STOPPING (later waves not run).")
+#: How the wave loop's stop line for a re-gate that reached no verdict opens (#1060). The line
+#: these cases fold holds one fix, so it is not called a combination (#1251). What follows (the
+#: target, the commit, the gates, the logs) is tests/test_regate_evidence.py's.
+_WAVE_UNVERIFIABLE = ("flow: wave 0 integration re-gate UNVERIFIABLE — it reached no verdict: "
+                      "org/repo @ main, line ")
+#: How its stop line for a red re-gate opens, reworded the same way by #1251.
+_WAVE_FAILED = ("flow: wave 0 integration re-gate FAILED — the integration line is red: "
+                "org/repo @ main, line ")
+#: How both end.
+_WAVE_STOPS = "; STOPPING (later waves not run)."
 
 
 #: A real bundle-scoped C4 gate (tests/test_revalidate.py's shape); ``gating`` and ``cmd``
@@ -398,14 +402,16 @@ class FlowRegateStops(unittest.TestCase):
     def test_g_the_wave_loop_stops_on_an_unverifiable_regate_under_its_own_message(self):
         self._two_waves("unverifiable")
         self.assertIn(_WAVE_UNVERIFIABLE, self.err)
+        self.assertIn(_WAVE_STOPS, self.err)
         self.assertNotIn("re-gate FAILED", self.err)
         self.assertNotIn("a combination is red", self.err)
         self.assertNotIn("issue_W", self.built)   # no later wave builds on it
         self.assertEqual(self.results["W"], state.PLANNED)
 
-    def test_g_the_wave_loop_keeps_its_failed_message_for_a_red_regate(self):
+    def test_g_the_wave_loop_stops_on_a_red_regate_under_its_failed_message(self):
         self._two_waves("fail")
         self.assertIn(_WAVE_FAILED, self.err)
+        self.assertIn(_WAVE_STOPS, self.err)
         self.assertNotIn("UNVERIFIABLE", self.err)
         self.assertNotIn("issue_W", self.built)
         self.assertEqual(self.results["W"], state.PLANNED)
