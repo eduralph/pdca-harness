@@ -1267,7 +1267,9 @@ wave builds on (or, under `"none"`, does not), via `[driver].wave_mode`:
   your base into that is red, or reaches no verdict, holds each carried
   prerequisite with a line that says which and that your base itself may be
   red, and tells you to delete the line on
-  origin unless this run's own fold already replaced it. Only the carry merges
+  origin unless this run's own fold already replaced it. When all that failed is
+  a configuration error of `[gates] runner`, the line says that instead: fix the
+  runner and re-issue. Only the carry merges
   your base in: a fold between waves, merge mode and `wave_mode = "none"`
   never do.
 
@@ -1536,7 +1538,9 @@ repo-scoped gates over each folded integration tip before the next wave builds
 on it — catching a combination that's red even though every fix in it was green
 alone. A re-gate that reaches no verdict (no gating row failed, but one was
 `unverifiable`) stops the run too, under its own `UNVERIFIABLE` line: a tip
-nothing could check is not one to build on. The line that stops the run names
+nothing could check is not one to build on. A `[gates] runner` that cannot be
+started stops it as well; when no gating row failed for another reason, the line
+calls it a configuration error, not a red combination. The line that stops the run names
 each gating row that failed or reached no verdict with its evidence line, the
 target, the integration line and the commit tested, and the directory that
 holds the full output of the rows that ran. That directory is

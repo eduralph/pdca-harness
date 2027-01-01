@@ -46,7 +46,10 @@ written, the row instead carries ``log_error`` (the reason) so a persistence fai
 never silent — the verdict itself is unaffected either way. The rows of a between-waves
 re-gate that is not green carry them too, ``log`` as an absolute path under
 :data:`REGATE_LOGS_DIR`, and one of them that never ran a command carries ``no_command``
-instead (:func:`run_integration`, #1251). ``result`` ∈
+instead (:func:`run_integration`, #1251). A row that failed because its ``[gates] runner``
+cannot be started carries ``runner_error``, the runner as configured or ``unset``: nothing was
+run, so it is a configuration error, not a finding (:func:`runner_misconfigured`, #1293).
+``result`` ∈
 ``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``none``. A ``none`` row is a
 judgment cell decided by the reviewer + human (docs 04 §judgment cell); it is listed for
 matrix alignment and never gates. A **gating** ``unverifiable`` row is not a failure, but
@@ -93,7 +96,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -1667,23 +1670,106 @@ def _write_logs(log_dir: Path, logs: list, *, shown: str = GATE_LOGS_DIR) -> Non
                   f"{log_error}", file=sys.stderr, flush=True)
 
 
-def _delegated_cmd(chk: dict, runner: str) -> tuple[str, str]:
+def runner_shown(runner: object) -> str:
+    """``[gates] runner`` as a message names it: as configured, or that it is unset (#1293)."""
+    if runner is None or (isinstance(runner, str) and not runner.strip()):
+        return "unset"
+    return f"'{runner}'" if isinstance(runner, str) else repr(runner)
+
+
+#: One piece of a shell word: plain characters, one escaped by ``\``, or a quoted run.
+_WORD_PIECE = re.compile(
+    r"""([^ \t\n|&;()<>'"\\]+)|\\(.)|'([^']*)'|"((?:[^"\\]|\\.)*)\"""", re.DOTALL)
+
+
+def _first_word(text: str) -> tuple[str, str]:
+    """``(word, rest)``: the first word of ``text`` as ``/bin/sh`` delimits and unquotes it, but
+    with nothing expanded, and what follows, as written. ``shlex.split`` is not that: to it an
+    operator does not end a word, so ``/x.sh>log`` would be a file of that name (#1293)."""
+    word, at = "", re.match(r"(?:[ \t\n]|\\\n)*", text).end()
+    while piece := _WORD_PIECE.match(text, at):
+        plain, escaped, single, double = piece.groups(default="")
+        # An escaped newline is a line continuation: it stands for nothing.
+        word += plain + escaped.strip("\n") + single + re.sub(
+            r'\\([$`"\\\n])', lambda m: m[1].strip("\n"), double)
+        at = piece.end()
+    return word, text[at:]
+
+
+def _runner_cmd(runner: object, root: Path) -> tuple[str, str]:
+    """``(runner, error)``: the runner as the shell is to start it, or why it cannot be (#1293).
+
+    A first word with a ``/`` is one file: a relative one is looked up from ``root``, the
+    instance root, whatever directory the row runs in and wherever this process does, so one
+    value names one script in every gate path. It must exist, be a file and be executable; that
+    is the whole rule, the content is not looked at. A bare name is looked up on PATH. All that
+    follows the first word is the shell's, as configured. Fail closed: a first word that is no
+    command to the shell, or resolves to no executable file, is an error, and nothing is run
+    in its place."""
+    shown = runner_shown(runner)
+    if shown == "unset":
+        return "", "check declares 'subcmd' but [gates] runner is unset"
+    if not isinstance(runner, str):
+        return "", f"[gates] runner {shown} is not a string"
+    try:
+        shlex.split(runner)         # only to refuse an unbalanced quote, wherever it is
+    except ValueError as exc:
+        return "", f"[gates] runner {shown} cannot be read: {exc}"
+    # Unquoted, a comment and a variable assignment are no command to the shell, also when a
+    # file has that very path (`#/x.sh`, `A=/x.sh`): it would run nothing, or the next word.
+    no_command = re.match(r"(#)|[A-Za-z_][A-Za-z0-9_]*=",
+                          runner.replace("\\\n", "").lstrip(" \t\n"))
+    if no_command:
+        return "", (f"[gates] runner {shown} starts with a "
+                    f"{'comment' if no_command[1] else 'variable assignment'}, which names no "
+                    "program to the shell")
+    first, rest = _first_word(runner)
+    if "/" not in first:
+        # A clear error beats a cryptic shell failure when the host runner isn't installed.
+        if shutil.which(first) is None:
+            return "", (f"delegated runner '{first or runner}' not found on PATH — install it "
+                        "or fix [gates].runner")
+        return runner, ""
+    # Joined as text, which leaves an absolute one as spelled: its script sees that in `$0`. A
+    # `Path` would drop a `/./`, and a last `/`, which asks for a directory. Only the `./` a
+    # relative one starts with goes, to keep it out of the messages.
+    at = os.path.join(Path(root).absolute(), re.sub(r"^(\./+)+", "", first))
+    why = ("not found" if not os.path.exists(at) else "not a file" if not os.path.isfile(at)
+           else "" if os.access(at, os.X_OK) else "not executable")
+    if why:
+        notes = [] if os.path.isabs(first) else ["a relative runner is looked up from the "
+                                                 "instance root"]
+        if re.search(r"^~|[$`*?[]", first):
+            notes.append("`~`, variables and wildcards are not expanded")
+        return "", (f"[gates] runner {shown} is {why}: {at}"
+                    + (f" ({'; '.join(notes)})" if notes else ""))
+    # Only the first word is replaced, by the very path that was checked.
+    return shlex.quote(at) + rest, ""
+
+
+def _delegated_cmd(chk: dict, runner: object, root: Path) -> tuple[str, str, str]:
     """Resolve a check's command. A check may declare a bare ``subcmd`` (issue #67)
     delegated to the host's single-sourced ``[gates] runner`` (e.g. ``cargo xtask``),
     so PDCA orchestrates the host runner without re-declaring the gate; or a full ``cmd``
     (which may itself be ``cargo xtask ci`` — wholesale delegation). Returns
-    ``(cmd, error)``: a non-empty ``error`` is a misconfiguration to surface as a fail
-    row (a ``subcmd`` with no runner, or a runner binary missing from PATH)."""
+    ``(cmd, shown, error)``: the command to run; the one to record, which is as configured, so
+    that a record names no path of this machine; and, when non-empty, a misconfiguration of the
+    runner to surface as a fail row (:func:`_runner_cmd`, looked up from ``root``), with
+    nothing to run."""
     subcmd = chk.get("subcmd", "")
     if not subcmd:
-        return chk.get("cmd", ""), ""
-    if not runner:
-        return "", "check declares 'subcmd' but [gates] runner is unset"
-    first = shlex.split(runner)[0] if runner.strip() else ""
-    # A clear error beats a cryptic shell failure when the host runner isn't installed.
-    if first and not first.startswith((".", "/")) and shutil.which(first) is None:
-        return "", f"delegated runner '{first}' not found on PATH — install it or fix [gates].runner"
-    return f"{runner} {subcmd}", ""
+        return chk.get("cmd", ""), chk.get("cmd", ""), ""
+    usable = isinstance(runner, str) and runner.strip()
+    shown = f"{runner} {subcmd}" if usable else subcmd
+    start, error = _runner_cmd(runner, root)
+    return "" if error else f"{start} {subcmd}", shown, error
+
+
+def runner_misconfigured(rows: Iterable[Mapping[str, object]]) -> str:
+    """The runner as configured (:func:`runner_shown`) when each of ``rows``, at least one, is
+    a configuration error of ``[gates] runner`` (#1293); else ""."""
+    named = [str(r.get("runner_error") or "") for r in rows]
+    return named[0] if named and all(named) else ""
 
 
 def _gate_timeout(chk: dict, default: int | None) -> int | None:
@@ -1745,7 +1831,7 @@ def _base_ladder(cfg: Config, bundle: Path) -> tuple[str, str]:
     return "PDCA_BRIEF_BASE", f"{cfg.base_remote}/{base}"
 
 
-def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: str = "",
+def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: object = "",
              worktree_path: Path | None = None,
              default_timeout: int | None = None,
              logs: list | None = None, confirm: bool = False,
@@ -1758,17 +1844,22 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
     # first run and a confirm-once re-run alike — and raises to stop the gate run once the
     # bundle differs (:meth:`_Watch.observe`); ``logs`` gets the row's evidence log to write
     # once every row is done (:func:`_write_logs`).
-    cmd, cmd_error = _delegated_cmd(chk, runner)
+    cmd, shown_cmd, cmd_error = _delegated_cmd(chk, runner, cfg.root)
     gating = bool(chk.get("gating", True))
     label = f"{chk.get('id', '')}: {chk.get('label', '')}".strip(": ")
     if cmd_error:
         # Misconfigured delegation — surface as a failing row with a fix hint, never crash.
+        # Its evidence is one line but not cut: it names the path looked up. ``runner_error``
+        # (#1293) tells it from a finding about the code (:func:`runner_misconfigured`).
         print(f"  · gate {label}: {cmd_error}", file=sys.stderr, flush=True)
-        return _row(
+        row = _row(
             f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}",
-            "fail", oracle=chk.get("subcmd", "") or cmd, rule_id=chk.get("id", ""),
-            path_line=cmd_error[:120], gating=gating, element=chk.get("tier", ""),
+            "fail", oracle=shown_cmd, rule_id=chk.get("id", ""),
+            path_line=" ".join(cmd_error.splitlines()), gating=gating,
+            element=chk.get("tier", ""),
         )
+        row["runner_error"] = " ".join(runner_shown(runner).splitlines())
+        return row
     env = {"PDCA_BUNDLE": str(bundle)} if bundle is not None else None
     # Worktree isolation (issue #94): the tree Do edited; a gate cmd targets $PDCA_WORKTREE.
     if worktree_path is not None:
@@ -1851,7 +1942,7 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
     duration = round(sum(a["duration"] for a in attempts), 2)
     row = _row(
         f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}",
-        result, oracle=cmd, rule_id=chk.get("id", ""),
+        result, oracle=shown_cmd, rule_id=chk.get("id", ""),
         path_line=evidence[0][:120], gating=gating, element=chk.get("tier", ""),
     )
     if len(attempts) > 1:
