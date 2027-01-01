@@ -1216,8 +1216,14 @@ argv = []
 # DELEGATED GATES (issue #67). If your project already single-sources its gates in its
 # own runner, point `runner` at it and give each check a bare `subcmd` instead of a full
 # `cmd`; PDCA runs `<runner> <subcmd>` and treats the host runner as the source of truth
-# (it never re-declares the gates). A missing runner surfaces as a clear failing row, not
-# a crash. A full `cmd` (e.g. `cmd = "cargo xtask ci"`) still works for wholesale delegation.
+# (it never re-declares the gates). A full `cmd` (e.g. `cmd = "cargo xtask ci"`) still works
+# for wholesale delegation. A relative runner (`./engine/run.sh`) is looked up from this
+# file's directory in every gate path, `host_ci` rows included, though those rows and the
+# integration re-gate run from the tree under test: the script must test $PDCA_WORKTREE where
+# it is set. An absolute path is used as it is, a name with no `/` is looked up on PATH. Only
+# the first word is looked up, not `sh ./engine/run.sh`, and `~` and variables are not expanded
+# in it. A runner that is missing, not a file or not executable is a configuration error: a
+# failing row that names it and where it was looked up, not a crash (issue #1293).
 [gates]
 {% if gates_runner %}
 # Delegated to the host runner — PDCA orchestrates it, the host owns the gate definitions.
@@ -1275,8 +1281,10 @@ checks = [
 #     not pass — any non-zero exit, exit 77 included — blocks the push (no branch, no
 #     PR) and is recorded in the bundle's host-ci.json naming the command and the base.
 # A bare string is shorthand for { cmd = "..." }; a table row may also set id / label /
-# tier. `gating` is forced true (the host's CI will fail the PR on these regardless, so
-# an advisory row would re-open the exact observed gap). The target must be a git
+# tier. A script of the target repo is a `cmd` (`cmd = "./gradlew check"`), never the
+# `runner`, which is looked up from this file's directory. `gating` is forced true (the
+# host's CI will fail the PR on these regardless, so an advisory row would re-open the
+# exact observed gap). The target must be a git
 # checkout; at Check without a patched worktree the rows read UNVERIFIABLE (→ §6), and
 # publish refuses rather than push content the declared CI never saw. Empty / absent
 # (the default) ⇒ byte-identical behaviour everywhere.
