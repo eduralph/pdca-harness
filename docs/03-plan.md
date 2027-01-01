@@ -506,9 +506,10 @@ branch and opens the draft PR itself:
   `GL_TOKEN`, `CI_JOB_TOKEN`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and
   `ACTIONS_RUNTIME_TOKEN`; and an inherited `PDCA_TARGET` or `PDCA_WORKTREE`. That is
   the whole list (`_PUBLISHER_DROP_PREFIXES` and `_PUBLISHER_DROP_NAMES` in
-  `src/pdca_harness/publisher_confine.py`). Every other variable reaches the leaf exactly
-  as you have it, including the model CLI's own login (`ANTHROPIC_*`, `CLAUDE_*`,
-  `OPENAI_*`, …), a cloud's keys (`AWS_*`, `GOOGLE_*`, `AZURE_*`) and `HOME`;
+  `src/pdca_harness/publisher_confine.py`). Every other variable reaches the leaf's
+  process exactly as you have it, including the model CLI's own login (`ANTHROPIC_*`,
+  `CLAUDE_*`, `OPENAI_*`, …), a cloud's keys (`AWS_*`, `GOOGLE_*`, `AZURE_*`) and `HOME`.
+  What a claude publisher runs does not get them (the sandbox, below);
 - `GH_CONFIG_DIR` and `GLAB_CONFIG_DIR` name empty directories; `GIT_CONFIG_GLOBAL` and
   `GIT_CONFIG_SYSTEM` name an empty file and `GIT_CONFIG_COUNT` is `0`;
   `GIT_SSH_COMMAND` and `GIT_ASKPASS` are `false`, a command that fails; and
@@ -583,8 +584,154 @@ branch and opens the draft PR itself:
   With no git on `PATH` the leaf starts.
 
 This takes forge and git credentials out of the leaf's default reach. It stops a
-confused model and raises the bar for an injected one, but it is not a sandbox. What
-stays in reach:
+confused model and raises the bar for an injected one, but it is not a sandbox. A claude
+publisher gets one on top.
+
+**The sandbox around a claude publisher (issue #929).** A publisher of family `claude`, or
+with no `family` and an `argv` that names Claude Code, runs under a policy the driver writes
+for that one session and hands over with `--settings`. What it runs and reads gets no
+variable of your environment but those on a short list, and none of the credential files the
+policy names. The CLI's own process keeps its variables and logs in as before. The driver
+writes the policy, and Claude Code enforces it. What this leaves open is in 9 below. The
+policy:
+
+- **The sandbox is on and fails closed.** No command can ask to run outside it, and Claude
+  Code refuses to start without it. What `[leaves.sandbox]` exempts or opens is for the
+  Check leaves and does not reach this one. The leaf loads the instance's tracked
+  `.claude/settings.json` beside the policy, but not `.claude/settings.local.json`, not your
+  `~/.claude/settings.json`, and no MCP server.
+- **Variables are withheld unless they are on a short list.** Its commands get `PATH`,
+  `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TERM`, `COLORTERM`, `LANG`, `LANGUAGE`, `LC_*`,
+  `TZ`, `TMPDIR`, `TMP`, `TEMP`, `VIRTUAL_ENV`, `PDCA_HANDOFF_ROLE`, `PDCA_HANDOFF_STATE`,
+  `PDCA_TARGET`, `PDCA_BUNDLE_ROOT` and the git, `gh`, `glab` and D-Bus settings above. Every
+  other variable in the environment the leaf starts with is withheld, whatever its name (any
+  other `PDCA_` one too), and so is each one the `env` of the tracked settings sets. A
+  variable whose name is no identifier (an exported bash function,
+  `npm_config_//…:_authToken`) is taken out of the leaf's process too, because Claude Code
+  rejects a policy that lists one.
+- **Credential files are denied**, to its commands and to its Read tool: the
+  [locations the Check leaves are denied](05-check.md#the-seeded-policy-denies-credential-reads),
+  `/proc`, and what your own two settings files above deny reading (next). One difference:
+  the CLI saves this leaf's long outputs in the `~/.claude/projects` folder of the instance
+  root. That folder is not denied as a whole to the Read tool; what earlier sessions left in it
+  is. With `CLAUDE_CODE_PROJECT_DIR_NAME` set, all sessions share one folder. If that one is
+  there when the leaf starts, it is denied, whatever its name, and the leaf can't open its own
+  saved outputs, as in a Check leaf. If it is made later, the Read tool can open what sessions
+  save in it, but for transcripts and memory.
+- **Your own read denies come along**, although the leaf doesn't load the files they are in:
+  - under `sandbox`: `filesystem.denyRead`; `filesystem.deny`, and `filesystem.ask` as a deny,
+    each but for an entry about writing only (`"access": "write"`); and `credentials.files` and
+    `credentials.envVars`, a `mask` as a `deny`. A file in `credentials.files` is denied to the
+    Read tool as well, the other paths to the leaf's commands only, as in Claude Code itself;
+  - under `permissions`: `blockReadsOutsideWorkingDirectories`, and each `Read(…)`, `Grep`,
+    `Glob` or `LSP` rule in `deny`. (Claude Code ignores a path given to one of the last three:
+    write a `Read(…)` rule for it.)
+
+  Each of these is carried over, or the leaf is not started. Nor is it with a key under
+  `sandbox.filesystem` or `sandbox.credentials` that the driver does not know, which may deny
+  something too. An `allowRead` comes along as it does for a Check leaf
+  ([05](05-check.md#the-leaf-sandbox)), and for the leaf's commands it wins over a `denyRead` or a
+  `Read(…)` rule as it does in your own sessions; one that overlaps any other path above stops the
+  leaf. An exception, one of these rules whose path starts with `!` or `./!` (`Read(!<path>)`),
+  is left out, and a line on stderr names it: the leaf then reads less than you. Not carried
+  over are rules of other tools, such as `Bash(cat …)`, the rules in `permissions.ask`, and
+  hooks. Claude Code keeps `settings.local.json` at the root of the git repository, and for a
+  linked worktree in the main checkout, so the driver looks there too when the instance is a
+  directory or a worktree of one.
+- **What is there at launch, and later runs or is read outside the sandbox, can't be
+  written:** each entry the instance root holds when the leaf starts, by name; `.venv`,
+  `.claude` and `pdca.toml` even if they are not there; each other bundle there is then; each
+  entry this bundle holds then, but the two texts; each `additionalDirectories` entry of the
+  tracked settings; and the git directory that git uses from the instance, the bundle root and
+  the bundle, wherever it is. With the instance in a linked worktree that is the main
+  repository's `.git`, where Claude Code would let a command write. File tools write nothing
+  outside the working directories. A new name is another matter (9).
+
+**When it is not started.** Without the policy there is no leaf. One line on stderr says why
+and names the ways out, and publish stops with the two texts missing. `pdca doctor` says the
+same beforehand, except for five things found at publish only: your own denies (one that takes
+too much or can't be carried over, an `allowRead` that overlaps one, a key the driver doesn't
+know, or a file they can't be read from), a name the policy can't deny, a text that is a link, a
+git directory the driver can't find or deny, and a policy that can't be built, written or read
+back. The reasons:
+
+- its `argv` is not one of [the shapes a claude Check leaf may have](05-check.md#the-leaf-sandbox)
+  (`--remote-control [name]` is allowed too), names a `--permission-mode` other than
+  `default`, `acceptEdits`, `plan`, `dontAsk` or `auto`, or allows an `mcp__…` tool; or its
+  `model`, `effort` or `agent` starts with `-`;
+- its `--allowedTools`, or `permissions.allow` in the tracked settings, holds an `Edit(…)` or
+  `Write(…)` rule whose path leads outside the instance root, such as `Edit(~/bin/**)`. Claude
+  Code adds the path of an `Edit` rule to what its sandbox may write, so a command could
+  replace a script you run later. `Edit` and `Write` with no path, as in the template's
+  settings, are fine, and so is a path inside the instance;
+- its `--disallowedTools`, or `permissions.deny` in the tracked settings, holds an exception: a
+  rule whose path starts with `!`, such as `Read(!~/.aws/**)`. It takes a path out of other deny
+  rules. Claude Code's documentation says that it reaches only the rules of the same file or
+  option, so not the policy's, but the harness has not shown that and doesn't rely on it;
+- `CLAUDE_CODE_RESTRICTED`, `NODE_OPTIONS`, `CLAUDE_CODE_SIMPLE` or `CLAUDE_CODE_SAFE_MODE`
+  is set in the flow's environment;
+- the tracked `.claude/settings.json` can't be read as settings, or holds something that
+  could widen the policy. It may hold `$schema`, `model`, `attribution`,
+  `includeCoAuthoredBy`; `env`; under `permissions`, `allow`, `deny`, `ask` and
+  `additionalDirectories`; under `sandbox`, `enabled`, `failIfUnavailable` and
+  `allowUnsandboxedCommands` (the policy's own values win) and, under `network`,
+  `allowLocalBinding`, `allowedDomains` and `deniedDomains`. Anything else that is not empty,
+  `hooks` for one, has to move to `.claude/settings.local.json`. So does an `env` that sets
+  a variable of the short list above (`PATH` or `GIT_CONFIG_GLOBAL`, say), or `HOME`,
+  `CLAUDE_CONFIG_DIR` or another one the driver itself finds credential files by, and an
+  `additionalDirectories` entry that holds the instance root or the bundles. A name in `env`
+  that is no identifier, or a value that is not a string, stops it too;
+- a deny in your own `~/.claude/settings.json` or `.claude/settings.local.json`, which the
+  policy carries over, takes from the leaf what it needs: a read deny that covers the instance
+  root, the bundle or the copy of the target, one of the whole Read tool (`Read`, `Read(*)`), or
+  a `sandbox.credentials.envVars` deny of a variable of the short list. Claude Code matches
+  `Read(<name>)` and `Read(<name>/**)` at any depth under the instance root, so `Read(results/**)`
+  covers the bundles in `work/results` too;
+- a read deny there can't be carried over: a `credentials` entry with no path or name, or with a
+  `mode` that is neither `deny` nor `mask`; an empty path; a rule with no closing bracket; a NUL
+  or a line break in one. The line names the file and the entry;
+- `sandbox.filesystem` or `sandbox.credentials` there holds a key that is not empty and that the
+  driver does not know, a misspelt `denyread` for one. Claude Code ignores such a key without a
+  word, but a newer one may read it as a deny. The line names the file and the key. Besides the
+  keys above, the driver knows `allowRead`, `allow`, `allowWrite`, `denyWrite`, `disabled`,
+  `allowManagedReadPathsOnly` and `default`, and under `credentials` `preset`,
+  `allowPlaintextInject`, `awsPairs` and `sigv4`;
+- a `sandbox.filesystem.allowRead` there overlaps a path in `credentials.files`,
+  `filesystem.deny` or `filesystem.ask`, of the same file or the other one: it is that path, or
+  one above or under it. In the policy it could give back to the leaf's commands what the other
+  keeps from them. The line names both: narrow one, or take one out;
+- one of those two files is there (or a `settings.json` in `$CLAUDE_CONFIG_DIR`), but your denies
+  can't be read from it: it is not valid JSON, you may not read it, it is a link that leads
+  nowhere, or a key that holds denies has the wrong type (`"deny": "Read(…)"`, not a list). The
+  leaf would run without your denies, as a Check leaf does then;
+- the `.git` the instance or the bundles belong to is a file, as in a linked worktree, that
+  doesn't say where the git directory is, or git uses a git directory there that holds the
+  instance or the bundles itself, as a bare repository does: denying that one would take the two
+  texts too;
+- the host's sandbox can't start: Linux without `bwrap` or `socat`, or where AppArmor blocks
+  it ([05](05-check.md#the-leaf-sandbox)), and native Windows, which has none (run the flow
+  under WSL2);
+- on Linux, the path of something it must not write holds `*`, `?`, `[`, `]`, `{`, `}` or `\`.
+  Claude Code reads such a path as a pattern, and its sandbox there takes no pattern for
+  writing: rename it;
+- on any platform, the path of something it must not write, or of a credential file it must not
+  read, is not valid UTF-8 (`café.sh` written on a Latin-1 host). The policy can't name such a
+  file, so nothing would deny it: rename it;
+- `commit-msg.txt` or `pr-description.md` is already there as a link to a file the leaf must not
+  write (`patch.diff`, or anything outside the instance root and the bundle): remove the link;
+- the policy could not be built, written, or read back as it was written.
+
+A login kept in `~/.claude/settings.json` (`apiKeyHelper`, or a key or cloud route in its
+`env`) is not loaded, so the CLI can't log in with it: put it in the environment. The login
+file and every route set by a variable work as before.
+
+`[leaves.publisher] sandbox = false` runs the leaf without all of this, and every publish says
+so. A publisher of another family (codex, gemini, generic) has no such policy: it runs as
+before, and every publish says that the harness does not confine it.
+
+**What stays in reach.** 2 to 4 are about a publisher that runs without that sandbox. Of 1,
+the policy denies the config directory; whether Claude Code's sandbox also keeps a command
+from the keyring and from `systemd-run --user` was not checked:
 
 1. `unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS; gh …` reaches your own `gh` login
    again, in its config or in the keyring: one deliberate step. So does a command started
@@ -606,7 +753,7 @@ stays in reach:
    (`~/.claude/.credentials.json`, `~/.codex/auth.json`) and are not affected. Such a
    publisher can't log in and writes no texts; publish then stops with the two texts
    missing. For the publisher, keep the model CLI's login in its file.
-6. Planted config. The leaf is granted the copy, not the checkout, but it keeps Bash, so
+6. Planted config. The leaf is granted the copy, not the checkout, but without the sandbox
    it can still reach the real checkout by its path (the copy is named after it). Local
    git needs no transport, so neither "no transport" nor the copy keeps it out: it can set
    `core.fsmonitor`, `core.hooksPath` or a `filter.<name>.clean` command there, or leave a
@@ -668,8 +815,8 @@ stays in reach:
 
    1. The leaf can forge the record, or delete it and kill the driver, and a later process
       then knows of nothing. The run itself compares with its own memory, and puts back a
-      record that is gone. No place on this host is out of the leaf's reach, and a leaf
-      that does this could plant a shell profile just as well.
+      record that is gone. No place on this host is out of reach of a leaf without the
+      sandbox, and one that does this could plant a shell profile just as well.
    2. Anything planted before the first publisher session, by Do or Check, counts as
       yours. A claude builder is denied a checkout's git config and hooks; no such rule is
       shown for every other leaf.
@@ -719,7 +866,52 @@ stays in reach:
    POSIX read-only modes and one delete made to fail. A read-only file the leaf
    hard-linked into its copy from elsewhere stays there, and is reported.
 
-Closing 1–3 needs a vendor sandbox around the publisher, as the reviewer has.
+9. What the sandbox around a claude publisher leaves open:
+
+   - **Files that are not on the list.** The credential files are a named list, as for the
+     Check leaves, and what is not on it can still be read: `~/.vault-token`,
+     `~/.cache/huggingface/token`, Maven's `~/.m2/settings.xml`, Gradle's `gradle.properties`,
+     Composer's `auth.json`, `~/.pgpass`, `~/.gitconfig`, a shell profile that exports a key,
+     and any other file under your home. To deny one, list it under
+     `sandbox.credentials.files` in your `~/.claude/settings.json`: the policy carries that over.
+     If a domain is open to the leaf's commands, they can also send such a file there. These
+     open one: `sandbox.network.allowedDomains` in the tracked settings; a `WebFetch(domain:…)`
+     rule in their `permissions.allow`, which Claude Code adds to the domains its sandbox may
+     reach; the same rule in the leaf's own `--allowedTools`; and `--permission-mode auto` in its
+     `argv`, even where no domain is allowed. Under `auto`, Claude can name hosts on a command,
+     and if Claude Code's classifier approves the list, they are open to that one command. In an
+     interactive session you can open one too: with a yes when Claude Code asks about a host, or
+     by switching to `auto`.
+
+     The `WebFetch` tool needs no such domain. Claude Code runs it outside the sandbox, so only
+     the permission rules and mode limit what it fetches. With a `WebFetch` rule in the tracked
+     `permissions.allow` or in the leaf's `--allowedTools`, the model can send what it has read,
+     as part of a URL, even where no domain is open to the leaf's commands. A bare `WebFetch`
+     allows every site. The harness doesn't refuse such a rule.
+   - **What your shell profile sets.** A variable it exports again when Claude Code starts
+     its shell is withheld only if one of that name was in the environment at launch.
+   - **New names and moved directories.** The denies name what is there at launch. The leaf
+     can still make a new file in the instance root, the bundle root or its own bundle, and
+     move a directory above its two texts or swap a link there: a deny on any of these would
+     take the texts too. So it can still change what publish pushes, with a `stack-base` it
+     plants in the bundle, from which publish cuts the PR's branch, or with another directory
+     in the bundle's place. And a new file in the instance root can still give your secrets
+     away later: a `json.py` there is imported by the next `python -m pdca_harness.cli`
+     started from that directory, ahead of `PYTHONPATH` and the standard library, outside the
+     sandbox and with your environment. The Makefile starts the driver that way, and so does
+     [08](08-command-reference.md); the installed `pdca` command does not. An entry another
+     run makes meanwhile, a new bundle for one, is not denied either.
+   - **The target's agents and skills.** With a copy of the target, Claude Code also lists
+     the agents and skills that copy holds. That none of their hooks runs rests on Claude
+     Code's own trust check of a new path, not on the harness.
+   - **Enterprise managed settings.** Claude Code always loads them, and they can widen the
+     policy. The driver neither looks for them nor can narrow them
+     ([05](05-check.md#docker-backed-conformance-gates-opt-in)).
+   - **macOS.** The policy is the same, but nobody has shown it to hold there. The driver
+     checks nothing on that host: that the leaf is confined rests on Claude Code refusing to
+     start without its sandbox.
+
+Closing 2 to 4 for a codex, gemini or other publisher needs a policy of its own for each.
 
 The brief is now written. State: `PLANNED`. The driver advances unattended into
 the Do beat — [step 04](04-do.md).

@@ -1735,6 +1735,17 @@ class TheArgvScreen(_Lane):
         rec, _err = self._launched()
         self.assertIsNotNone(rec["settings"])
 
+    def test_an_exception_among_what_it_disallows_launches_seeded(self) -> None:
+        """Only the publisher is refused one (#929)."""
+        for option in ("--disallowedTools", "--disallowed-tools"):
+            with self.subTest(option=option):
+                self.d = self._bundle()
+                argv = [*TEMPLATE_ARGV, option, "Read(!sample.env)"]
+                self.cfg.builder = LeafConfig(mode="command", family="claude", argv=argv)
+                rec, err = self._launched()
+                self.assertEqual(list(rec["leaf"].argv), argv, err)
+                self.assertIsNotNone(rec["settings"], err)
+
     def test_an_mcp_tool_a_routed_variant_allows_refuses_before_launch(self) -> None:
         self._route("variant", mode="command", family="claude",
                     argv=[*TEMPLATE_ARGV[:-1], "Read,Bash,mcp__fs__write_file"])

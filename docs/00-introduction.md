@@ -83,7 +83,8 @@ depends on a maintainer remembering to ask for it on any given contribution:
   sign-off in the bundle is refused
   ([step 04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976));
 - keep your logins away from the leaves that read untrusted text — the publisher
-  starts without the forge and git logins the driver knows to remove
+  starts without the forge and git logins the driver knows to remove, and a Claude one
+  runs in a sandbox that withholds your other environment variables from what it runs
   ([step 03](03-plan.md#stop-discipline)), and a Claude or Codex Check leaf's
   sandboxed commands are denied the credential locations its policy names while
   it re-runs the contribution's code; one the harness cannot confine, such as a

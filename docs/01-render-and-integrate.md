@@ -248,6 +248,8 @@ a Codex one, like Wyrd's, in Codex's own sandbox under
 before each run. The harness cannot check that a Gemini reviewer switched its
 sandbox on, so it runs one only once you
 [record why you accept that](05-check.md#a-leaf-the-harness-does-not-confine).
+A Claude publisher runs in [a sandbox of its own](03-plan.md#stop-discipline); a
+publisher of another family is not confined, and each publish says so.
 `pdca doctor` tells you before a run when a host cannot start a sandbox, and
 reports a reviewer whose posture is weaker than the harness's own.
 
@@ -592,7 +594,8 @@ runs before a brief exists, gets the instance's known targets
 (`[publisher.checkouts]` ∪ what the existing briefs resolve to). Never a lane
 worktree, never a directory neither the config nor a brief names (issue #494). So
 `make setup` is for what remains outside: a build output dir, a docs toolchain,
-a second checkout no brief mentions.
+a second checkout no brief mentions. A claude publisher does not load the file it
+writes, and may still ask ([03](03-plan.md#stop-discipline)).
 
 ```bash
 make setup

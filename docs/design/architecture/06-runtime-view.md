@@ -66,15 +66,21 @@ it, and none of the transitions above applies while the hold lasts.
 6. Only then are Do's files copied in, `patch.diff` last, and the bundle reads `BUILT`.
 
 **One publish.** The publisher leaf works on a copy of the target that has no remote, with
-the forge and git logins the driver knows of removed from its environment (#931, #932). It writes
+the forge and git logins the driver knows of removed from its environment (#931, #932). A claude
+one runs under a sandbox policy the driver writes into its scratch directory, reads back and
+hands over with `--settings`; if any of that fails, or something could undo the policy, the
+leaf is not started and publish stops with both texts missing (#929). No policy can keep that
+leaf from a new file in its bundle, or from moving a directory above its texts, and the driver
+does not look for either yet (#1335). The leaf writes
 `commit-msg.txt` and `pr-description.md`; the T4 contribution check judges them; the driver
-then cuts the branch, pushes it and opens the draft PR. The leaf can still reach the checkout
-itself by its path. So the driver reads the git configuration and hooks there before the
-session starts, and compares when it ends and again before publish's first git command in the
-checkout (`checkout_baseline.py`, #933). If they changed, or it cannot tell, publish refuses
-that checkout. A record outside every bundle has later processes refuse too, until the change
-is undone or the human deletes the record. Publish also refuses while a file is staged there
-that is not in the work tree: restoring its stash would write that file out.
+then cuts the branch, pushes it and opens the draft PR. A leaf without that sandbox can still
+reach the checkout itself by its path. So the driver reads the git configuration and hooks
+there before the session starts, and compares when it ends and again before publish's first
+git command in the checkout (`checkout_baseline.py`, #933). If they changed, or it cannot
+tell, publish refuses that checkout. A record outside every bundle has later processes refuse
+too, until the change is undone or the human deletes the record. Publish also refuses while a
+file is staged there that is not in the work tree: restoring its stash would write that file
+out.
 
 **A batch (`pdca flow <id> …`).** Unplanned ids share one planner session. The driver levels
 the bundles into waves by their `Depends on` / `Conflicts with` edges (`waves.py`), runs each

@@ -35,11 +35,11 @@ Four forces shape such a flow.
   made that matter: the publisher leaf held the operator's credentials (#853), evidence
   files could be written by the thing under test (#854), and the reviewer executed bundle
   code on the host (#855). 0.60 and 0.61 closed the common cases of all three for ordinary
-  cycles (§8.10). What is left is narrower: the publisher keeps its non-forge secrets and
-  is not sandboxed (#929, #551), evidence that a killed driver or a late write leaves behind
-  is still believed (#1287), and a Check leaf of a family the harness cannot confine runs
-  unconfined (#982). The track does not rest on those fixes: it keeps stranger-shaped work
-  off the operator's host altogether (ADR-0021).
+  cycles (§8.10). What is left is narrower: a publisher that is not a claude one keeps
+  its non-forge secrets and is not sandboxed (a follow-up to #929; #551), evidence that a
+  killed driver or a late write leaves behind is still believed (#1287), and a Check leaf of
+  a family the harness cannot confine runs unconfined (#982). The track does not rest on
+  those fixes: it keeps stranger-shaped work off the operator's host altogether (ADR-0021).
 - **Red-before / green-after is already the blocking evidence (ADR-0006).** The C4 gate
   asks whether the defect existed and is gone. For a bug, the red leg can be produced
   before any fix exists, by a leaf other than the builder, and verified by nobody's leaf.

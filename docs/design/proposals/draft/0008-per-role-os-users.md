@@ -355,7 +355,7 @@ format are unchanged, except for the added provenance field (section 4).
 5. **[OPEN] Leaves with no user.** The role table places the Do leaf, the reviewer, Check
    and the advisory leaves. It does not place the publisher leaf, the sizer, the splitter
    or the Plan advisory leaves, and graduation step 1 runs a cycle with Plan advisory and
-   publish in it. The publisher leaf is not sandboxed today (architecture §8.10). If it ran
+   publish in it. Only a claude publisher is sandboxed today (architecture §8.10). If it ran
    as `<loop>-driver`, a model leaf would hold the one UID the minter serves, and the
    "Removed" line under Security impact would not hold for it. Which user runs each?
 6. **[OPEN] What must exist first.** `setup-loop-user.sh` and the minter are proposal

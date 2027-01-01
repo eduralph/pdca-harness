@@ -497,6 +497,25 @@ harness-repo maintenance in a separate worktree
 at the sibling default `../<repo-last-segment>`. Map it in
 `[publisher.checkouts]` ([09](09-configuration-reference.md#publisher-and-the-contribution-model)).
 
+**`leaves: the publisher leaf is not started: the harness cannot confine it: …`** A
+claude publisher runs only under its sandbox policy, and something would keep the policy
+from holding. The line says what: a word of its `argv`, a variable in the flow's
+environment, a key, an `Edit(<path>)` rule or a `Read(!<path>)` exception in the tracked
+`.claude/settings.json` (move it to `.claude/settings.local.json`), a deny in your own
+settings that covers the instance, takes the whole Read tool or names a variable the leaf
+needs, a settings file of your own that your denies can't be read from, one in it that can't
+be carried over, a key in it the driver does not know or an `allowRead` that overlaps a deny
+(repair it), a name with a `[` or `*` in it or one that is not valid UTF-8 (rename it), one of
+the two texts being a link (remove it), a git directory the driver can't find or deny, or a
+sandbox that can't start on this host. Fix that and publish again, or write the two texts it
+names yourself, or set
+`[leaves.publisher] sandbox = false` ([03](03-plan.md#stop-discipline)). `pdca doctor` shows
+most of these before a run.
+
+**A claude publisher says it is not logged in.** It doesn't load your
+`~/.claude/settings.json`, so an `apiKeyHelper`, a key or a cloud route set there is not
+seen. Put it in the environment.
+
 **`publish: refusing to publish into <checkout>: the driver cannot tell that its
 git configuration and hooks are as they were before the publisher session.`**
 Something changed them while a publisher session was open: the leaf, or you in

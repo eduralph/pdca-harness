@@ -108,43 +108,51 @@ from .do_safety import (BUILD_ERROR_LOG, BUILD_MEMORY_LOG, DO_OUTPUT_ENV, DO_OUT
 # Every name it defines is imported here, the ones this module does not call as well, so
 # each `leaves.<name>` a caller read before the move still resolves. A name a function there
 # calls is patched there (`pdca_harness.leaf_confine.<name>`), not on this module.
-from .leaf_confine import (_CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS,
+from .leaf_confine import (_BUILDER_PERMISSION_MODES,
+                           _CLAUDE_CLI_JS, _CLAUDE_CONFIG_ENTRIES, _CLAUDE_FLAGS,
                            _CLAUDE_LIST_OPTIONS, _CLAUDE_PROJECTS, _CLAUDE_PROJECT_DENIES,
                            _CLAUDE_SCOPE_ARGV, _CLAUDE_VALUE_OPTIONS, _CODEX_PROOF,
                            _CODEX_PROOF_SECONDS, _CONTAINERS_UID_AUTH,
                            _CREDENTIAL_ENV_PATHS, _CREDENTIAL_HOME_PATHS, _CodexPolicy,
                            _Confinement,
                            _DENIED_ENV_VARS, _KUBECONFIG_VAR, _Kept, _LEAF_VALUE_KEYS,
-                           _LeafNotSpawned, _LeafUnaccepted, _NAME_UNSAFE,
+                           _LeafNotSpawned, _LeafUnaccepted, _MCP_TOOL, _NAME_UNSAFE,
                            _NOT_CLAUDE_FAMILIES, _PATH_GLOB,
                            _PROC_READ_DENY, _REFUSED_ENV, _SEEDED_NETWORK_KEYS,
+                           _UNHOOKED_ENV,
                            _allow_spellings, _as_named, _at_or_under, _carry_operator_denies,
                            _check_leaf_confinement, _claude_config_dirs, _claude_config_entries,
                            _claude_config_read_rules, _claude_project_entries,
                            _claude_projects_read_rules, _codex_confinement, _codex_denies,
                            _codex_elsewhere, _codex_shell, _credential_homes,
-                           _credential_locations, _cut_where_closed, _deny_credentials, _entries,
+                           _credential_locations, _cut_where_closed, _deny_credentials,
+                           _edit_rules, _entries,
                            _entry_read_rules, _harness_read_denies, _holds, _linked_out,
                            _meets, _missing_value,
                            _names_claude_code, _not_allowed, _note_ignored_overrides,
-                           _operator_denies, _physical_twin, _posture_reason, _quoted,
+                           _operator_denies, _option_values, _physical_twin,
+                           _posture_reason, _quoted,
                            _reaches, _read_rule,
                            _read_rules_around, _resolves, _rule_name, _rule_path, _sandbox_argv,
                            _seed_plan_sandbox_settings, _seed_sandbox_agents,
                            _seed_sandbox_gate_logs, _seed_sandbox_settings,
+                           _seed_undoing_argv, _settings_object,
                            _settings_scope_argv, _spellings, _spellings_along,
                            _unconfinable_argv, _unconfinable_env, _user_scope_paths,
                            _user_scope_read_rules, _utf16, _value)
 # The publisher leaf's confinement (#931, #932) is a module of its own (#1195). Every name
-# it defines is imported here, the ones this module does not call as well, so each
-# `leaves.<name>` a caller read before the move still resolves.
+# that moved there is imported here, the ones this module does not call as well, so each
+# `leaves.<name>` a caller read before the move still resolves; of the policy a claude
+# publisher runs under (#929), written there, only what this module calls.
 from .publisher_confine import (PUBLISH_COPY_INFIX, PUBLISH_COPY_MARKER, _CMD_PATHEXT,
                                 _GIT_VERSION_LINE, _PUBLISHER_DROP_NAMES,
                                 _PUBLISHER_DROP_PREFIXES, _PUBLISHER_MIN_GIT,
-                                _discard_publisher_copy, _primary_checkout,
-                                _publisher_copy, _publisher_drop_keys,
-                                _publisher_git_refusal, _publisher_gits,
-                                _publisher_scrub_env, _remove_publisher_copy,
+                                _discard_publisher_copy, _primary_checkout, _publisher_copy,
+                                _publisher_drop_keys, _publisher_git_refusal, _publisher_gits,
+                                _publisher_not_started, _publisher_platform_problem,
+                                _publisher_policy_argv, _publisher_refusal,
+                                _publisher_scrub_env, _publisher_unconfined,
+                                _publisher_unlistable, _remove_publisher_copy,
                                 _rmtree_writable, _unlink_writable, _writable)
 
 # build-notes.md is DELIBERATELY ABSENT from this list (independence contract).
@@ -3776,25 +3784,6 @@ _GIT_DENIED_IF_THERE = ("config", "commondir", "gitdir")
 #: detached at launch (#1052), so a commit moves it, in the lane's own git dir. No shared ref
 #: (a branch, a tag, a remote-tracking ref, ``packed-refs``) lies in any place it writes.
 _GIT_SHARED = ("objects",)
-#: The flow environment a seeded claude builder is refused under, beside :data:`_REFUSED_ENV`:
-#: each keeps Claude Code from running the hooks the driver hands it by flag, the guard's
-#: among them. Only the NAME is ever reported.
-_UNHOOKED_ENV = {
-    "CLAUDE_CODE_SIMPLE": "Claude Code's bare mode, which fires no settings or agent hook",
-    "CLAUDE_CODE_SAFE_MODE": "Claude Code's safe mode, which runs only managed hooks and ignores "
-                             "`--agents`",
-}
-#: The permission modes a claude builder may name: those that keep the seed in force — its
-#: deny rules, the sandbox, the instance's ``ask`` rules and the guard hook. A mode joins only
-#: on the evidence of the live probe runner
-#: (``RealClaudeSandbox.test_a_permission_mode_keeps_the_seed``), run and judged as docs 04
-#: "Checking a permission mode by hand" says; for ``auto`` that evidence is recorded on the PR
-#: for #1138. ``bypassPermissions`` (what ``--dangerously-skip-permissions`` asks for too)
-#: and any mode not listed refuse Do; a mode is matched exactly.
-_BUILDER_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "dontAsk", "auto"})
-#: How an MCP server's tools are named (``mcp__<server>`` / ``mcp__<server>__<tool>``), read
-#: without regard to case: a claude builder's ``--allowedTools`` may allow none of them.
-_MCP_TOOL = "mcp__"
 #: The flags that run Claude Code headless, the only way it reads ``--agents`` from a file.
 _PRINT_FLAGS = ("-p", "--print")
 #: This Do's tool cache (``XDG_CACHE_HOME``, ``PRE_COMMIT_HOME``), inside its own output
@@ -3843,37 +3832,15 @@ def _guard_left_behind(profile: families.FamilyProfile) -> bool:
     return profile.native_guard and profile.cwd_discovery and not _claude_builder(profile)
 
 
-def _option_values(words: list[str], option: str) -> list[str]:
-    """Every value ``option`` takes in ``words``, an argv :func:`_unconfinable_argv` passed:
-    ``--opt=V`` holds one, ``--opt V…`` one or more."""
-    found: list[str] = []
-    i = 0
-    while i < len(words):
-        if words[i].startswith(option + "="):
-            found.append(words[i][len(option) + 1:])
-        elif words[i] == option:
-            while i + 1 < len(words) and _value(words[i + 1]):
-                i += 1
-                found.append(words[i])
-        i += 1
-    return found
-
-
 def _unconfinable_builder_argv(builder: LeafConfig) -> str:
     """Why a claude builder's CONFIGURED argv — ``[leaves.builder]``, a routed variant's, an
     escalation rung's — could undo the seed the driver hands it, or ``""``.
 
     First ``--add-dir``, in either spelling and to any directory: the driver grants the
     builder its write roots itself (:func:`_builder_launch`), and a directory its argv named
-    would be one more, outside them. Then the shapes a confined Check leaf may have
-    (:func:`_unconfinable_argv`, docs 05 "The leaf sandbox"): no ``--settings``,
-    ``--setting-sources``, ``--agents``, ``--dangerously-skip-permissions`` or wrapper, since
-    only the driver hands Claude Code settings and agents. Then no MCP tool
-    (:data:`_MCP_TOOL`) among what ``--allowedTools`` / ``--allowed-tools`` allow: the driver
-    starts no MCP server (:data:`_BUILDER_SCOPE_ARGV`) and allows none. Then a
-    ``--permission-mode`` of :data:`_BUILDER_PERMISSION_MODES`, no ``model`` / ``effort`` /
-    ``agent`` key opening with ``-``, and no agent but :data:`_BUILDER_AGENT`, the one the
-    driver delivers. Word by word, no shell parsing."""
+    would be one more, outside them. Then what every claude leaf the driver hands a policy by
+    flag is screened for (:func:`_seed_undoing_argv`), and no agent but
+    :data:`_BUILDER_AGENT`, the one the driver delivers. Word by word, no shell parsing."""
     words = [str(word) for word in builder.argv]
     for i, word in enumerate(words):
         if word == "--add-dir" or word.startswith("--add-dir="):
@@ -3881,27 +3848,8 @@ def _unconfinable_builder_argv(builder: LeafConfig) -> str:
                     "driver grants it the tree it edits, what of that tree's git dirs a commit "
                     "writes and its output directory itself, and any other directory would be "
                     "writable to it")
-    if why := _unconfinable_argv(words):
+    if why := _seed_undoing_argv(builder):
         return why
-    for option in ("--allowedTools", "--allowed-tools"):
-        for listed in _option_values(words, option):
-            # Split on every comma and blank, a rule's parentheses not spared: a piece that
-            # merely could be read as an MCP tool refuses too (fail closed).
-            for tool in re.split(r"[\s,]+", listed):
-                if tool.lower().startswith(_MCP_TOOL):
-                    return (f"its `{option}` allows the MCP tool {_quoted(tool)}: an MCP "
-                            "server runs outside the builder's sandbox and no `Edit` deny "
-                            "covers its tools, so the driver starts none "
-                            "(`--strict-mcp-config`) and allows none")
-    for mode in _option_values(words, "--permission-mode"):
-        if mode not in _BUILDER_PERMISSION_MODES:
-            return (f"its `--permission-mode` {_quoted(mode)} is not one of "
-                    f"{', '.join(sorted(_BUILDER_PERMISSION_MODES))}, which keep the seeded "
-                    "deny rules in force")
-    for name in _LEAF_VALUE_KEYS:
-        if str(getattr(builder, name, "") or "").startswith("-"):
-            return (f"its `{name}` key opens with `-`, so the harness would hand Claude Code "
-                    "an option where it passes that key's value")
     for agent in [*_option_values(words, "--agent"), str(builder.agent or "")]:
         if agent and agent != _BUILDER_AGENT:
             return (f"it runs as the agent {_quoted(agent)}, but the driver hands Claude Code "
@@ -4006,26 +3954,6 @@ def _builder_sandbox_hold(d: Path, cfg: Config, builder: LeafConfig) -> None:
                          f"it was not started. {problem.rstrip('.')}. Or, on a host where that "
                          "is not possible, set `[leaves.builder] sandbox = false` in pdca.toml: "
                          "the builder then runs with no sandbox, and every Do says so.")
-
-
-def _edit_rules(p: Path) -> list[str]:
-    """An ``Edit`` deny rule for ``p`` in each spelling of :func:`_plain` (``..`` taken out,
-    and as the kernel reads it): ``Edit(//abs/**)`` for a directory, ``Edit(//abs)`` for a
-    file, both for a path that is not there (it could be made as either). Written by
-    spelling: nothing is made to deny it. Claude Code applies an ``Edit`` deny to every
-    file-editing tool, merges it into its Bash sandbox's write-deny list, and lets it win over
-    any allow."""
-    there, is_dir = os.path.lexists(p), os.path.isdir(p)
-    out: list[str] = []
-    for s in _plain(p):
-        w = _rule_path(str(s)).rstrip("/")
-        if is_dir:
-            out.append(f"Edit(/{w}/**)")
-        elif there:
-            out.append(f"Edit(/{w})")
-        else:
-            out += [f"Edit(/{w})", f"Edit(/{w}/**)"]
-    return out
 
 
 def _class_without(c: str) -> str:
@@ -4214,26 +4142,11 @@ def _instance_rules(cfg: Config) -> _InstanceRules:
     deny: list[str] = []
     ask: list[str] = []
     claude = Path(cfg.root) / ".claude"
-    if os.path.lexists(claude) and not claude.is_dir():
-        raise ValueError(f"{claude} is there but is not a directory the settings can be read in")
     for name in _INSTANCE_SETTINGS:
         src = claude / name
-        try:
-            mode = os.stat(src).st_mode  # through a link: one that leads nowhere raises
-        except FileNotFoundError:
-            if os.path.lexists(src):
-                raise ValueError(f"{src} is a link that leads nowhere") from None
+        data = _settings_object(src)
+        if data is None:
             continue  # nothing there: no settings of that name
-        if not stat.S_ISREG(mode):
-            raise ValueError(f"{src} is there but is not a file the settings can be read from")
-        try:
-            data = json.loads(src.read_text(encoding="utf-8"))
-        except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError are ones
-            raise ValueError(f"{src} is not valid JSON ({exc})") from None
-        except RecursionError as exc:  # nested deeper than the decoder goes: on its line too
-            raise ValueError(f"{src} nests deeper than the driver reads JSON ({exc})") from None
-        if not isinstance(data, dict):
-            raise ValueError(f"{src} is not a settings object")
         if "hooks" in data and data["hooks"] is None:
             # Not "no hooks": a declaration with no event object in it, which Claude Code
             # does not read as settings either. What it was meant to register is unknown.
@@ -8391,17 +8304,26 @@ def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None
 # Writes the two contribution artifacts (commit-msg.txt + pr-description.md, the
 # T4 gate's inputs); the deterministic `publish` module does the git/draft-PR.
 #
-# Its trust boundary (#931, #932), and the code that keeps it: publisher_confine.py.
+# Its trust boundary (#929, #931, #932), and the code that keeps it: publisher_confine.py.
 # ----------------------------------------------------------------------------
 def run_publish(d: Path, cfg: Config) -> None:
     if cfg.publisher.mode == "command":
+        # A claude publisher runs under a sandbox policy that withholds the operator's
+        # environment, but for a keep-list, and the named credential files from what it runs and
+        # reads (#929, publisher_confine.py), unless `[leaves.publisher] sandbox = false`. It
+        # spawns on the BUILT-IN claude profile, so no `[families.claude]` key adds argv the
+        # screen never read (as for a Check leaf, #936), nor decides whether it gets the shim.
+        unconfined = _publisher_unconfined(cfg)
+        profile = (families.resolve(cfg.publisher.family, cfg.families) if unconfined
+                   else families.BUILTIN["claude"])
         # A non-claude publisher has no PreToolUse STOP hook, so give it the same `gh` PATH
         # shim the builder gets (guard.py) — else a codex/other publisher could `gh pr ready`
         # / `merge` itself, which is the human's Check sign-off, not the model's (best-effort;
         # a no-op for claude, whose native hook already enforces this).
-        profile = families.resolve(cfg.publisher.family, cfg.families)
         env = None if profile.native_guard else guard.shim_env(cfg, None)
         drop = _publisher_drop_keys()
+        if not unconfined:
+            drop = (*drop, *_publisher_unlistable())
         workdir = cfg.root
         # Exit contract (#331), merged over the gh-shim env: when the session ends,
         # handoff.session reports a missing or lint-failing contribution artifact
@@ -8435,6 +8357,16 @@ def run_publish(d: Path, cfg: Config) -> None:
                       f"or write {d / 'commit-msg.txt'} and {d / 'pr-description.md'} "
                       "yourself and publish again.", file=sys.stderr)
                 return
+            # Then whether the leaf can be confined at all, before anything is built for it: its
+            # argv, the flow's environment, the tracked settings and this host (#929, fail
+            # closed). Publish stops as it does on an old git.
+            if not unconfined:
+                why = _publisher_refusal(cfg)
+                if not why and (host := _publisher_platform_problem() or _sandbox_host_problem()):
+                    why = f"Claude Code's sandbox cannot start on this host: {host}"
+                if why:
+                    _publisher_not_started(d, why)
+                    return
             # The copy is built with a git that check just asked, by its path and from
             # `workdir`, where it asked, so no step in another directory reaches another git
             # (a relative PATH entry, a shim that picks git by directory). On Windows its
@@ -8454,9 +8386,30 @@ def run_publish(d: Path, cfg: Config) -> None:
                 # The publisher is told to cite the target, so its copy is admitted (#494)
                 # instead of asking the human. The real checkout never is (#932): the
                 # deterministic half of publish runs git against that tree, not this leaf.
+                granted = [copy] if copy is not None else []
+                extra: list[str] = []
+                if unconfined:
+                    print(f"leaves: the publisher leaf runs unconfined: {unconfined}. What it "
+                          "runs can read the keys in your environment and your credential files.",
+                          file=sys.stderr)
+                else:
+                    # Its texts lie outside its cwd, behind a linked `results/` too: a grant
+                    # to write them.
+                    if not Path(os.path.realpath(d)).is_relative_to(os.path.realpath(workdir)):
+                        granted.append(d)
+                    try:
+                        extra = _publisher_policy_argv(
+                            d, cfg, env=_spawn_env(merged, drop, profile) or dict(os.environ),
+                            dest=Path(tmp) / "claude-settings.json",
+                            state=henv.get(handoff.ENV_STATE, ""), copy=copy)
+                    except _LeafNotSpawned as exc:
+                        _publisher_not_started(d, str(exc))
+                        return
+                    _note_ignored_overrides("claude", cfg.families.get("claude") or {}, profile,
+                                            "the publisher leaf")
                 _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg, copy),
-                        env=merged, cfg=cfg, drop_env=drop,
-                        extra_argv=_grant_argv([copy] if copy is not None else [], profile))
+                        env=merged, cfg=cfg, drop_env=drop, profile=profile,
+                        extra_argv=_grant_argv(granted, profile) + extra)
             finally:
                 # However the session ends, Ctrl-C included: the copy's whole directory,
                 # its marker last. A driver killed outright runs no `finally`, and a

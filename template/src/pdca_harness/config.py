@@ -292,6 +292,13 @@ class Config:
     # the boolean `false` turns it off; anything else (a quoted "false" too) keeps it on, with a
     # note.
     builder_sandbox: bool = True
+    # The claude publisher's sandbox ([leaves.publisher] sandbox, issue #929): the policy that
+    # withholds the operator's environment, but for a keep-list, and the named credential files
+    # from what the leaf runs and reads (`publisher_confine._publisher_policy`). Publish does
+    # not start a claude publisher it cannot confine. `false` is the opt-out: the leaf runs as
+    # it did before the policy, and every publish says so. STRICT, failing toward ON, as the
+    # builder's key above.
+    publisher_sandbox: bool = True
     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
@@ -765,6 +772,13 @@ class Config:
                   "treating it as TRUE (the builder sandbox stays on). Write "
                   "`sandbox = false`, unquoted.", file=sys.stderr)
         builder_sandbox = _bsb is not False
+        # …and the claude publisher's (issue #929), read the same way.
+        _psb = leaves.get("publisher", {}).get("sandbox", True)
+        if not isinstance(_psb, bool):
+            print(f"config: [leaves.publisher] sandbox must be a boolean, got {_psb!r} — "
+                  "treating it as TRUE (the publisher sandbox stays on). Write "
+                  "`sandbox = false`, unquoted.", file=sys.stderr)
+        publisher_sandbox = _psb is not False
 
         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
@@ -953,6 +967,7 @@ class Config:
             leaf_posture_reason=leaf_posture_reason,
             reviewer_same_family_reason=reviewer_same_family_reason,
             builder_sandbox=builder_sandbox,
+            publisher_sandbox=publisher_sandbox,
             advisory_selection=advisory_selection,
             plan_advisory_leaves=plan_advisory_leaves,
             plan_advisory_selection=plan_advisory_selection,

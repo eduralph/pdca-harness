@@ -30,16 +30,19 @@ a second reference that no call from this module reads.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
@@ -48,6 +51,7 @@ from . import families
 from . import progress
 from . import state
 from .config import Config, LeafConfig
+from .do_safety import _link_state, _plain
 
 
 def _seed_sandbox_agents(cfg: Config, sandbox: Path) -> None:
@@ -276,6 +280,11 @@ _CLAUDE_CONFIG_ENTRIES = (
     ("daemon", True), ("daemon.json", False),
 )
 _CLAUDE_PROJECTS = "projects"
+#: The longest name the CLI gives a folder there; it cuts a longer one
+#: (:func:`_claude_project_folders`).
+_CLAUDE_FOLDER_MAX = 200
+#: The variable that, set and not empty, has the CLI put every session in one folder there.
+_SHARED_FOLDER_VAR = "CLAUDE_CODE_PROJECT_DIR_NAME"
 _CLAUDE_PROJECT_DENIES = ("*/*.jsonl", "*/*/subagents/**", "*/memory/**")
 # A path as it goes into a rule — a `denyRead` entry or a `Read(...)` deny. A glob character
 # makes the vendor read a path as a pattern (Claude Code 2.1.322): a `denyRead` entry, or a
@@ -543,7 +552,8 @@ class _Kept(NamedTuple):
     under (:func:`_spellings_along`) — the resolved one, where a link to it leads, included —
     and the homes no rule may take whole, each as given and as resolved."""
     configs: list[str]    # each config dir: no rule for it here, its own rules apply
-    projects: list[str]   # each one's `projects`, where the leaf's outputs are saved
+    projects: list[str]   # each one's `projects`, where the leaf's outputs are saved, and
+                          # the folder in it that is a fixed-cwd leaf's own (#929)
     homes: list[str]      # each home: an entry met on the way that holds one gets no rule
 
 
@@ -634,7 +644,24 @@ def _claude_config_read_rules(spelling: str, entries: dict[str, bool],
                                           f"{written}/{_CLAUDE_PROJECTS}", projects, kept, seen))
 
 
-def _deny_credentials(policy: dict) -> dict:
+def _claude_project_folders(config: Path, cwd: Path) -> list[Path]:
+    """The folder under ``config``'s ``projects`` that Claude Code names after a session's
+    ``cwd``: its real path, each UTF-16 code unit but an ASCII letter or digit made ``-``. A name
+    past :data:`_CLAUDE_FOLDER_MAX` characters it cuts there and puts ``-`` and a hash after,
+    which is not worked out here: each folder there now that begins so may be the one. A folder too
+    many costs little, as each entry it holds now is denied by name all the same."""
+    physical = unicodedata.normalize("NFC", os.path.realpath(cwd))
+    name = "".join(unit if unit.isascii() and unit.isalnum() else "-" for unit in _utf16(physical))
+    projects, cut = config / _CLAUDE_PROJECTS, f"{name[:_CLAUDE_FOLDER_MAX]}-"
+    if len(name) <= _CLAUDE_FOLDER_MAX:
+        return [projects / name]
+    with contextlib.suppress(OSError):       # not there, or denied whole as it cannot be listed
+        return [projects / there for there in sorted(os.listdir(projects))
+                if there.startswith(cut)]
+    return []
+
+
+def _deny_credentials(policy: dict, *, own_cwd: Path | None = None) -> dict:
     """Add the credential deny to a seeded sandbox policy, in place (#935). Every seed the
     harness writes goes through here — the Check seed (:func:`_seed_sandbox_settings`) and the
     plan seed (:func:`_seed_plan_sandbox_settings`) — so no seeded policy hands a leaf's
@@ -660,6 +687,14 @@ def _deny_credentials(policy: dict) -> dict:
     (:data:`_PROC_READ_DENY`). Existing ``permissions.deny`` rules (the plan seed's ``Edit``
     denies) are kept.
 
+    ``own_cwd`` is for a leaf that runs in a FIXED directory (the publisher, in the instance
+    root, #929), whose folder under ``projects`` an earlier session there may have made already
+    (:func:`_claude_project_folders`): the CLI saves this leaf's oversized outputs in it. That
+    folder is opened up as one holding a config dir is: each entry it holds now is denied to the
+    Read tool by name, the folder itself is not, and the transcript patterns still apply. Not to
+    be given where every session shares one folder (:data:`_SHARED_FOLDER_VAR`): that is no
+    leaf's own, whatever its name.
+
     Deny only: it grants nothing, so it never widens what a leaf may do. And nothing here is
     MASKED (a sentinel the vendor proxy swaps for the real value on egress), and no
     ``tlsTerminate`` is written: a masked credential still reaches the network with the leaf's
@@ -674,9 +709,11 @@ def _deny_credentials(policy: dict) -> dict:
     # config dir's own may reach that `projects`, or it would refuse the leaf the outputs it
     # saves there (:func:`_read_rules_around`). And every spelling of every home: no link is
     # followed out to one, or above it, and denied there (:func:`_linked_out`).
+    own = [] if own_cwd is None else [
+        folder for config in configs for folder in _claude_project_folders(config, own_cwd)]
     kept = _Kept([spelling for config in configs for spelling in _spellings_along(config)],
-                 [spelling for config in configs
-                  for spelling in _spellings_along(config / _CLAUDE_PROJECTS)],
+                 [spelling for path in [*(config / _CLAUDE_PROJECTS for config in configs), *own]
+                  for spelling in _spellings_along(path)],
                  [spelling for home in homes for spelling in _spellings(home)])
     deny_read: list[str] = []
     reads: set[str] = {_PROC_READ_DENY}
@@ -717,6 +754,54 @@ def _deny_credentials(policy: dict) -> dict:
     permissions = policy.setdefault("permissions", {})
     permissions["deny"] = sorted(set(permissions.get("deny", [])) | reads)
     return policy
+
+
+def _edit_rules(p: Path) -> list[str]:
+    """An ``Edit`` deny rule for ``p`` in each spelling of :func:`_plain` (``..`` taken out,
+    and as the kernel reads it): ``Edit(//abs/**)`` for a directory, ``Edit(//abs)`` for a
+    file, both for a path that is not there (it could be made as either). Written by
+    spelling: nothing is made to deny it. Claude Code applies an ``Edit`` deny to every
+    file-editing tool, merges it into its Bash sandbox's write-deny list, and lets it win over
+    any allow."""
+    there, is_dir = os.path.lexists(p), os.path.isdir(p)
+    out: list[str] = []
+    for s in _plain(p):
+        w = _rule_path(str(s)).rstrip("/")
+        if is_dir:
+            out.append(f"Edit(/{w}/**)")
+        elif there:
+            out.append(f"Edit(/{w})")
+        else:
+            out += [f"Edit(/{w})", f"Edit(/{w}/**)"]
+    return out
+
+
+def _settings_object(src: Path) -> dict | None:
+    """The settings object in the instance's own ``src`` (``.claude/<name>``), or None when there
+    is no such file: only a name with nothing at it, not even a link, means that. Raises
+    ``ValueError`` (or ``OSError``) when something is there that cannot be read as settings: a
+    ``.claude`` that is no directory, a link that leads nowhere, no regular file (a directory, a
+    FIFO), a file the driver may not read, malformed JSON, no object."""
+    if os.path.lexists(src.parent) and not src.parent.is_dir():
+        raise ValueError(f"{src.parent} is there but is not a directory the settings can be "
+                         "read in")
+    try:
+        mode = os.stat(src).st_mode  # through a link: one that leads nowhere raises
+    except FileNotFoundError:
+        if os.path.lexists(src):
+            raise ValueError(f"{src} is a link that leads nowhere") from None
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"{src} is there but is not a file the settings can be read from")
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+    except ValueError as exc:  # UnicodeDecodeError and JSONDecodeError are ones
+        raise ValueError(f"{src} is not valid JSON ({exc})") from None
+    except RecursionError as exc:  # nested deeper than the decoder goes: on its line too
+        raise ValueError(f"{src} nests deeper than the driver reads JSON ({exc})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{src} is not a settings object")
+    return data
 
 
 def _user_scope_paths(entry: str, config: Path, homes: list[Path]) -> list[str]:
@@ -768,7 +853,349 @@ def _resolves(path: str) -> bool:
     return True
 
 
-def _operator_denies(homes: list[Path], harness: list[str]) -> tuple[list[str], ...]:
+class _Repository(NamedTuple):
+    """A git repository a directory may be in (:func:`_repositories`)."""
+    top: Path       # the directory it is found from
+    own: Path       # its git dir
+    common: Path    # the common one: of a linked worktree, the main repository's
+
+
+#: What the ``HEAD`` of a git dir opens with, by git's own test: a ref, or the name of a commit.
+_GIT_HEAD = re.compile(rb"ref:[ \t\r\n]*refs/|[0-9a-fA-F]{40}")
+
+
+def _repositories(directory: Path) -> list[_Repository]:
+    """The repository git finds from ``directory`` upwards, or nothing when it is in none. Before
+    it in the list, each ``.git`` directory on the way that git goes past, as it is no usable git
+    dir (:func:`_usable_git_dir`): another program may stop at the nearest one. Worked out from the
+    files alone, read as git reads them, with links followed. ``ValueError`` when one of them does
+    not say where it leads."""
+    def found_in(top: Path, own: Path) -> _Repository:
+        return _Repository(top, own, _common_git_dir(own))
+
+    found: list[_Repository] = []
+    here = Path(os.path.realpath(directory))
+    for top in (here, *here.parents):
+        dotgit = top / ".git"
+        if os.path.isfile(dotgit):       # a linked worktree, or a submodule: git goes past none
+            return [*found, found_in(top, _git_link(dotgit, b"gitdir: "))]
+        if os.path.isdir(dotgit):
+            found.append(found_in(top, dotgit))
+            if _usable_git_dir(dotgit):
+                return found
+        if _usable_git_dir(top):                        # a bare one
+            return [*found, found_in(top, top)]
+    return found
+
+
+def _common_git_dir(own: Path) -> Path:
+    """The common git dir of the git dir ``own``: the one its ``commondir`` names, or itself."""
+    commondir = own / "commondir"
+    return _git_link(commondir) if os.path.lexists(commondir) else own
+
+
+def _usable_git_dir(own: Path) -> bool:
+    """Whether git uses ``own`` as a git dir, and looks no further up (git 2.53,
+    ``is_git_directory``): its ``HEAD`` holds a ref or a commit (:data:`_GIT_HEAD`), or is a link
+    whose own text opens with ``refs/``, and ``objects`` and ``refs`` in its common dir can be
+    entered. git does not read a ``HEAD`` that is another link, whatever it leads to. In doubt, no:
+    the walk then goes on, and finds what git would find too."""
+    head = own / "HEAD"
+    held = _link_state(head)                                               # never through a link
+    if not (isinstance(held, bytes) and _GIT_HEAD.match(held[:255])):      # as far as git reads
+        try:
+            if not os.readlink(head).startswith("refs/"):
+                return False
+        except OSError:                                                    # no link
+            return False
+    common = _common_git_dir(own)
+    return all(os.access(common / name, os.X_OK) for name in ("objects", "refs"))
+
+
+def _git_link(link: Path, opening: bytes = b"") -> Path:
+    """The path the git file ``link`` holds after ``opening``, a relative one from its directory."""
+    text = _link_state(Path(os.path.realpath(link)))
+    line = text.rstrip(b"\r\n") if isinstance(text, bytes) else b""
+    if not line.startswith(opening) or line == opening:
+        raise ValueError(f"{link} does not say where the git directory is, so the harness cannot "
+                         "tell what git reads there")
+    return link.parent / os.fsdecode(line.removeprefix(opening))
+
+
+#: Where an operator's settings file may keep something from being read, with the ``allowRead``
+#: that gives some of it back, each with the type it has to have there (:func:`_misshapen`): a dict
+#: is an object, a list is one of such items, and a tuple is the values it may have.
+_OPERATOR_DENY_KEYS = {
+    "permissions": {"deny": [str], "blockReadsOutsideWorkingDirectories": bool},
+    "sandbox": {"filesystem": {"denyRead": [str], "allowRead": [str], "ask": [(str, dict)],
+                               "deny": [(str, dict)]},
+                "credentials": {"files": [dict], "envVars": [dict],
+                                # `standard` hides the common credential stores, and is what a
+                                # leaf without this file gets; `none` hides none
+                                "preset": ("standard", "none")}}}
+#: The other keys Claude Code (2.1.358) knows in those two objects. None keeps anything from being
+#: read: they say what may be written, switch the filesystem isolation off, limit ``allowRead`` (in
+#: managed settings only), do nothing any more (``default``), or say how a masked value is put back.
+#: Claude Code says nothing about a key it does not know, so one in neither table refuses the leaf
+#: (:func:`_unknown_key`): it may be a deny that is new, or one misspelt.
+_OPERATOR_OTHER_KEYS = {
+    "filesystem": {"allow", "allowWrite", "denyWrite", "disabled", "allowManagedReadPathsOnly",
+                   "default"},
+    "credentials": {"allowPlaintextInject", "awsPairs", "sigv4"}}
+#: The modes of a ``sandbox.credentials`` entry. ``mask`` hands the commands a stand-in and needs
+#: the proxy the operator's own settings set up, so a leaf without those gets a ``deny`` for it.
+_CREDENTIAL_MODES = ("deny", "mask")
+#: The tools that read files, as a rule names them but in lower case. Claude Code applies a
+#: ``Read(<path>)`` deny to them all, and a path in a rule of another one to nothing.
+_READING_TOOLS = ("read", "grep", "glob", "lsp")
+_DENY_RULE = re.compile(r"(?s)[\w*?]+\s*(?:\((.*)\))?")
+
+
+class _OwnSettings(NamedTuple):
+    """The denies in one of the operator's settings files, read for a leaf that may not run without
+    them (:func:`_read_own_settings`)."""
+    src: Path
+    base: Path        # what a relative path in it is read from
+    settings: dict    # its denies in the keys and the form :func:`_operator_denies` reads
+    closed: list[tuple[str, str]]   # the key and the path of each that no `allowRead` may reopen
+    tools: list[str]  # its denies of the other tools in :data:`_READING_TOOLS`, as written
+    block: bool       # whether it blocks all reading outside the working directories
+
+
+def _misshapen(value, shape, name: str = "") -> str:
+    """Why ``value``, the setting ``name``, does not have the ``shape``
+    (:data:`_OPERATOR_DENY_KEYS`) it is read by, or ``""``. A key that is absent has no fault, nor
+    has one the shape does not name."""
+    if isinstance(shape, list):
+        fits = isinstance(value, list) and all(isinstance(item, shape[0]) for item in value)
+        what = {str: "strings", dict: "objects"}.get(shape[0], "strings and objects")
+        return "" if fits else f"`{name}` is not a list of {what}"
+    if isinstance(shape, tuple):
+        return "" if value in shape else f"`{name}` is none of {', '.join(map(_quoted, shape))}"
+    if shape is bool:
+        return "" if isinstance(value, bool) else f"`{name}` is not a boolean"
+    if not isinstance(value, dict):
+        return f"`{name}` is not an object"
+    faults = (_misshapen(value[key], inner, f"{name}.{key}" if name else key)
+              for key, inner in shape.items() if key in value)
+    return next(filter(None, faults), "")
+
+
+def _empty(value) -> bool:
+    """Whether a setting holds nothing: ``[]``, ``""``, or an object of only such values. Not
+    null, which says nothing about what was meant, nor ``false``."""
+    if isinstance(value, dict):
+        return all(_empty(held) for held in value.values())
+    return isinstance(value, (list, str)) and not value
+
+
+def _unknown_key(settings: dict) -> str:
+    """The first key of ``settings`` under ``sandbox.filesystem`` or ``sandbox.credentials`` that
+    holds something and is in neither :data:`_OPERATOR_DENY_KEYS` nor
+    :data:`_OPERATOR_OTHER_KEYS`, or ``""``."""
+    box = settings.get("sandbox", {})
+    return next((f"sandbox.{name}.{key}" for name, others in _OPERATOR_OTHER_KEYS.items()
+                 for key, held in box.get(name, {}).items()
+                 if not (key in others or key in _OPERATOR_DENY_KEYS["sandbox"][name]
+                         or _empty(held))), "")
+
+
+def _operator_settings(homes: list[Path], project: Path) -> list[tuple[Path, Path]]:
+    """Each settings file of the operator's own that a session in ``project`` would load, with the
+    directory a relative path in it is read from: each config dir's ``settings.json``, and
+    ``.claude/settings.local.json``. That one Claude Code keeps at the root of the git repository
+    ``project`` is in, for a linked worktree at the main checkout's, unless that is a home; it reads
+    one in ``project`` too, where it was before 2.1.211. A path in it is relative to ``project``
+    wherever the file is."""
+    around: list[Path] = []
+    for repository in _repositories(project):
+        common = Path(os.path.realpath(repository.common))
+        around += [repository.top, *([common.parent] if common.name == ".git" else [])]
+    known = {os.path.realpath(path) for path in (project, *homes)}
+    tops = [project, *(top for top in dict.fromkeys(around) if str(top) not in known)]
+    return [*((config / "settings.json", config) for config in _claude_config_dirs(homes)),
+            *((top / ".claude" / "settings.local.json", project) for top in tops)]
+
+
+def _read_own_settings(homes: list[Path], project: Path) -> list[_OwnSettings]:
+    """The operator's own settings files (:func:`_operator_settings`) for a leaf that may not run
+    without the denies in them (the publisher, #929), where :func:`_operator_denies` alone is a best
+    effort. Raises ``ValueError`` naming the file when one is there and cannot be read as settings
+    (:func:`_settings_object`), when it holds its denies in another shape (:func:`_misshapen`) or a
+    key the driver does not know (:func:`_unknown_key`), or, naming the entry too, when one of them
+    cannot be carried over (:func:`_own_settings`) or an ``allowRead`` could take it back
+    (:func:`_given_back`)."""
+    found: list[_OwnSettings] = []
+    for src, base in _operator_settings(homes, project):
+        try:
+            settings = _settings_object(src)
+            if settings is None:
+                continue
+            if why := _misshapen(settings, _OPERATOR_DENY_KEYS):
+                raise ValueError(f"{src}: {why}")
+            if key := _unknown_key(settings):
+                raise ValueError(f"{src}: it sets {_quoted(key)}, a key the driver does not know")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{exc}, so the denies you may have in {src} cannot be carried "
+                             "over to the leaf, which does not load that file") from exc
+        found.append(_own_settings(src, base, settings, homes))
+    if why := _given_back(found, homes):
+        raise ValueError(why)
+    return found
+
+
+def _given_back(found: list[_OwnSettings], homes: list[Path]) -> str:
+    """Why an ``allowRead`` in one of the operator's settings files could give the leaf's commands
+    back what a deny in one of them (:attr:`_OwnSettings.closed`) keeps from them, naming both, or
+    ``""``. Claude Code lets an ``allowRead`` win over the policy's ``denyRead``, which each of
+    those becomes. So the two may not overlap: neither may be at, under or above the other, in any
+    spelling (:func:`_stems`)."""
+    for own in found:
+        for entry in own.settings["sandbox"]["filesystem"]["allowRead"]:
+            if "\0" in entry or not entry:          # names no path, and is not carried over
+                continue
+            opened = _stems(entry, own.base, homes)
+            for other in found:
+                for key, path in other.closed:
+                    if any(_meets(a, b) or _meets(b, a)
+                           for a in _stems(path, other.base, homes) for b in opened):
+                        return (f"{own.src}: `sandbox.filesystem.allowRead` lists "
+                                f"{_quoted(entry)}, which overlaps {_quoted(path)} in `{key}` of "
+                                f"{other.src}. In the leaf's policy it could give that back to the "
+                                "leaf's commands: narrow one of the two, or take one out")
+    return ""
+
+
+def _stems(entry: str, base: Path, homes: list[Path]) -> list[str]:
+    """Where a ``sandbox.filesystem`` path of the operator's starts, in each spelling
+    (:func:`_allow_spellings`): the path itself, or its part before the first pattern, which all
+    that the pattern matches lies under, as written and with ``..`` folded. A ``?`` does not count
+    as one, since :func:`_rule_path` writes it for a character of a home's own name."""
+    found: list[str] = []
+    for given in (spelled for path in _user_scope_paths(entry, base, homes)
+                  for spelled in dict.fromkeys((path, os.path.normpath(path)))):
+        parts = given.split("/")
+        cut = next((i for i, part in enumerate(parts) if _PATH_GLOB.search(part.replace("?", ""))),
+                   len(parts))
+        found += _allow_spellings("/".join(parts[:cut]) or "/")
+    return list(dict.fromkeys(found))
+
+
+def _own_settings(src: Path, base: Path, settings: dict, homes: list[Path]) -> _OwnSettings:
+    """Everything in ``settings`` (the file ``src``, of the shape :data:`_OPERATOR_DENY_KEYS`, with
+    no key :func:`_unknown_key` finds) that keeps something from being read, or ``ValueError``
+    naming an entry that cannot be carried:
+
+    * a ``sandbox.filesystem.denyRead`` path, and a ``deny`` or an ``ask`` one unless it is for
+      writing only: what it asks about, Claude Code blocks until the operator says yes, and a
+      headless leaf has nobody to ask;
+    * a ``sandbox.credentials.files`` path, for the Read tool too (:func:`_file_read_rules`), and an
+      ``envVars`` name, each in either mode (:data:`_CREDENTIAL_MODES`);
+    * a ``permissions.deny`` rule of a tool that reads files. One that takes the whole Read tool
+      stops the leaf, which has to read the bundle. An exception (:data:`_EXCEPTION_RULE`:
+      ``Read(!<path>)``) denies nothing: it takes a path out of the rules before it in the same
+      file, and could take one out of another file's here. It is left out, so the leaf is denied
+      more than the operator, and named on stderr;
+    * ``permissions.blockReadsOutsideWorkingDirectories``.
+
+    ``sandbox.credentials.preset`` is not carried: the leaf has its ``standard`` without being told.
+    A rule of any other tool (``Bash(cat …)``) is about running something, not reading it, and is
+    not looked at."""
+    permissions, box = settings.get("permissions", {}), settings.get("sandbox", {})
+    filesystem, credentials = box.get("filesystem", {}), box.get("credentials", {})
+    paths: list[tuple[str, str]] = []       # each with the key it stands in
+    rules: list[str] = []
+    names: list[str] = []
+    tools: list[str] = []
+    exceptions: list[str] = []
+
+    def check(fits: bool, key: str, entry, why: str) -> None:
+        if not fits:
+            shown = _quoted(entry) if isinstance(entry, str) else (
+                json.dumps(entry, ensure_ascii=False).replace("<!--", "<! --"))
+            raise ValueError(f"{src}: `{key}` lists {shown}, {why}")
+
+    def add_path(key: str, entry, path) -> None:
+        check(isinstance(path, str) and path != "" and not re.search(r"[\0\n]", path), key, entry,
+              "whose path cannot be carried over to the leaf: it is missing, empty or no string, "
+              "or holds a NUL or a line break")
+        paths.append((key, path))
+
+    for key in ("denyRead", "deny", "ask"):
+        for entry in filesystem.get(key, []):
+            held = {"path": entry} if isinstance(entry, str) else entry
+            if held.get("access") != "write":
+                add_path(f"sandbox.filesystem.{key}", entry, held.get("path"))
+    for key in ("files", "envVars"):
+        for entry in credentials.get(key, []):
+            check(entry.get("mode") in _CREDENTIAL_MODES, f"sandbox.credentials.{key}", entry,
+                  "whose `mode` is neither `deny` nor `mask`, so it cannot be carried over to the "
+                  "leaf")
+    for entry in credentials.get("files", []):
+        add_path("sandbox.credentials.files", entry, entry.get("path"))
+        rules += _file_read_rules(entry["path"], base, homes)
+    for entry in credentials.get("envVars", []):
+        name = entry.get("name")
+        check(isinstance(name, str) and name != "", "sandbox.credentials.envVars", entry,
+              "which names no variable, so it cannot be carried over to the leaf")
+        names.append(name)
+    for entry in permissions.get("deny", []):
+        rule = entry.strip()
+        tool = re.match(r"[\w*?]*", rule)[0].casefold()      # may be a pattern: `*`
+        reading = [name for name in _READING_TOOLS if fnmatch.fnmatchcase(name, tool)]
+        if not reading:
+            continue
+        parsed = _DENY_RULE.fullmatch(rule)
+        check(parsed is not None and not re.search(r"[\0\n]", rule), "permissions.deny", entry,
+              "which cannot be carried over to the leaf: it is no `Tool` or `Tool(…)`, or holds "
+              "a NUL or a line break")
+        if _EXCEPTION_RULE.match(rule):
+            exceptions.append(rule)
+            continue
+        if "read" not in reading:
+            tools.append(rule)
+            continue
+        path = parsed[1] or ""
+        check(path.strip().strip("*") != "", "permissions.deny", entry,
+              "which takes the whole Read tool from the leaf, and it has to read the bundle: "
+              "narrow it to the paths you mean, or take it out")
+        # As written, and without the blanks around the path.
+        rules += [f"Read({spelled})" for spelled in dict.fromkeys((path, path.strip()))]
+    if exceptions:
+        print(f"leaves: from your own settings {src}, "
+              f"{', '.join(map(_quoted, dict.fromkeys(exceptions)))} NOT carried into the leaf's "
+              "policy (an exception to your denies: the leaf stays denied what it gives back)",
+              file=sys.stderr)
+    return _OwnSettings(src, base, {
+        "permissions": {"deny": rules},
+        "sandbox": {"filesystem": {"denyRead": [path for _, path in paths],
+                                   "allowRead": filesystem.get("allowRead", [])},
+                    "credentials": {"envVars": [{"name": n, "mode": "deny"} for n in names]}}},
+        [(key, path) for key, path in paths if key != "sandbox.filesystem.denyRead"],
+        tools, permissions.get("blockReadsOutsideWorkingDirectories", False))
+
+
+def _file_read_rules(entry: str, base: Path, homes: list[Path]) -> list[str]:
+    """The Read-tool denies for a ``sandbox.credentials.files`` path, which Claude Code itself keeps
+    from the commands alone: for the path and for all under it, as it may name a file or a
+    directory, now or later. Each as written (a pattern stays one), read literally (``[old]`` is
+    then a name), and where links on it lead."""
+    found: list[str] = []
+    for given in _user_scope_paths(entry, base, homes):
+        folded = os.path.normpath(given)
+        found += [folded, _rule_path(folded)]
+        if not _PATH_GLOB.search(given):
+            found += [_rule_path(spelling) for spelling in _spellings(Path(given))]
+    rules: list[str] = []
+    for written in dict.fromkeys(path.rstrip("/") for path in found):
+        if written and not written.endswith("/**"):
+            rules.append(_read_rule(written, False))
+        rules.append(_read_rule(written.removesuffix("/**"), True))
+    return rules
+
+
+def _operator_denies(homes: list[Path], harness: list[str],
+                     read: list[_OwnSettings] | None = None) -> tuple[list[str], ...]:
     """The operator's OWN denies from each Claude Code config dir's ``settings.json`` (#936),
     as ``(denyRead paths, Read rules, allowRead paths, envVars names)``. ``--setting-sources
     project`` drops them, and they only take away, so a confined leaf's seed carries them.
@@ -778,18 +1205,21 @@ def _operator_denies(homes: list[Path], harness: list[str]) -> tuple[list[str], 
     spelling (:func:`_allow_spellings`) every link resolves and it meets nothing the harness
     denies (``harness``, from :func:`_harness_read_denies`). A NUL entry is dropped too; each
     drop is named on stderr. Best-effort: a file it cannot read costs these extras, never the
-    harness's policy."""
+    harness's policy. With ``read``, the files are those instead, read before and with nothing in
+    them to drop but an ``allowRead`` (:func:`_read_own_settings`)."""
     paths: list[str] = []
     rules: list[str] = []
     allows: list[str] = []
     names: list[str] = []
     dropped: list[str] = []
-    for config in _claude_config_dirs(homes):
-        src = config / "settings.json"
+    sources = ([(config / "settings.json", config, None) for config in _claude_config_dirs(homes)]
+               if read is None else [(own.src, own.base, own.settings) for own in read])
+    for src, config, settings in sources:
         try:
-            if not src.is_file():
-                continue
-            settings = json.loads(src.read_text(encoding="utf-8"))
+            if settings is None:
+                if not src.is_file():
+                    continue
+                settings = json.loads(src.read_text(encoding="utf-8"))
             box = settings.get("sandbox") or {}
             filesystem = box.get("filesystem") or {}
             deny_read, allow_read = filesystem.get("denyRead"), filesystem.get("allowRead")
@@ -843,7 +1273,7 @@ def _operator_denies(homes: list[Path], harness: list[str]) -> tuple[list[str], 
                     var.get("name"), str) and var["name"]:
                 names.append(var["name"])
     if dropped:
-        print("leaves: from your user settings, "
+        print("leaves: from your own settings, "
               f"{', '.join(dict.fromkeys(dropped))} NOT carried into the leaf's policy (a NUL, "
               "or an allowRead that is a pattern, lies outside your own denyRead, passes a link "
               "that cannot be followed or reaches a location the harness denies)",
@@ -888,14 +1318,17 @@ def _harness_read_denies(policy: dict) -> list[str]:
                           if not _at_or_under(path, deny_read))]
 
 
-def _carry_operator_denies(policy: dict) -> dict:
+def _carry_operator_denies(policy: dict, project: Path | None = None) -> dict:
     """Add the operator's own denies (:func:`_operator_denies`) to a seeded policy beside the
     harness's (:func:`_deny_credentials`), in place. What the harness denies is read off
-    ``policy`` first, while the rules in it are the harness's alone."""
+    ``policy`` first, while the rules in it are the harness's alone. With ``project``, the directory
+    a leaf runs in that may not run without them (the publisher, #929), everything of theirs that
+    keeps something from being read, or ``ValueError`` (:func:`_read_own_settings`)."""
+    homes = _credential_homes()
+    read = None if project is None else _read_own_settings(homes, project)
     box = policy["sandbox"]
     filesystem = box["filesystem"]
-    paths, rules, allows, names = _operator_denies(_credential_homes(),
-                                                   _harness_read_denies(policy))
+    paths, rules, allows, names = _operator_denies(homes, _harness_read_denies(policy), read)
     filesystem["denyRead"] = list(dict.fromkeys(filesystem["denyRead"] + paths))
     if allows:
         filesystem["allowRead"] = list(dict.fromkeys(allows))
@@ -903,7 +1336,10 @@ def _carry_operator_denies(policy: dict) -> dict:
     have = {var["name"] for var in env}
     env += [{"name": name, "mode": "deny"} for name in dict.fromkeys(names) if name not in have]
     permissions = policy["permissions"]
+    rules += [rule for own in read or () for rule in own.tools]
     permissions["deny"] = list(dict.fromkeys(permissions["deny"] + rules))   # the harness's first
+    if any(own.block for own in read or ()):
+        permissions["blockReadsOutsideWorkingDirectories"] = True
     return policy
 
 
@@ -936,6 +1372,45 @@ _REFUSED_ENV = {
     "NODE_OPTIONS": "which hands node options the harness does not read (any value: a list of "
                     "safe ones would be a denylist)",
 }
+
+#: The flow environment a claude builder or publisher is refused under, beside
+#: :data:`_REFUSED_ENV`: each keeps Claude Code from running the leaf's hooks, the guard's
+#: among them. Only the NAME is ever reported.
+_UNHOOKED_ENV = {
+    "CLAUDE_CODE_SIMPLE": "Claude Code's bare mode, which fires no settings or agent hook",
+    "CLAUDE_CODE_SAFE_MODE": "Claude Code's safe mode, which runs only managed hooks and ignores "
+                             "`--agents`",
+}
+#: The permission modes a claude builder or publisher may name: those that keep its policy in
+#: force — the deny rules, the sandbox, the instance's ``ask`` rules and the guard hook. A mode
+#: joins only on the evidence of the live probe runner
+#: (``RealClaudeSandbox.test_a_permission_mode_keeps_the_seed``), run and judged as docs 04
+#: "Checking a permission mode by hand" says; for ``auto`` that evidence is recorded on the PR
+#: for #1138. ``bypassPermissions`` (what ``--dangerously-skip-permissions`` asks for too)
+#: and any mode not listed refuse the leaf; a mode is matched exactly.
+_BUILDER_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "dontAsk", "auto"})
+#: How an MCP server's tools are named (``mcp__<server>`` / ``mcp__<server>__<tool>``), read
+#: without regard to case: neither leaf's ``--allowedTools`` may allow any of them.
+_MCP_TOOL = "mcp__"
+#: An allow rule of a tool that edits files with something in its parentheses: a path. Read
+#: without regard to case.
+_EDIT_RULE = re.compile(r"(?is)\s*(?:Edit|Write|MultiEdit|NotebookEdit)\s*\((.*)")
+#: Why such a rule refuses a leaf (:func:`_rule_writing_outside`), with the directory it runs in.
+_WRITES_OUTSIDE = ("which may let the leaf's commands write outside {} (Claude Code adds the path "
+                   "of an `Edit` rule to what its sandbox may write)")
+#: A deny rule that is an exception: ``!`` opens its path, as written or after a ``./``, and takes
+#: the path out of rules before it. Of any tool, as a deny may name its tool by a pattern (``*``),
+#: but for the two whose rules hold a command. One that the leaf would load refuses it
+#: (:func:`_exception_rule`), one in the operator's own settings is not carried over
+#: (:func:`_own_settings`).
+_EXCEPTION_RULE = re.compile(r"\s*(?!(?:Bash|PowerShell)\s*\()[^\s(]+\s*\(\s*(?:\./)*!")
+#: Why such a rule refuses a leaf (:func:`_exception_rule`).
+_TAKES_OUT = ("an exception that takes a path out of other deny rules, and the harness has not "
+              "shown that it leaves those of the leaf's own policy alone")
+#: One tool of an ``--allowedTools`` or ``--disallowedTools`` value: a comma or a blank ends it, but
+#: not in parentheses, nor a blank before them (``Edit (~/bin/**)``), as :data:`_EDIT_RULE` allows
+#: one there too.
+_LISTED_TOOL = re.compile(r"(?:\s*\([^)]*\)?|[^\s,(])+")
 
 
 class _LeafNotSpawned(Exception):
@@ -1187,10 +1662,11 @@ def _value(word: str) -> bool:
     return bool(word) and not word.startswith("-")
 
 
-def _unconfinable_argv(words: list[str]) -> str:
+def _unconfinable_argv(words: list[str], optional: frozenset[str] = frozenset()) -> str:
     """Why ``words``, a Check leaf's CONFIGURED argv, is none of the allowed shapes, or ``""``
     when it is one. Word by word, no shell parsing; the first word that does not fit is named,
-    with its index."""
+    with its index. ``optional`` names further options this leaf may have, each taking one value
+    or none (``--opt``, ``--opt V``, ``--opt=V``): none for a Check leaf."""
     if not words:
         return "its configured argv is empty, so it names no command the harness can confine"
     i = 0
@@ -1214,7 +1690,9 @@ def _unconfinable_argv(words: list[str]) -> str:
         name, eq, value = word.partition("=") if word.startswith("--") else (word, "", "")
         if word in _CLAUDE_FLAGS:
             i += 1
-        elif name not in _CLAUDE_VALUE_OPTIONS | _CLAUDE_LIST_OPTIONS:
+        elif word in optional:
+            i += 2 if i + 1 < len(words) and _value(words[i + 1]) else 1
+        elif name not in _CLAUDE_VALUE_OPTIONS | _CLAUDE_LIST_OPTIONS | optional:
             return _not_allowed(words, i)            # an unlisted option, `--`, a positional
         elif eq:                                     # `--opt=V`: one value, in the word itself
             if not _value(value):
@@ -1229,6 +1707,122 @@ def _unconfinable_argv(words: list[str]) -> str:
     return ""
 
 
+def _option_values(words: list[str], option: str) -> list[str]:
+    """Every value ``option`` takes in ``words``, an argv :func:`_unconfinable_argv` passed:
+    ``--opt=V`` holds one, ``--opt V…`` one or more."""
+    found: list[str] = []
+    i = 0
+    while i < len(words):
+        if words[i].startswith(option + "="):
+            found.append(words[i][len(option) + 1:])
+        elif words[i] == option:
+            while i + 1 < len(words) and _value(words[i + 1]):
+                i += 1
+                found.append(words[i])
+        i += 1
+    return found
+
+
+def _leads_inside(path: str, root: Path) -> bool:
+    """Whether the path of a permission rule leads into ``root``, the directory the rule is read
+    from: ``//x`` is absolute, ``~/x`` under each home, anything else (``/x`` too) under ``root``.
+    Its part before the first pattern is followed as the kernel does, and with ``..`` taken out
+    first. False as well when that can't be told: another user's home, a variable, a ``..`` after
+    a pattern, a path no disk can hold."""
+    if path.startswith("//"):
+        bases, rest = [Path("/")], path
+    elif path == "~" or path.startswith("~/"):
+        bases, rest = _credential_homes(), path[1:]
+    elif path.startswith(("~", "$")):
+        return False
+    else:
+        bases, rest = [root], path
+    parts = rest.lstrip("/").split("/")
+    cut = next((i for i, part in enumerate(parts) if _PATH_GLOB.search(part)), len(parts))
+    if ".." in "/".join(parts[cut:]):
+        return False
+    inside = os.path.realpath(root)
+    try:
+        return bool(bases) and all(
+            _at_or_under(os.path.realpath(spelled), [inside])
+            for named in (os.path.join(base, *parts[:cut]) for base in bases)
+            for spelled in (named, os.path.abspath(named)))
+    except (OSError, ValueError):
+        return False
+
+
+def _rule_writing_outside(rules, root: Path) -> str:
+    """The first of ``rules``, permission rules that allow something, that would let the commands
+    of a leaf running in ``root`` write outside it, or ``""``: Claude Code adds the path of an
+    ``Edit(<path>)`` allow rule to what its sandbox may write (2.1.358, the settings schema on
+    ``sandbox.filesystem.allowWrite``). Any other tool that edits files is read the same way. A
+    bare ``Edit`` names no path and adds none."""
+    for rule in rules:
+        if found := _EDIT_RULE.match(rule):
+            path = re.sub(r"\)\s*\Z", "", found[1]).strip()
+            # As written, and with the escapes of a rule (`\(`) taken out.
+            if not all(_leads_inside(spelled, root) for spelled in (path, path.replace("\\", ""))):
+                return rule
+    return ""
+
+
+def _exception_rule(rules) -> str:
+    """The first of ``rules``, permission rules that deny something, that is an exception
+    (:data:`_EXCEPTION_RULE`), or ``""``. Claude Code's documentation says that one reaches only the
+    rules of its own source (a settings file, ``--disallowedTools``), and none whose path is
+    absolute, as in the harness's own denies (code.claude.com/docs/en/permissions, "Special
+    characters and `!` negation"). No run of the harness has shown that, so it is not relied on."""
+    return next(filter(_EXCEPTION_RULE.match, rules), "")
+
+
+def _seed_undoing_argv(leaf: LeafConfig, optional: frozenset[str] = frozenset(),
+                       root: Path | None = None) -> str:
+    """Why the CONFIGURED argv or keys of ``leaf``, a claude leaf the driver hands its policy by
+    flag (the Do builder, #1054; the publisher, #929), could undo that policy, or ``""``.
+
+    First the shapes a confined Check leaf may have (:func:`_unconfinable_argv`, docs 05 "The
+    leaf sandbox"; ``optional`` as there): no ``--settings``, ``--setting-sources``,
+    ``--agents``, ``--dangerously-skip-permissions`` or wrapper, since only the driver hands
+    Claude Code settings. Then no MCP tool (:data:`_MCP_TOOL`) among what ``--allowedTools`` /
+    ``--allowed-tools`` allow: the driver starts no MCP server and allows none. With ``root``,
+    the directory the leaf runs in (given for the publisher alone), no rule there that lets its
+    commands write outside it (:func:`_rule_writing_outside`) either, and no exception among what
+    ``--disallowedTools`` / ``--disallowed-tools`` deny (:func:`_exception_rule`). Then a
+    ``--permission-mode`` of :data:`_BUILDER_PERMISSION_MODES`, and no ``model`` / ``effort`` /
+    ``agent`` key opening with ``-``. Word by word, no shell parsing."""
+    words = [str(word) for word in leaf.argv]
+    if why := _unconfinable_argv(words, optional):
+        return why
+    for option in ("--allowedTools", "--allowed-tools"):
+        for listed in _option_values(words, option):
+            # Split on every comma and blank, a rule's parentheses not spared: a piece that
+            # merely could be read as an MCP tool refuses too (fail closed).
+            for tool in re.split(r"[\s,]+", listed):
+                if tool.lower().startswith(_MCP_TOOL):
+                    return (f"its `{option}` allows the MCP tool {_quoted(tool)}: an MCP "
+                            "server runs outside the leaf's sandbox and no `Edit` deny "
+                            "covers its tools, so the driver starts none "
+                            "(`--strict-mcp-config`) and allows none")
+            if root is not None and (
+                    rule := _rule_writing_outside(_LISTED_TOOL.findall(listed), root)):
+                return (f"its `{option}` allows {_quoted(rule)}, {_WRITES_OUTSIDE.format(root)}: "
+                        "take it out, or name the tool with no path")
+    for option in ("--disallowedTools", "--disallowed-tools") if root is not None else ():
+        for listed in _option_values(words, option):
+            if rule := _exception_rule(_LISTED_TOOL.findall(listed)):
+                return f"its `{option}` lists {_quoted(rule)}, {_TAKES_OUT}: take it out"
+    for mode in _option_values(words, "--permission-mode"):
+        if mode not in _BUILDER_PERMISSION_MODES:
+            return (f"its `--permission-mode` {_quoted(mode)} is not one of "
+                    f"{', '.join(sorted(_BUILDER_PERMISSION_MODES))}, which keep the seeded "
+                    "deny rules in force")
+    for name in _LEAF_VALUE_KEYS:
+        if str(getattr(leaf, name, "") or "").startswith("-"):
+            return (f"its `{name}` key opens with `-`, so the harness would hand Claude Code "
+                    "an option where it passes that key's value")
+    return ""
+
+
 def _unconfinable_env(environ) -> str:
     """Why the flow's environment would keep a confined leaf from the seeded policy
     (:data:`_REFUSED_ENV`), or ``""``. Names the variable, never its value."""
@@ -1240,7 +1834,8 @@ def _unconfinable_env(environ) -> str:
 
 def _names_claude_code(argv: list[str]) -> bool:
     """Whether a piece of ``argv`` (each word split on whitespace, no shell parsing) has
-    basename ``claude`` or names Claude Code's npm package. It decides one warning only."""
+    basename ``claude`` or names Claude Code's npm package. It decides a warning, and that a
+    publisher with no ``family`` is read as Claude Code (#929)."""
     return any(os.path.basename(piece) == "claude" or "@anthropic-ai/claude-code" in piece
                for word in argv for piece in str(word).split())
 
@@ -1293,13 +1888,14 @@ def _codex_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
                            tuple(_sandbox_argv(cfg, pinned, seeded=False))))
 
 
-def _note_ignored_overrides(family: str, table: dict, pinned: families.FamilyProfile) -> None:
+def _note_ignored_overrides(family: str, table: dict, pinned: families.FamilyProfile,
+                            whose: str = "this Check leaf") -> None:
     """One stderr line naming each profile field ``[families.<family>]`` (``table``) sets, to
     the built-in's own value or not: a confined leaf ignores them all."""
     ignored = [key for key in table if key in vars(pinned) and key != "name"]
     if ignored:
-        print(f"leaves: [families.{family}] {', '.join(ignored)} ignored for this Check "
-              "leaf: the harness confines it to its seeded sandbox policy, so it runs on the "
+        print(f"leaves: [families.{family}] {', '.join(ignored)} ignored for {whose}: "
+              "the harness confines it to its seeded sandbox policy, so it runs on the "
               f"built-in {pinned.name} profile"
               + ("" if pinned.name != "generic" else ", with no Claude Code flags of its own (set "
                  "`family = \"claude\"` to run on claude's)") + " (#936)", file=sys.stderr)

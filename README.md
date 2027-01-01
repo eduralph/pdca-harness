@@ -200,8 +200,10 @@ isolated bundle root.
   unconfined says so ([walkthrough 04](docs/04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).
 - **Leaves kept from your logins** — the driver removes the forge and git logins it knows of
   from the publisher leaf's environment and gives it a copy of the target with no remote.
-  The publisher is not sandboxed: it keeps its model login and your home directory
-  ([walkthrough 03](docs/03-plan.md#stop-discipline)). A Claude Check leaf always runs under
+  A Claude publisher also runs in a sandbox: its CLI logs in with your keys, but what it runs
+  and reads gets neither them nor the credential files the policy names; what that leaves
+  open is written down. A publisher of another family is not sandboxed, and each publish
+  says so ([walkthrough 03](docs/03-plan.md#stop-discipline)). A Claude Check leaf always runs under
   a seeded policy whose sandbox denies the credential locations it names; a command you
   exempt from the sandbox is outside that. A Codex one runs under the same deny in Codex's
   own sandbox, or not at all. `pdca doctor` reports a reviewer whose sandbox is weaker

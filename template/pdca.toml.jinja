@@ -805,7 +805,17 @@ argv = ["claude", "--agent", "publisher", "--permission-mode", "acceptEdits"]
 argv = ["codex", "--sandbox", "workspace-write"]
 {% else -%}
 argv = []
-{% endif %}
+{% endif -%}
+# A claude publisher runs under a sandbox policy the driver writes for the session: what it
+# runs and reads gets neither the keys in your environment nor the credential files the policy
+# names, and it cannot write what is there now and later runs with them; the CLI itself still
+# logs in (docs 03, "The sandbox around a claude publisher"). It is not started when that
+# policy cannot hold: on a host where the sandbox cannot start, or where this argv, the flow's
+# environment or .claude/settings.json could undo it, which `{{ cli_name }} doctor` checks too.
+# What it leaves open, a new file above all, is in docs 03 as well.
+# A publisher of any other family is not confined, and each publish says so. To run a claude
+# one without the sandbox, which each publish then says too:
+# sandbox = false
 
 # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
 # (pdca_harness.families): how to stream, how to grant an extra read dir, how a role

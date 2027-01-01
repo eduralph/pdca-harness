@@ -26,8 +26,9 @@ publisher was a model leaf holding the operator's repository credentials (#853);
 machine read evidence from files a leaf or a build script could write (#854); the reviewer
 re-executed bundle code on the host inside a sandbox that confined writes, not reads
 (#855). 0.60 and 0.61 closed the common cases of each on the operator's host (§8.10); what
-is left of them is #929, #1287, #982 and #551. Those fixes confine a leaf on a machine
-that still holds the operator's logins. The track needs a place that does not.
+is left of them is a publisher that is not a claude one (a follow-up to #929), #1287, #982
+and #551. Those fixes confine a leaf on a machine that still holds the operator's logins. The
+track needs a place that does not.
 
 A place to run the track's jobs needs:
 
@@ -188,7 +189,8 @@ driver a diff and a test, whose red and green are established on a container the
 code never touched, and which a human then judges in a bundle pull request (ADR-0020 §7).
 For the bug track this removes the practical effect of #710, #853, #854 and #855 by where
 the jobs run. For ordinary cycles the four have since been closed in the driver, and what
-is left of them is tracked in #929, #1287, #982 and #551.
+is left of them is a publisher that is not a claude one (a follow-up to #929) and what
+#1287, #982 and #551 track.
 
 A batch that reproduces and fixes several bugs costs one VM for the hours it needs;
 provisioning happens once a day at most, and a quiet day costs nothing.

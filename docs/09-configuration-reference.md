@@ -168,6 +168,12 @@ sign-off and the publisher in Check; `act` in Act. Keys every leaf table takes:
 |---|---|---|
 | `sandbox` | `true` | A claude builder (and a variant or escalation rung of family `claude`) runs in its Do output directory under the seed the driver writes there, with Claude Code's sandbox on and fail-closed; Do refuses to launch it on a host where that sandbox cannot start ([04](04-do.md#where-the-claude-builder-runs-issue-1054)). `false` is the opt-out for such a host: no `sandbox` block is seeded, everything else stays, and every Do prints one line saying the builder ran unconfined. Such a Do is refused when anything else writes the bundle root while it runs, so run it serially (`[driver].lanes = 1`). It is also refused before launch while a symbolic link to a directory (a linked `completed/`) stands there. Only the boolean `false` turns it off; any other value keeps it on, with a note. |
 
+`[leaves.publisher]` alone also takes:
+
+| Key | Default | What it does |
+|---|---|---|
+| `sandbox` | `true` | A claude publisher (family `claude`, or none and an `argv` that names Claude Code) runs under a sandbox policy the driver writes: what it runs and reads gets neither the keys in your environment nor the credential files the policy names, and it can't write what is there now and later runs with them. It can still make a new file. It is not started when the policy can't hold ([03](03-plan.md#stop-discipline)). `false` runs it without one, and every publish says so. Only the boolean `false` turns it off; any other value keeps it on, with a note. No effect on another family, which the harness does not confine. |
+
 `[leaves.reviewer]` alone also takes:
 
 | Key | Default | What it does |
