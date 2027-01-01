@@ -87,6 +87,28 @@ _GENERIC = LeafConfig(mode="command", family="", argv=["true"], interactive=True
 
 _ALL_SIX = ("planner", "planner", "signoff", "signoff", "act", "publisher")
 
+# The flags a claude publisher's sandbox policy adds after its grants (issue #929); the file
+# the last one names follows. test_publisher_leaf_sandbox.py says what is in it.
+_POLICY_FLAGS = ["--setting-sources", "project", "--strict-mcp-config", "--settings"]
+
+
+def _sandbox_starts(case: unittest.TestCase) -> None:
+    """For ``case``, Claude Code's sandbox can start on this host: publish starts no claude
+    publisher where it cannot (issue #929), and a CI runner may have none."""
+    patch = mock.patch.object(leaves, "_sandbox_host_problem", return_value="")
+    patch.start()
+    case.addCleanup(patch.stop)
+
+
+def _claude_script(directory: Path, text: str) -> Path:
+    """An executable ``text`` named ``claude``, alone in ``directory``: the driver confines a
+    claude publisher only when its argv is Claude Code's own command (issue #929)."""
+    directory.mkdir()
+    script = directory / "claude"
+    script.write_text(text, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
 # A target checkout has a push-capable `origin`, as a real one does: here one nothing
 # listens on (the discard port, refused at once), so a push that escaped stays offline.
 _ORIGIN_URL = "https://127.0.0.1:9/org/repo.git"
@@ -187,9 +209,11 @@ class LeafWorkspaceAdmission(unittest.TestCase):
 
         def fake_invoke(leaf, workdir, prompt, **kw):
             self.captured.append({"workdir": workdir, "extra_argv": kw.get("extra_argv"),
-                                  "env": kw.get("env"), "prompt": prompt})
+                                  "env": kw.get("env"), "prompt": prompt,
+                                  "family": leaf.family})
 
         leaves._invoke = fake_invoke
+        _sandbox_starts(self)
 
     def tearDown(self) -> None:
         leaves._invoke = self._orig_invoke
@@ -256,9 +280,22 @@ class LeafWorkspaceAdmission(unittest.TestCase):
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             yield buf
 
+    def _extra(self, index: int) -> list[str] | None:
+        """The ``index``-th spawn's ``extra_argv``. For a claude publisher's, and no other,
+        without the flags of its sandbox policy (#929), which must be there, last and whole:
+        whatever else it passes stays in, so the callers still see it."""
+        spawn = self.captured[index]
+        argv = spawn["extra_argv"]
+        if ((spawn["env"] or {}).get(handoff.ENV_ROLE) != "publisher"
+                or spawn["family"] != "claude"):
+            return argv
+        self.assertEqual(argv[-5:-1], _POLICY_FLAGS, f"the publisher's policy flags: {argv}")
+        self.assertTrue(Path(argv[-1]).is_absolute(), argv)
+        return argv[:-5]
+
     def _admitted(self, index: int = -1) -> list[str]:
         """The directories the ``index``-th spawn admitted (flag/value pairs stripped)."""
-        argv = self.captured[index]["extra_argv"]
+        argv = self._extra(index)
         self.assertIsNotNone(
             argv, "the spawn passed no extra_argv at all — nothing was admitted")
         self.assertEqual(argv[0::2], ["--add-dir"] * (len(argv) // 2),
@@ -272,7 +309,7 @@ class LeafWorkspaceAdmission(unittest.TestCase):
         with ``argv += list(extra_argv or [])``, so both produce a byte-identical command
         line. The contract is "no grant", not a representation.
         """
-        self.assertFalse(self.captured[index]["extra_argv"], why)
+        self.assertFalse(self._extra(index), why)
 
     def _drive_all_six(self, cfg: Config) -> None:
         """Run each of the six interactive spawns once, in ``_ALL_SIX`` order."""
@@ -962,6 +999,7 @@ class PublisherLeafEnvironment(unittest.TestCase):
         self.home = self.tmp / "operator-home"
         self.home.mkdir()
         self._n = itertools.count()
+        _sandbox_starts(self)
 
     def tearDown(self) -> None:
         self.root.chmod(0o755)
@@ -1022,10 +1060,9 @@ class PublisherLeafEnvironment(unittest.TestCase):
         n = next(self._n)
         dump = self.tmp / f"dump-{n}"
         dump.mkdir()
-        script = self.tmp / f"leaf-{n}.sh"
-        script.write_text(_LEAF_SCRIPT.replace("@DUMP@", str(dump))
-                          .replace("@PY@", sys.executable) + extra_script, encoding="utf-8")
-        script.chmod(0o755)
+        script = _claude_script(self.tmp / f"leaf-{n}",
+                                _LEAF_SCRIPT.replace("@DUMP@", str(dump))
+                                .replace("@PY@", sys.executable) + extra_script)
         return (LeafConfig(mode="command", family=family, argv=[str(script)],
                            interactive=interactive), dump)
 
@@ -1744,11 +1781,13 @@ fi
 """
 
 # A driver in a process of its own, so a test can kill it outright: the real `run_publish`
-# on the bundle in argv[2], with the test's pickled Config from the file in argv[1].
+# on the bundle in argv[2], with the test's pickled Config from the file in argv[1]. As in
+# this process (`_sandbox_starts`), Claude Code's sandbox can start there.
 _DRIVER = (
     "import pickle, sys\n"
     "from pathlib import Path\n"
     "from pdca_harness import leaves\n"
+    "leaves._sandbox_host_problem = lambda platform=None: ''\n"
     "with open(sys.argv[1], 'rb') as f:\n"
     "    cfg = pickle.load(f)\n"
     "leaves.run_publish(Path(sys.argv[2]), cfg)\n")
@@ -1788,6 +1827,7 @@ class PublisherLeafCopy(unittest.TestCase):
         self.target = _seed_checkout(self.tmp / "repo")
         self.base = _git(self.target, "rev-parse", "HEAD")
         self._n = itertools.count()
+        _sandbox_starts(self)
 
     def tearDown(self) -> None:
         # What a cell (or a copy its driver could not remove) left read-only goes too.
@@ -1850,10 +1890,9 @@ class PublisherLeafCopy(unittest.TestCase):
         n = next(self._n)
         dump = self.tmp / f"dump-{n}"
         dump.mkdir()
-        script = self.tmp / f"leaf-{n}.sh"
-        script.write_text(_COPY_SCRIPT.replace("@DUMP@", str(dump))
-                          .replace("@PY@", sys.executable) + extra_script, encoding="utf-8")
-        script.chmod(0o755)
+        script = _claude_script(self.tmp / f"leaf-{n}",
+                                _COPY_SCRIPT.replace("@DUMP@", str(dump))
+                                .replace("@PY@", sys.executable) + extra_script)
         if family == "codex":
             self._with_gh_shim()
         return LeafConfig(mode="command", family=family, argv=[str(script)],
@@ -2586,13 +2625,12 @@ class PublisherLeafCopy(unittest.TestCase):
         removes it once that driver is gone, never while it lives, and never what it cannot
         prove is a copy."""
         ready = self.tmp / "leaf-ready"
-        leaf = self.tmp / "waiting-leaf.sh"
-        leaf.write_text(
+        leaf = _claude_script(
+            self.tmp / "waiting-leaf",
             "#!/bin/sh\n"
             f'printf \'%s\\n\' "${{PDCA_TARGET:-}}" > "{ready}.part"\n'
             f'mv "{ready}.part" "{ready}"\n'
-            'while kill -0 "$PPID" 2> /dev/null; do sleep 0.1; done\n', encoding="utf-8")
-        leaf.chmod(0o755)
+            'while kill -0 "$PPID" 2> /dev/null; do sleep 0.1; done\n')
         cfg = self._cfg()
         cfg.publisher = LeafConfig(mode="command", family="claude", argv=[str(leaf)],
                                    interactive=True)
@@ -2664,9 +2702,7 @@ class PublisherLeafCopy(unittest.TestCase):
             f'exec "{real_git}" "$@"\n', encoding="utf-8")
         (bin_dir / "git").chmod(0o755)
         spawned = self.tmp / "leaf-spawned"
-        leaf = self.tmp / "recording-leaf.sh"
-        leaf.write_text(f'#!/bin/sh\n: > "{spawned}"\n', encoding="utf-8")
-        leaf.chmod(0o755)
+        leaf = _claude_script(self.tmp / "recording-leaf", f'#!/bin/sh\n: > "{spawned}"\n')
         cfg = self._cfg()
         cfg.publisher = LeafConfig(mode="command", family="claude", argv=[str(leaf)],
                                    interactive=True)
@@ -2699,12 +2735,11 @@ class PublisherLeafCopy(unittest.TestCase):
         and keeps the marker, which it removes last. Once that driver has exited, the
         sweep proves the directory the harness's and removes the rest."""
         given = self.tmp / "given-target"
-        leaf = self.tmp / "holding-leaf.sh"
-        leaf.write_text(
+        leaf = _claude_script(
+            self.tmp / "holding-leaf",
             "#!/bin/sh\n"
             f'printf \'%s\\n\' "${{PDCA_TARGET:-}}" > "{given}"\n'
-            f': > "$PDCA_TARGET/{_HELD_OPEN}"\n', encoding="utf-8")
-        leaf.chmod(0o755)
+            f': > "$PDCA_TARGET/{_HELD_OPEN}"\n')
         cfg = self._cfg()
         cfg.publisher = LeafConfig(mode="command", family="claude", argv=[str(leaf)],
                                    interactive=True)

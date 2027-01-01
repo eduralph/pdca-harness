@@ -11,7 +11,8 @@ and plan advisory gets a **sandbox posture** row, judged as the run will spawn i
 why. A codex one is also put to the proof its spawn takes, `codex sandbox` under the
 policy the harness runs it with (#981). When the harness will actually seed a **leaf
 sandbox** that must start — every Check leaf it confines through one (#936), a claude
-plan reviewer, a bounded `[leaves.sandbox]` exemption — its dependencies are checked
+plan reviewer, a claude publisher (#929), which also gets a row of its own, a bounded
+`[leaves.sandbox]` exemption — its dependencies are checked
 too, because a sandbox that cannot start does not confine (#289). On Linux the leaf's
 ``bwrap`` is also probed for the nested user namespace the sandbox needs (#950).
 Instance-specific prerequisites
@@ -464,13 +465,16 @@ def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
     configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them).
 
     So does a claude Do BUILDER (#1054, :func:`_builder_sandbox_expected`): the driver seeds it
-    the same fail-closed sandbox, unless ``[leaves.builder] sandbox = false``.
+    the same fail-closed sandbox, unless ``[leaves.builder] sandbox = false``. And a claude
+    PUBLISHER (#929), unless ``[leaves.publisher] sandbox = false``: publish does not start it on
+    a host whose sandbox cannot. One its own row refuses counts too: fixing that row is not all
+    it needs.
     """
     leaves_map = _command_leaves(cfg)
     if any(cfg.profile(leaf).settings_scope_argv
            for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
         return True
-    if _builder_sandbox_expected(cfg, leaves_map):
+    if _builder_sandbox_expected(cfg, leaves_map) or _publisher_sandbox_expected(cfg):
         return True
     exempt = bool(getattr(cfg, "leaf_unsandboxed_commands", None))
     return any(c.confinement is not None
@@ -490,6 +494,37 @@ def _builder_sandbox_expected(cfg: Config, leaves_map: dict[str, LeafConfig]) ->
         return False
     return any(cfg.profile(leaf).name == "claude" for role, leaf in leaves_map.items()
                if role == "builder" or role.startswith(("variant:", "escalation:")))
+
+
+def _publisher_sandbox_expected(cfg: Config) -> bool:
+    """Whether publish runs its leaf under the claude publisher's sandbox policy (#929), read as
+    the spawn reads it (``publisher_confine._publisher_unconfined``)."""
+    from . import publisher_confine  # lazy: doctor stays import-light
+    return (cfg.publisher.mode == "command"
+            and not publisher_confine._publisher_unconfined(cfg))
+
+
+def _publisher_posture(cfg: Config) -> tuple[str, str, bool] | None:
+    """``(status, hint, required)`` for the "publisher sandbox" row (#929), or None, no row, for a
+    stub. A confined publisher is a REQUIRED MISSING when its argv, the flow's environment or the
+    tracked settings would stop it, with publish's own reason
+    (``publisher_confine._publisher_refusal``): what the host needs is the leaf sandbox rows'
+    to say. One that runs unconfined, by the opt-out or its family, is a WARN naming which. On
+    macOS the row says that nothing here has shown the sandbox to hold there."""
+    from . import publisher_confine  # lazy: doctor stays import-light
+    if cfg.publisher.mode != "command":
+        return None
+    if unconfined := publisher_confine._publisher_unconfined(cfg):
+        return (WARN, f"runs unconfined: {unconfined} — what it runs can read the keys in your "
+                      "environment and your credential files (docs 03, STOP discipline)", False)
+    if why := publisher_confine._publisher_refusal(cfg):
+        return (MISSING, f"publish will not start it: {why} — or set [leaves.publisher] "
+                         "sandbox = false to run it unconfined", True)
+    unproven = ("; unproven on macOS: no host check here, and nobody has shown the sandbox to hold "
+                "there" if sys.platform == "darwin" else "")
+    return (OK, "confined: what it runs and reads gets neither your environment, but for a short "
+                "keep-list, nor the credential files the policy names (docs 03, STOP discipline)"
+                + unproven, False)
 
 
 def _auth_probe(family: str) -> tuple[str, str] | None:
@@ -1216,6 +1251,12 @@ def run(cfg: Config, *, strict: bool = False) -> int:
         # `posture_reason` records why, then a WARN that `--strict` still escalates (#917).
         for role, status, hint, required in postures:
             r.row(status, f"reviewer sandbox posture ({role})", hint, required=required)
+
+    publisher = _publisher_posture(cfg)
+    if publisher is not None:
+        print()
+        print("== publisher sandbox ==")
+        r.row(publisher[0], "publisher sandbox", publisher[1], required=publisher[2])
 
     if _sandbox_expected(cfg, readings):
         print()

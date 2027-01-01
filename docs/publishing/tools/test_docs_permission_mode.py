@@ -113,17 +113,17 @@ def _constant(name: str) -> str:
 
 
 def _accepted_modes() -> frozenset:
-    """The `--permission-mode` values Do accepts for a claude builder, as leaves.py lists them
-    (`_BUILDER_PERMISSION_MODES`, read by `ast`, nothing imported)."""
-    leaves = REPO / "template" / "src" / "pdca_harness" / "leaves.py"
-    for node in ast.parse(leaves.read_text(encoding="utf-8")).body:
+    """The `--permission-mode` values Do accepts for a claude builder, as leaf_confine.py lists
+    them (`_BUILDER_PERMISSION_MODES`, read by `ast`, nothing imported)."""
+    source = REPO / "template" / "src" / "pdca_harness" / "leaf_confine.py"
+    for node in ast.parse(source.read_text(encoding="utf-8")).body:
         if (isinstance(node, ast.Assign) and len(node.targets) == 1
                 and getattr(node.targets[0], "id", "") == "_BUILDER_PERMISSION_MODES"):
             value = node.value
             if isinstance(value, ast.Call) and value.args:   # frozenset({...})
                 value = value.args[0]
             return frozenset(ast.literal_eval(value))
-    raise AssertionError(f"{leaves} defines no _BUILDER_PERMISSION_MODES")
+    raise AssertionError(f"{source} defines no _BUILDER_PERMISSION_MODES")
 
 
 def _expected_command() -> str:
@@ -235,7 +235,7 @@ class DocsSayHowAPermissionModeIsChecked(unittest.TestCase):
 
     def test_a_mode_list_other_than_the_accepted_one_does_not_count(self) -> None:
         raw = DOCS_04.read_text(encoding="utf-8")
-        # The list as docs 04 gives it now, so a mode added to both it and leaves.py later
+        # The list as docs 04 gives it now, so a mode added to both it and leaf_confine.py later
         # needs no edit here (Codex on #1153).
         clause = re.search(r"no `--permission-mode` but\s+(.*?), matched exactly", raw, re.S)
         self.assertIsNotNone(clause, "docs 04 gives no permission-mode list")

@@ -1069,15 +1069,18 @@ class PublisherGuard(unittest.TestCase):
         self.cfg = _cfg(self.tmp)
 
     def _env_passed_to_invoke(self, family: str):
-        self.cfg.publisher = LeafConfig(mode="command", family=family,
+        self.cfg.publisher = LeafConfig(mode="command", family=family, argv=[family],
                                         interactive=True, agent="publisher")
+        d = self.cfg.bundle("X")
+        d.mkdir(parents=True)
         captured: dict = {}
         with mock.patch.object(leaves, "_invoke",
                                side_effect=lambda *a, **k: captured.update(env=k.get("env"))), \
              mock.patch.object(leaves, "_publish_prompt", return_value="PROMPT"), \
              mock.patch.object(leaves.guard, "shim_env", return_value={"PATH": "SHIMMED"}), \
+             mock.patch.object(leaves, "_sandbox_host_problem", return_value=""), \
              redirect_stderr(io.StringIO()):  # the reap report, no artifacts (#534)
-            leaves.run_publish(self.cfg.bundle("X"), self.cfg)
+            leaves.run_publish(d, self.cfg)  # a claude one starts only if confined (#929)
         return captured["env"]
 
     def test_codex_publisher_gets_the_gh_shim(self) -> None:

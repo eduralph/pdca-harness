@@ -1770,7 +1770,9 @@ this is a capability, so `docker *` hands the leaf far more than
 your project's own `.claude/settings.json` `sandbox.excludedCommands` — that
 is *your* gate workaround, and a leaf must not silently acquire whatever you
 exempted for CI. A leaf's exemption is declared once, deliberately, in
-`pdca.toml`.
+`pdca.toml`. A claude publisher does load that file, since it runs in the
+instance root, and takes no exemption at all: it is not started while the file
+sets such a key ([03](03-plan.md#stop-discipline)).
 
 #### The codex leaf reaches Docker a different way
 

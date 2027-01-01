@@ -181,6 +181,42 @@ harness confines. It used to run with everything you can read, and the bundle di
 A review filed before the upgrade gets no such row, whichever leaf wrote it: nothing recorded
 then how it ran ([05](05-check.md#a-leaf-the-harness-does-not-confine)).
 
+**A claude publisher runs in a sandbox (issue #929).** What it runs and reads no longer
+gets the keys in your environment or the credential files the policy names; the CLI itself
+still logs in ([03](03-plan.md#stop-discipline)). The template's `argv` and
+`.claude/settings.json` need no edit. Publish stops with the two texts missing, and one line
+says why, if:
+
+- the host can't start Claude Code's sandbox: install `bubblewrap` and `socat`, as a claude
+  builder already needs, and on native Windows run the flow under WSL2;
+- your tracked `.claude/settings.json` holds a key that would merge into the policy:
+  `sandbox.excludedCommands`, `permissions.defaultMode` or `hooks`, for example, or an `env`
+  that sets a variable the leaf keeps, such as `PATH`. Move it to
+  `.claude/settings.local.json`. This leaf does not load that file; your own sessions in the
+  instance load both, so they keep the setting;
+- an `Edit(…)` or `Write(…)` rule in that file's `permissions.allow`, or in the leaf's
+  `--allowedTools`, has a path outside the instance, such as `Edit(~/bin/**)`: move the one, take
+  out the other. `Edit` and `Write` with no path can stay;
+- a rule in that file's `permissions.deny`, or in the leaf's `--disallowedTools`, is an exception
+  to other denies, such as `Read(!sample.env)`: move the one, take out the other;
+- its `argv` starts a wrapper script, or holds an option that could widen the sandbox.
+
+Step 4's `pdca doctor` exits 1 on each of these. Five more reasons show at publish only. A
+name in the instance root, in `results/` or in the bundle that is not valid UTF-8 or, on
+Linux, has `*`, `?`, `[`, `]`, `{`, `}` or `\` in it: rename it. A deny in your own Claude
+settings that covers the instance, takes the whole Read tool or names a variable the leaf
+keeps: narrow it, or take it out. Your `~/.claude/settings.json` or
+`.claude/settings.local.json` being there but not valid settings, or with a read deny in it that
+can't be carried over, a `sandbox.filesystem` or `sandbox.credentials` key the driver does not
+know, or an `allowRead` that overlaps one of its denies: repair it. One of the two texts already
+there as a link to a file the leaf must not write: remove the link. And a `.git` file that
+doesn't say where the git directory is, or a git directory that holds the instance. Two more
+changes: a Claude login kept only in `~/.claude/settings.json` has to move to the environment,
+and what `make setup` wrote to `.claude/settings.local.json` no longer applies to this leaf, so
+it may ask before it reads a sibling directory.
+`[leaves.publisher] sandbox = false` keeps the old behaviour. A publisher of another family
+runs as before, and every publish now says that it is not confined.
+
 **Merge mode refuses fork PRs (issue #806).** An operator who used
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on
 is now refused, and merges those PRs by hand.

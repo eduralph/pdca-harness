@@ -1,5 +1,6 @@
 """The publisher leaf's confinement: the environment it starts with, the git it may run,
-and the copy of the target it is handed instead of the checkout (issues #931, #932).
+the copy of the target it is handed instead of the checkout (issues #931, #932), and the
+Claude Code sandbox policy a claude publisher runs under (issue #929).
 
 This is the trust boundary of publish, set out in the comment below. It is a module of its
 own so that it can be reviewed and imported without the leaf logic around it (#1195, #505
@@ -12,6 +13,8 @@ the two functions that call it.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
+import json
 import os
 import re
 import shutil
@@ -20,8 +23,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
-from .config import Config
+from . import handoff, leaf_confine
+from .config import Config, LeafConfig
+from .do_safety import _inside, _plain
 
 
 # ----------------------------------------------------------------------------
@@ -31,14 +37,26 @@ from .config import Config
 # no `gh` login (not in its environment, not in a config file, not in the OS keyring), no
 # git credential, and no git transport to push or fetch with. Nor is it handed the target
 # checkout, whose `origin` the driver pushes to: it is granted a disposable clone with no
-# remote, or nothing (issue #932, :func:`_publisher_copy`). Everything else it inherits
-# is left exactly as the parent has it, the model CLI's own login, a cloud's keys and HOME
-# among them. This is a narrowing of default reach, not a sandbox: a deliberate re-point
-# (`unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS`, a config path under HOME) still reaches
-# the operator's login. Nor does it protect the target checkout: the leaf keeps Bash, so it
-# can still reach the real checkout by its path, and local git needs no transport, so it
-# can still write config or hooks there. Publish's own later git calls would run those, so
-# publish refuses a checkout where they changed while a publisher session was open (#933,
+# remote, or nothing (issue #932, :func:`_publisher_copy`). Everything else the CLI PROCESS
+# inherits is left exactly as the parent has it, its own login, a cloud's keys and HOME
+# among them: that is how it logs in.
+#
+# What the model runs or reads is another matter (issue #929). A claude publisher runs under
+# a seeded, fail-closed Claude Code sandbox (:func:`_publisher_policy`, the end of this file)
+# that withholds every inherited variable not on a short keep-list from its commands, denies
+# the credential files the harness names to them and to the Read tool, and denies writing to
+# what is there at launch and later runs with the operator's environment. Not to a NEW file
+# that something later runs, nor to a credential file the named list misses
+# (docs/03-plan.md, "The sandbox around a claude publisher"). A publisher the driver cannot
+# show to be confined is not started; `[leaves.publisher] sandbox = false` is the way out.
+#
+# Any other family, and a claude one with that way out taken, runs under none of it. For
+# those the drop and the scrub below are a narrowing of default reach, not a sandbox: a
+# deliberate re-point (`unset GH_CONFIG_DIR DBUS_SESSION_BUS_ADDRESS`, a config path under
+# HOME) still reaches the operator's login. Nor is the target checkout protected from them:
+# such a leaf can still reach it by its path, and local git needs no transport, so it can
+# write config or hooks there. Publish's own later git calls would run those, so publish
+# refuses a checkout where they changed while a publisher session was open (#933,
 # ``checkout_baseline``). docs/03-plan.md, STOP discipline.
 # ----------------------------------------------------------------------------
 #: Inherited keys the publisher leaf never holds: the SSH agent's; the D-Bus starter's,
@@ -57,8 +75,9 @@ _PUBLISHER_DROP_NAMES = frozenset({"SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPAS
 #: `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS` could name a credential helper behind the
 #: empty config files, and `GIT_DIR` could re-point a `git -C` call at another repository.
 #: :func:`_publisher_scrub_env` sets back the few it wants set. These two lists are the
-#: whole rule: a key under any other name is never dropped. docs/03-plan.md (STOP
-#: discipline) spells them out for the operator, who reads them to learn why a key
+#: whole rule for a name that is an identifier: one under any other name is never dropped,
+#: only withheld from a claude publisher's commands (:func:`_publisher_policy`). docs/03-plan.md
+#: (STOP discipline) spells them out for the operator, who reads them to learn why a key
 #: vanished: change the two together.
 _PUBLISHER_DROP_PREFIXES = ("GIT_", "GH_", "GITHUB_", "GITLAB_", "GLAB_", "BITBUCKET_",
                             "GITEA_", "FORGEJO_")
@@ -98,10 +117,12 @@ def _publisher_drop_keys() -> tuple[str, ...]:
     :data:`_PUBLISHER_DROP_NAMES` or under :data:`_PUBLISHER_DROP_PREFIXES`, and nothing
     else.
 
-    A name is all there is to go on, so this narrows what the leaf is handed rather than
-    proving it clean: a forge token under a name in neither list
+    A name is all there is to go on, so this narrows what the leaf's process is handed rather
+    than proving it clean: a forge token under a name in neither list
     (``HOMEBREW_GITHUB_API_TOKEN``) still reaches it, and so does every credential that is
     not the forge's or git's — the model CLI's own login among them, which the leaf needs.
+    What a claude publisher's COMMANDS get of all that is not decided here: its policy
+    withholds every one of those names from them (:func:`_publisher_policy`, #929).
     """
     return tuple(name for name in os.environ
                  if name in _PUBLISHER_DROP_NAMES
@@ -113,12 +134,17 @@ def _publisher_scrub_env(scratch: Path) -> dict[str, str]:
     operator's login and config, backed by empty directories and an empty file under
     ``scratch``. Set over the drop (:func:`_publisher_drop_keys`), so they are the only
     ``GIT_*`` / ``GH_*`` / ``GLAB_*`` keys the leaf holds."""
-    gh_config = scratch / "gh-config"
-    gh_config.mkdir()
-    glab_config = scratch / "glab-config"
-    glab_config.mkdir()
+    env = _publisher_scrub_values(scratch)
+    for name in ("GH_CONFIG_DIR", "GLAB_CONFIG_DIR"):
+        Path(env[name]).mkdir()
+    Path(env["GIT_CONFIG_GLOBAL"]).touch()
+    return env
+
+
+def _publisher_scrub_values(scratch: Path) -> dict[str, str]:
+    """What :func:`_publisher_scrub_env` sets, with nothing made on disk: a confined
+    publisher's policy asks which keys these are (:func:`_publisher_keeps`)."""
     git_config = scratch / "gitconfig-empty"
-    git_config.touch()
     return {
         # A session bus that does not exist. With no token in its environment or config,
         # gh (and glab) asks the OS keyring — the Secret Service on the session bus —
@@ -127,8 +153,8 @@ def _publisher_scrub_env(scratch: Path) -> dict[str, str]:
         # leaf reaches the operator's bus. Dropping the key is not enough: gh then finds
         # /run/user/<uid>/bus by itself, whatever XDG_RUNTIME_DIR says.
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={scratch / 'no-session-bus'}",
-        "GH_CONFIG_DIR": str(gh_config),
-        "GLAB_CONFIG_DIR": str(glab_config),
+        "GH_CONFIG_DIR": str(scratch / "gh-config"),
+        "GLAB_CONFIG_DIR": str(scratch / "glab-config"),
         "GIT_CONFIG_GLOBAL": str(git_config),
         "GIT_CONFIG_SYSTEM": str(git_config),
         "GIT_CONFIG_COUNT": "0",
@@ -552,3 +578,513 @@ def _primary_checkout(d: Path, cfg: Config) -> Path | None:
     except Exception:  # noqa: BLE001 — admission is best-effort, never fatal
         return None
     return p if p.is_dir() else None
+
+
+# ----------------------------------------------------------------------------
+# The policy a claude publisher runs under (issue #929). What the model runs and reads is
+# downstream of tracker text, and what it writes is published, so nothing it runs or reads may
+# hand it a variable of the operator's environment that is not on a short keep-list, or a
+# credential file the harness names. Taking a key out of the leaf's process would take it from
+# the CLI too, which logs in with one of them, so no list of names to drop can be complete.
+# Claude Code's sandbox separates the two: the CLI keeps its environment, its commands do
+# not get it. So for variables the rule is deny by default, and no name has to be known as a
+# secret. For files it is a named minimum, as for the Check leaves.
+# ----------------------------------------------------------------------------
+#: What a confined publisher's commands keep of the environment the leaf starts with: what a
+#: shell and git need, what `/handoff` finds the session and the bundles by, and the copy of
+#: the target. Every other name is withheld from them, any other `PDCA_` one too. Beside
+#: these, the keys :func:`_publisher_scrub_env` sets, read off it (:func:`_publisher_keeps`).
+_PUBLISHER_KEEP_NAMES = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "TERM",
+                                   "COLORTERM", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TMP",
+                                   "TEMP", "VIRTUAL_ENV", handoff.ENV_ROLE, handoff.ENV_STATE,
+                                   "PDCA_TARGET", "PDCA_BUNDLE_ROOT"})
+_PUBLISHER_KEEP_PREFIXES = ("LC_",)
+_PUBLISHER_SCRUB_KEYS = frozenset(_publisher_scrub_values(Path()))
+#: A name the policy can list. Claude Code (2.1.358) rejects a whole settings file that lists
+#: another, so one like the ``BASH_FUNC_x%%`` of an exported bash function is taken out of the
+#: leaf's process instead (:func:`_publisher_unlistable`) and never written.
+_ENV_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: Options a publisher's argv may have beside a confined Check leaf's: docs INTEGRATION
+#: recommends this one for an interactive leaf. It takes a name or nothing.
+_PUBLISHER_OPTIONS = frozenset({"--remote-control"})
+#: The sandbox on, and fail-closed: Claude Code refuses to start without a working one, and
+#: ignores a command's own request to run outside it.
+_PUBLISHER_SANDBOX = {"enabled": True, "allowUnsandboxedCommands": False,
+                      "failIfUnavailable": True}
+#: The two files the leaf writes: all it may write of its bundle.
+_PUBLISHER_TEXTS = ("commit-msg.txt", "pr-description.md")
+#: Entries of the instance root denied for writing whether they are there or not: the guard
+#: hook runs outside the sandbox on the first's Python and out of the second, and the driver
+#: reads the third.
+_PUBLISHER_ALWAYS_DENIED = (".venv", ".claude", "pdca.toml")
+#: The ALLOW-LIST for the instance's tracked ``.claude/settings.json``, which the leaf loads
+#: beside the policy (``--setting-sources project``, which its agent, its guard hook and
+#: `/handoff` need). Claude Code merges arrays across the two and runs a hook outside the
+#: sandbox, so a setting not listed here could widen the policy. Each name with the type it
+#: must have; a dict is an object with only those keys, ``None`` any object, ``[str]`` a list of
+#: strings, ``{str: str}`` an object of any keys whose values are strings. What ``env``, ``allow``,
+#: ``deny`` and ``additionalDirectories`` hold is looked at beside this
+#: (:func:`_publisher_settings`).
+_TRACKED_SETTINGS = {
+    "$schema": str, "model": str, "attribution": None, "includeCoAuthoredBy": bool,
+    "env": {str: str},
+    "hooks": {},
+    "permissions": {"allow": [str], "deny": [str], "ask": [str], "additionalDirectories": [str]},
+    "sandbox": {"enabled": bool, "failIfUnavailable": bool, "allowUnsandboxedCommands": bool,
+                "filesystem": {},
+                "network": {"allowLocalBinding": bool, "allowedDomains": [str],
+                            "deniedDomains": [str]}},
+}
+#: Names that file's ``env`` may not set, beside those the policy keeps: Claude Code applies it
+#: after the driver has read its own environment to check that the policy holds (the first two)
+#: and to find the credential files and config dirs it denies (the rest).
+_TRACKED_ENV_REFUSED = frozenset({
+    *leaf_confine._REFUSED_ENV, *leaf_confine._UNHOOKED_ENV, "HOME", "CLAUDE_CONFIG_DIR",
+    leaf_confine._KUBECONFIG_VAR, *(var for var, _, _ in leaf_confine._CREDENTIAL_ENV_PATHS)})
+_MOVE_SETTING = ("take it out, or move it to .claude/settings.local.json, which this leaf does "
+                 "not load")
+
+
+class _TrackedSettings(NamedTuple):
+    """What the policy takes from the tracked settings (:func:`_publisher_settings`)."""
+    env: dict[str, str] = {}         # its `env`: each name is withheld from the commands
+    dirs: tuple[Path, ...] = ()      # its `additionalDirectories`: denied for writing
+
+
+def _claude_publisher(leaf: LeafConfig) -> bool:
+    """Whether the driver reads this publisher as Claude Code: family ``claude``, or none and an
+    argv that names it, as a Check leaf with no family is read."""
+    family = (leaf.family or "").strip().lower()
+    return family == "claude" or (not family and leaf_confine._names_claude_code(leaf.argv))
+
+
+def _publisher_unconfined(cfg: Config) -> str:
+    """Why the driver does not confine this publisher, or ``""`` when it does: the opt-out, or a
+    family it has no policy for. ``pdca doctor`` and the spawn both ask here."""
+    leaf = cfg.publisher
+    if _claude_publisher(leaf):
+        return "" if cfg.publisher_sandbox else "[leaves.publisher] sandbox = false"
+    family = (leaf.family or "").strip()
+    why = ("the harness does not confine a publisher "
+           + (f"of family {leaf_confine._quoted(family)}" if family else "with no `family` set"))
+    if leaf_confine._names_claude_code(leaf.argv):
+        why += "; its argv runs Claude Code: set `family = \"claude\"` to have it confined"
+    return why
+
+
+def _publisher_unlistable() -> tuple[str, ...]:
+    """The inherited names the policy cannot list (:data:`_ENV_IDENTIFIER`): a confined
+    publisher's process does not get them, so its commands do not either."""
+    return tuple(name for name in os.environ if not _ENV_IDENTIFIER.fullmatch(name))
+
+
+def _publisher_keeps(name: str) -> bool:
+    """Whether the policy leaves the variable ``name`` to a confined publisher's commands: it is
+    on the keep-list, or the scrub sets it. Nothing else may set or withhold such a name. To
+    withhold ``GIT_CONFIG_GLOBAL`` would send git back to ``~/.gitconfig``, and another value
+    for it would replace the scrub's."""
+    return (name in _PUBLISHER_KEEP_NAMES or name.startswith(_PUBLISHER_KEEP_PREFIXES)
+            or name in _PUBLISHER_SCRUB_KEYS)
+
+
+def _beyond(value, allowed, name: str) -> str:
+    """Why ``value``, the setting ``name``, is not what ``allowed`` (:data:`_TRACKED_SETTINGS`)
+    says it may be, or ``""``. A setting that is not listed passes only when it is empty."""
+    if allowed is None or isinstance(allowed, dict):
+        if not isinstance(value, dict):
+            return f"`{name}` is not an object"
+        if allowed == {str: str}:
+            odd = next((key for key, held in value.items() if not isinstance(held, str)), None)
+            return "" if odd is None else (
+                f"its `{name}` sets {leaf_confine._quoted(odd)} to a value that is not a string")
+        for key, held in value.items() if allowed is not None else ():
+            path = f"{name}.{key}" if name else key
+            if key in allowed:
+                if why := _beyond(held, allowed[key], path):
+                    return why
+            elif not leaf_confine._empty(held):
+                return (f"it sets {leaf_confine._quoted(path)}, which could widen what the leaf "
+                        f"may do: {_MOVE_SETTING}")
+        return ""
+    if isinstance(allowed, list):
+        fits = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        return "" if fits else f"`{name}` is not a list of strings"
+    return "" if isinstance(value, allowed) else (
+        f"`{name}` is not a {'boolean' if allowed is bool else 'string'}")
+
+
+def _publisher_settings(cfg: Config) -> _TrackedSettings:
+    """What the policy takes from the instance's tracked ``.claude/settings.json``, or
+    ``ValueError`` / ``OSError`` saying why the leaf cannot run beside that file: it cannot be
+    read as settings (:func:`leaf_confine._settings_object`; a missing one is fine), it holds
+    something :data:`_TRACKED_SETTINGS` does not list, its ``env`` sets a name the policy keeps
+    (:func:`_publisher_keeps`), cannot withhold or depends on, an ``allow`` rule lets the leaf's
+    commands write outside the instance root (:func:`leaf_confine._rule_writing_outside`), a
+    ``deny`` rule is an exception to others (:func:`leaf_confine._exception_rule`), or an
+    ``additionalDirectories`` entry holds the instance root or the bundles, which its write deny
+    would cover."""
+    src = Path(cfg.root) / ".claude" / "settings.json"
+    settings = leaf_confine._settings_object(src)
+    if settings is None:
+        return _TrackedSettings()
+    if why := _beyond(settings, _TRACKED_SETTINGS, ""):
+        raise ValueError(f"{src}: {why}")
+    env = settings.get("env", {})
+    for name in env:
+        if not _ENV_IDENTIFIER.fullmatch(name):
+            raise ValueError(f"{src}: its `env` sets {leaf_confine._quoted(name)}, which is no "
+                             "identifier, so the policy cannot withhold it from the leaf's "
+                             f"commands: {_MOVE_SETTING}")
+        if name in _TRACKED_ENV_REFUSED:
+            raise ValueError(f"{src}: its `env` sets `{name}`, which the driver reads in its own "
+                             "environment to build the policy or to check that it holds: "
+                             f"{_MOVE_SETTING}")
+        if _publisher_keeps(name):
+            raise ValueError(f"{src}: its `env` sets `{name}`, which the leaf's commands need as "
+                             "the driver has it, so the policy can neither withhold it nor let "
+                             f"that file set it: {_MOVE_SETTING}")
+    permissions = settings.get("permissions", {})
+    if rule := leaf_confine._rule_writing_outside(permissions.get("allow", []), Path(cfg.root)):
+        raise ValueError(f"{src}: its `permissions.allow` lists {leaf_confine._quoted(rule)}, "
+                         f"{leaf_confine._WRITES_OUTSIDE.format(cfg.root)}: {_MOVE_SETTING}")
+    if rule := leaf_confine._exception_rule(permissions.get("deny", [])):
+        raise ValueError(f"{src}: its `permissions.deny` lists {leaf_confine._quoted(rule)}, "
+                         f"{leaf_confine._TAKES_OUT}: {_MOVE_SETTING}")
+    dirs: list[Path] = []
+    for entry in permissions.get("additionalDirectories", []):
+        found = ([home / entry[2:] for home in leaf_confine._credential_homes()]
+                 if entry == "~" or entry.startswith("~/") else [Path(cfg.root) / entry])
+        for what, held in (("instance root", cfg.root), ("bundles", cfg.bundle_root)):
+            if any(_inside(Path(held), p) for p in found):
+                raise ValueError(
+                    f"{src}: `permissions.additionalDirectories` lists "
+                    f"{leaf_confine._quoted(entry)}, which holds the {what} ({held}). The policy "
+                    "denies writing to each directory listed there, and the leaf could not "
+                    f"write its two texts: {_MOVE_SETTING}")
+        dirs += found
+    return _TrackedSettings(env, tuple(dirs))
+
+
+def _publisher_refusal(cfg: Config) -> str:
+    """Why a claude publisher must not start with this configuration, or ``""``: its argv or
+    keys (:func:`leaf_confine._seed_undoing_argv`), a variable of the flow's environment (named,
+    never its value) or the instance's tracked settings (:func:`_publisher_settings`) could undo
+    its policy. Read before anything is built, and by ``pdca doctor``."""
+    if why := leaf_confine._seed_undoing_argv(cfg.publisher, _PUBLISHER_OPTIONS, Path(cfg.root)):
+        return why
+    if why := leaf_confine._unconfinable_env(os.environ):
+        return why
+    for name, why in leaf_confine._UNHOOKED_ENV.items():
+        if os.environ.get(name):
+            return (f"the flow's environment sets `{name}`, {why}, so the leaf's guard hook would "
+                    "not run; unset it for the flow")
+    try:
+        _publisher_settings(cfg)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    return ""
+
+
+def _publisher_platform_problem(platform: str | None = None) -> str:
+    """Why this platform has no Claude Code sandbox at all, or ``""``: it has one on Linux and on
+    macOS. Whether Linux's can start here is asked separately (``pdca doctor``'s checks)."""
+    platform = platform or sys.platform
+    if platform.startswith(("linux", "darwin")):
+        return ""
+    return f"Claude Code has no sandbox on this platform ({platform})"
+
+
+def _publisher_not_started(d: Path, why: str) -> None:
+    """Say on stderr, in one line, why a claude publisher was not started and the ways out.
+    Publish then stops with the two texts missing."""
+    said = " ".join(why.split()).rstrip(".")
+    print(f"leaves: the publisher leaf is not started: the harness cannot confine it: {said}. "
+          "Fix that and publish again. Or write "
+          f"{' and '.join(str(d / name) for name in _PUBLISHER_TEXTS)} yourself and publish "
+          "again. Or set `[leaves.publisher] sandbox = false` in pdca.toml: the leaf then runs "
+          "with no sandbox, and can read your keys and credential files.", file=sys.stderr)
+
+
+def _publisher_write_denies(d: Path, cfg: Config, policy: Path, state: str,
+                            dirs: tuple[Path, ...]) -> list[Path]:
+    """Every path a confined publisher's policy denies writing to: ``policy`` itself, each entry
+    the instance root, the bundle root and this bundle ``d`` hold now, by name, ``dirs``,
+    :data:`_PUBLISHER_ALWAYS_DENIED`, and the git dir and the common one git finds from each of
+    those three directories (:func:`leaf_confine._repositories`): in a linked worktree both are in
+    the main repository, where Claude Code lets the leaf's commands write to the common one. Left
+    out: the two texts, this session's ``/handoff`` state file (``state``, ``""`` for none) and
+    every directory above one of them, which is opened up instead: a deny wins over any allow, so
+    none of those could be given back.
+
+    So the leaf cannot rewrite what is there now and something with the operator's environment
+    runs or reads later: the guard hook, the driver, a gate, publish's ``host_ci`` rows on
+    ``patch.diff``. It CAN still make a new name in the instance root, the bundle root or this
+    bundle, and move a directory left out or swap a link to one: a ``json.py`` in the instance
+    root is imported by the next driver started from there, a ``stack-base`` in the bundle
+    changes what publish pushes. No deny here can cover that, as one on the directory would take
+    the two texts too (docs 03). A link that leads to a path left out, or above one, is left out
+    too: Claude Code applies a rule where the link leads. What it leads to is denied under its
+    own name.
+
+    Raises ``ValueError`` when a deny would cover a path left out all the same (a name that
+    differs from it only by case or by a glob character, one of
+    :data:`_PUBLISHER_ALWAYS_DENIED` that holds one, a link to one, a git dir that holds the
+    instance root), when one of the two texts is itself a link to where the leaf may not write, when
+    a ``.git`` file does not say where it leads, or when a deny would not hold
+    (:func:`_undeniable`), and ``OSError`` when a directory cannot be listed: what is in it could
+    not be denied."""
+    root, bundles = Path(cfg.root), Path(cfg.bundle_root)
+    kept = [s / name for s in _plain(d) for name in _PUBLISHER_TEXTS]
+    if state:
+        kept += [s / Path(state).name for s in _plain(Path(state).parent)]
+    spelled = [str(path) for path in kept]
+    denied = [policy, *(root / name for name in _PUBLISHER_ALWAYS_DENIED), *dirs]
+    opened: set[str] = set()
+
+    def open_up(directory: Path) -> None:
+        if (physical := os.path.realpath(directory)) in opened:
+            return
+        opened.add(physical)
+        for name in sorted(os.listdir(directory)):
+            path = directory / name
+            if os.path.abspath(path) in spelled:
+                continue                                   # one of the files left out
+            if not any(leaf_confine._holds(str(s), spelled) for s in _plain(path)):
+                denied.append(path)
+            elif not path.is_symlink():
+                open_up(path)
+
+    for directory in (root, bundles, d):
+        open_up(directory)
+        for repository in leaf_confine._repositories(directory):
+            denied += [repository.own, repository.common]
+    denied = list(dict.fromkeys(denied))
+    for text in (d / name for name in _PUBLISHER_TEXTS):
+        target = Path(os.path.realpath(text))
+        if text.is_symlink() and (
+                not (_inside(target, root) or _inside(target, d))
+                or any(leaf_confine._reaches(leaf_confine._rule_path(str(s)), str(target))
+                       for path in denied for s in _plain(path))):
+            raise ValueError(f"{text} is a link to {target}, which the policy does not let the "
+                             "leaf write, so it could not write that text: remove the link")
+    for path in denied:
+        for s in _plain(path):
+            written = leaf_confine._rule_path(str(s))
+            for held in spelled:
+                if leaf_confine._reaches(written, held):
+                    raise ValueError(f"denying {path} for writing would deny {held} too, which "
+                                     "the leaf must write")
+    if why := _undeniable(denied):
+        raise ValueError(why)
+    return denied
+
+
+def _not_utf8(path: str) -> bool:
+    """Whether ``path`` holds a byte that is not valid UTF-8, which Python reads as a lone
+    surrogate. JSON can carry one, but a program that encodes the path again, as Claude Code has
+    to, gets another name: a deny written for it matches nothing there."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _undeniable(denied: list[Path]) -> str:
+    """Why the policy could not deny writing to one of ``denied`` on this host, naming the first
+    such path, or ``""``. It lists each one literally, as the claude builder's does. A name that is
+    not valid UTF-8 matches nothing on any platform (:func:`_not_utf8`). And on Linux Claude Code's
+    sandbox leaves out a write path with a glob character (:data:`leaf_confine._PATH_GLOB`); on
+    macOS it takes patterns, and has the one in the path's ``Edit`` rule."""
+    for path in (str(s) for path in denied for s in _plain(path)):
+        if _not_utf8(path):
+            return (f"{path} must not be written, and its path is not valid UTF-8, so a deny of it "
+                    "would match nothing: rename it")
+        if sys.platform.startswith("linux") and leaf_confine._PATH_GLOB.search(path):
+            return (f"{path} must not be written, and its path holds a character that Claude Code "
+                    "reads as a pattern. On Linux its sandbox takes no pattern for writing, so the "
+                    "leaf's commands could still write there: rename it")
+    return ""
+
+
+def _covers(pattern: str, path: str) -> bool:
+    """Whether a read deny for ``pattern`` (absolute, a gitignore pattern as Claude Code matches
+    one, case aside) takes all of the directory ``path``: it names it or a directory above it,
+    or everything in one of those (``/**``, ``/*``). A pattern that takes only some of what is in
+    it (``<path>/**/.env``) does not."""
+    rule = [re.sub(r"\\(.)", r"[\1]", part) for part in pattern.casefold().split("/") if part]
+    parts = [part for part in path.casefold().split("/") if part]
+    if rule and not rule[-1].strip("*"):    # each entry in a directory: all of it
+        rule.pop()
+    while rule and rule[-1] == "**":
+        rule.pop()
+
+    def match(r: int, p: int) -> bool:
+        if r == len(rule):
+            return True
+        if rule[r] == "**":
+            return any(match(r + 1, q) for q in range(p, len(parts) + 1))
+        return p < len(parts) and fnmatch.fnmatchcase(parts[p], rule[r]) and match(r + 1, p + 1)
+
+    return match(0, 0)
+
+
+def _read_patterns(rule: str, root: Path) -> list[str]:
+    """The absolute patterns a ``Read(...)`` deny stands for in a leaf that runs in ``root``:
+    ``//abs`` as it is, ``~/x`` under each home, anything else from ``root``, where in a deny one
+    name alone matches at any depth, and so does one with only ``/**`` after it
+    (code.claude.com/docs/en/permissions, "How deep a pattern matches"). ``.`` and ``..`` are no
+    names: they stand for ``root`` and the directory above it."""
+    found = re.fullmatch(r"(?s)\s*Read\((.+)\)\s*", rule)
+    if found is None:
+        return []
+    spec = found[1]
+    if spec.startswith("//"):
+        return ["/" + spec.lstrip("/")]
+    if spec == "~" or spec.startswith("~/"):
+        return [f"{leaf_confine._rule_path(str(s)).rstrip('/')}{spec[1:]}"
+                for home in leaf_confine._credential_homes() for s in _plain(home)]
+    spec = spec.removeprefix("./")
+    name = spec.rstrip("/").removesuffix("/**")
+    if "/" not in name and name not in (".", ".."):
+        spec = f"**/{spec}"
+    return [f"{leaf_confine._rule_path(str(s)).rstrip('/')}/{spec.lstrip('/')}"
+            for s in _plain(root)]
+
+
+def _as_applied(pattern: str) -> list[str]:
+    """``pattern``, and with the part before its first wildcard where links lead: Claude Code
+    applies a rule there too (:func:`leaf_confine._physical_twin`)."""
+    parts = pattern.split("/")
+    cut = next((i for i, part in enumerate(parts) if leaf_confine._PATH_GLOB.search(part)),
+               len(parts))
+    head = os.path.realpath("/".join(parts[:cut]) or "/").rstrip("/")
+    return [pattern, "/".join([head, *parts[cut:]])]
+
+
+def _unreadable_to_leaf(policy: dict, carried: list[str], root: Path,
+                        needs: list[tuple[str, Path]]) -> str:
+    """Why the leaf could not read one of the directories it ``needs`` under ``policy``, or
+    ``""``: a rule of ``carried`` (the ``Read`` denies from the operator's own settings) or a
+    ``denyRead`` path, theirs or the harness's, takes all of it (:func:`_covers`). A ``denyRead``
+    one does not where an ``allowRead`` gives it back, which wins in Claude Code."""
+    box = policy["sandbox"]["filesystem"]
+    denies = [(rule, pattern, False) for rule in carried for pattern in _read_patterns(rule, root)]
+    denies += [(path, path, True) for path in box["denyRead"]]
+    applied = [(shown, spelled, commands) for shown, pattern, commands in denies
+               for spelled in _as_applied(pattern)]
+    for what, where in needs:
+        for spelling in leaf_confine._spellings_along(where):
+            given_back = any(leaf_confine._holds(path, [spelling])
+                             for path in box.get("allowRead", []))
+            for shown, pattern, commands in applied:
+                if not (commands and given_back) and _covers(pattern, spelling):
+                    return (f"the read deny {leaf_confine._quoted(shown)} covers {what} ({where}), "
+                            "which the leaf has to read; if it is one of your own, narrow it in "
+                            f"{_operator_files(root)}")
+    return ""
+
+
+def _operator_files(root: Path) -> str:
+    """The settings files of the operator's own whose denies the policy carries, for a message:
+    those that are there, as a deny can only stand in one of them."""
+    files = [str(src) for src, _ in leaf_confine._operator_settings(
+        leaf_confine._credential_homes(), root) if os.path.exists(src)]
+    return " or ".join(files) or "your own Claude Code settings"
+
+
+def _publisher_policy(d: Path, cfg: Config, *, env: dict[str, str], dest: Path, state: str,
+                      copy: Path | None) -> dict:
+    """The Claude Code settings a claude publisher runs under (#929), to be handed over as
+    ``dest``. It grants nothing:
+
+    * the sandbox on and fail-closed (:data:`_PUBLISHER_SANDBOX`), with no exemption and no
+      network grant, whatever ``[leaves.sandbox]`` says: those are for the Check leaves;
+    * ``sandbox.credentials.envVars`` — every name in ``env``, the environment the leaf starts
+      with, but those the policy keeps (:func:`_publisher_keeps`);
+      :data:`leaf_confine._DENIED_ENV_VARS`; and what the tracked settings' ``env`` sets. The
+      CLI's own process keeps them all;
+    * the credential files, for the commands and the Read tool, and what the operator's own
+      settings, which the leaf does not load, deny reading (:func:`leaf_confine._deny_credentials`,
+      :func:`leaf_confine._carry_operator_denies`; not a best effort here: a file or a read deny of
+      theirs that cannot be carried over stops the leaf). The folder the CLI saves this leaf's
+      oversized outputs in is not denied by name, since the leaf's cwd is the instance root, where
+      earlier sessions may have made it, unless every session shares one
+      (:data:`leaf_confine._SHARED_FOLDER_VAR`);
+    * ``Edit`` rules and ``denyWrite`` for what :func:`_publisher_write_denies` lists, and no
+      file tool writing outside the working directories.
+
+    Raises ``ValueError`` when a deny covers what the leaf needs, names a variable the policy
+    keeps or would match nothing (:func:`_not_utf8`), and whatever building one raises: the caller
+    starts no leaf without this policy."""
+    root = Path(cfg.root)
+    tracked = _publisher_settings(cfg)
+    policy: dict = {"sandbox": dict(_PUBLISHER_SANDBOX)}
+    shared = leaf_confine._SHARED_FOLDER_VAR
+    leaf_confine._deny_credentials(            # an empty value shares nothing
+        policy, own_cwd=None if env.get(shared) or tracked.env.get(shared) else root)
+    ours = set(policy["permissions"]["deny"])
+    leaf_confine._carry_operator_denies(policy, root)
+    needs = [("the instance root", root), ("this bundle", d)]
+    if copy is not None:
+        needs.append(("the copy of the target", copy))
+    if why := _unreadable_to_leaf(
+            policy, [rule for rule in policy["permissions"]["deny"] if rule not in ours],
+            root, needs):
+        raise ValueError(why)
+    if odd := next(filter(_not_utf8, policy["sandbox"]["filesystem"]["denyRead"]), ""):
+        raise ValueError(f"{odd} must not be read, and its path is not valid UTF-8, so a deny of "
+                         "it would match nothing: rename it")
+
+    listed = [var["name"] for var in policy["sandbox"]["credentials"]["envVars"]]
+    for name in listed:                       # the harness's own list names none the policy keeps
+        if _publisher_keeps(name):
+            raise ValueError(f"a deny of your own in `sandbox.credentials.envVars` names `{name}`, "
+                             "which the leaf's commands need as the driver has it; "
+                             f"take it out of {_operator_files(root)}")
+    withheld = [name for name in env if not _publisher_keeps(name)]
+    policy["sandbox"]["credentials"]["envVars"] = [
+        {"name": name, "mode": "deny"}
+        for name in dict.fromkeys([*listed, *sorted(withheld), *tracked.env])
+        if _ENV_IDENTIFIER.fullmatch(name)]
+
+    denied = _publisher_write_denies(d, cfg, dest, state, tracked.dirs)
+    policy["sandbox"]["filesystem"]["denyWrite"] = list(dict.fromkeys(
+        str(s) for path in denied for s in _plain(path)))   # no pattern here (`_undeniable`)
+    permissions = policy["permissions"]
+    permissions["deny"] = list(dict.fromkeys(
+        [*permissions["deny"], *(rule for path in denied
+                                 for rule in leaf_confine._edit_rules(path))]))
+    permissions["blockWritesOutsideWorkingDirectories"] = True
+    return policy
+
+
+def _write_publisher_policy(dest: Path, data: bytes) -> None:
+    """Write the policy. Apart from its read-back, so each can be shown to fail on its own."""
+    dest.write_bytes(data)
+
+
+def _publisher_policy_argv(d: Path, cfg: Config, *, env: dict[str, str], dest: Path, state: str,
+                           copy: Path | None) -> list[str]:
+    """Build the policy (:func:`_publisher_policy`), write it to ``dest``, read it back, and
+    return the flags that put it in force: only the instance's tracked settings beside it, never
+    the operator's own, and no MCP server, whose tools act outside the sandbox. ``--settings``
+    is last, as it takes one value: an option taking a list there would eat the seed prompt.
+
+    :class:`leaf_confine._LeafNotSpawned` when any of it fails, whatever the failure is. Older
+    Claude Code versions ignore, without a word, a settings file they cannot load under ``-p``,
+    so the leaf is never started on one the driver has not read back as it wrote it."""
+    step = "build"
+    try:
+        policy = _publisher_policy(d, cfg, env=env, dest=dest, state=state, copy=copy)
+        data = (json.dumps(policy, indent=2) + "\n").encode("utf-8")
+        step = "write"
+        _write_publisher_policy(dest, data)
+        step = "read back"
+        if dest.read_bytes() != data:
+            raise ValueError("it does not hold what the driver wrote")
+    except Exception as exc:  # noqa: BLE001 — whatever it is: no policy, no leaf
+        raise leaf_confine._LeafNotSpawned(
+            f"the driver could not {step} its sandbox policy ({type(exc).__name__}: {exc})"
+            if not (step == "build" and isinstance(exc, ValueError)) else str(exc)) from exc
+    return [*leaf_confine._CLAUDE_SCOPE_ARGV, "--strict-mcp-config", "--settings", str(dest)]

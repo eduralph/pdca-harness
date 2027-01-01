@@ -136,10 +136,10 @@ The offline rehearsal in [step 02](02-rehearse-offline.md) needs only Python
   project's gates will differ — you define them in
   [step 01](01-render-and-integrate.md).
 - `git` and (for publishing) the `gh` CLI.
-- On Linux, **bubblewrap** and **socat**: a Claude builder and a Claude Check
-  leaf run in a sandbox the driver sets up. `pdca doctor` reports both, and
-  `sudo make sandbox-install` lets the sandbox start on a host whose AppArmor
-  blocks it ([step 05](05-check.md#the-leaf-sandbox)).
+- On Linux, **bubblewrap** and **socat**: a Claude builder, a Claude Check leaf
+  and a Claude publisher run in a sandbox the driver sets up. `pdca doctor`
+  reports both, and `sudo make sandbox-install` lets the sandbox start on a host
+  whose AppArmor blocks it ([step 05](05-check.md#the-leaf-sandbox)).
 
 New to the harness? Start with [step 00](00-introduction.md) for the *why*. Ready
 to set it up? Go to [step 01](01-render-and-integrate.md). Just want to see the

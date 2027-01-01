@@ -1,10 +1,10 @@
 """What git reads in a target checkout, read before a publisher session and again after it, so
 that publish can tell whether anything there changed while the session was open (issue #933).
 
-The publisher leaf runs unsandboxed with Bash (``leaves.run_publish``) and can reach the
-checkout by its path. A ``core.fsmonitor``, a ``filter.<name>.clean`` or a hook it leaves
-there would run under publish's own git, with the operator's forge credential. So the driver
-reads what git reads there (:class:`_Reader`):
+The publisher leaf runs with Bash (``leaves.run_publish``) and can reach the checkout by its
+path; only a confined claude one is in a sandbox (#929). A ``core.fsmonitor``, a
+``filter.<name>.clean`` or a hook it leaves there would run under publish's own git, with the
+operator's forge credential. So the driver reads what git reads there (:class:`_Reader`):
 
 * **Before a session starts** (:func:`before_session`), in every checkout the session can
   reach and publish may later write to. This baseline is what was there before the FIRST

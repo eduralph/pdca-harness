@@ -30,9 +30,9 @@ toolchain is only checked if you declare it — see the last bullet.)
   `codex` — for a *live* `flow`; the `--rehearse` / stub slice needs none. `make install`
   auto-installs a backend with an official installer (currently `claude`); for others (e.g.
   `codex`) it reports the CLI as missing with a hint, and you install it yourself.
-- on Linux, **bubblewrap** and **socat** — the sandbox a Claude builder and a Claude Check
-  leaf run in. `{{ cli_name }} doctor` reports them; where AppArmor blocks the sandbox (Ubuntu
-  24.04 and later), run `sudo make sandbox-install` once.
+- on Linux, **bubblewrap** and **socat** — the sandbox a Claude builder, a Claude Check leaf
+  and a Claude publisher run in. `{{ cli_name }} doctor` reports them; where AppArmor blocks
+  the sandbox (Ubuntu 24.04 and later), run `sudo make sandbox-install` once.
 - whatever your **gates** shell out to (`pdca.toml` `[[gates.checks]]`) — provision it via
   `[install].extra_bootstrap` (survives `copier update`). Note `make install-check` doesn't run
   that command; declare the tools as `[[doctor.checks]]` rows so `{{ cli_name }} doctor` verifies them.

@@ -43,7 +43,7 @@ real answers.
 | `scripts/bootstrap-tools.sh [--check]` | What `make install` and `make install-check` call. Ships verbatim from the template; your toolchain goes in `scripts/bootstrap-tools.d/*.sh` and `[install].extra_bootstrap`. | [01](01-render-and-integrate.md#make-install--provision-every-tool-flow-needs) |
 | `pwsh -File scripts/install.ps1` | Windows: the equivalent of `make install` plus `make setup`, where GNU make is not standard. | [01](01-render-and-integrate.md#1d-install--doctor-verify-the-toolchain) |
 | `make sandbox-install` / `make sandbox-uninstall` | Opt-in, needs `sudo`: runs `scripts/install-leaf-sandbox.sh` (`--uninstall`), which lets Claude Code's leaf sandbox start on a host whose AppArmor restricts user namespaces (Ubuntu 24.04 and later). It installs a `bwrap` copy with an AppArmor `userns` grant for that one path; a failed run puts the host back as it was. `scripts/install-leaf-sandbox.sh --print` shows every file it would install, without root. `make install` never runs it. | [05](05-check.md#the-leaf-sandbox) |
-| `make setup` | One-time, Claude leaves only: writes the gitignored `.claude/settings.local.json` granting the interactive leaves read of the sibling workspace and `/tmp`, so they don't prompt per file. Permissions, not trust — the first interactive `pdca flow` still asks once to trust the project. | [01](01-render-and-integrate.md#make-setup--grant-the-interactive-claude-leaves-workspace-read) |
+| `make setup` | One-time, Claude leaves only: writes the gitignored `.claude/settings.local.json` granting the interactive leaves read of the sibling workspace and `/tmp`, so they don't prompt per file (a claude publisher in its sandbox does not load that file). Permissions, not trust — the first interactive `pdca flow` still asks once to trust the project. | [01](01-render-and-integrate.md#make-setup--grant-the-interactive-claude-leaves-workspace-read) |
 | `pdca doctor [--strict]` | Reports every prerequisite — derived from `pdca.toml` plus your `[[doctor.checks]]` rows — and changes nothing. Run it after `make install` and whenever a red gate might be a missing tool. Full contract [below](#pdca-doctor--report-every-prerequisite-change-nothing). | [01](01-render-and-integrate.md#pdca-doctor--verify-prerequisites-change-nothing) |
 | `make check` | The fast offline self-test: the driver's unit tests (`python3 -m unittest discover -s tests`), about a second. | [02](02-rehearse-offline.md) |
 | `make` / `make test` | `check`, then a full driver cycle on a throwaway bundle with stub leaves — `init-issue selftest` and `run selftest` under `PDCA_LEAVES_MODE=stub`. Inspect `results/issue_selftest/`. | [02](02-rehearse-offline.md) |
@@ -481,10 +481,16 @@ config:
   `WARN` once `[leaves.reviewer] same_family_reason` records why; `WARN` when
   they, or the reviewer and a builder rung, cannot be told to be different
   vendors ([05](05-check.md#the-reviewers-vendor));
+- a `publisher sandbox` row for a command-mode publisher: `OK` when it runs under the
+  claude publisher's policy; REQUIRED `MISSING`, with publish's own reason, when its `argv`,
+  the environment or the tracked `.claude/settings.json` would stop it; `WARN` when it
+  runs without one, by `[leaves.publisher] sandbox = false` or its family. On macOS the
+  `OK` row says that the sandbox is unproven there
+  ([03](03-plan.md#stop-discipline));
 - the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
   a sandbox that must start (not on macOS, whose sandbox needs neither) —
-  every claude Check leaf the harness confines, a claude plan reviewer, a
-  bounded `[leaves.sandbox]` exemption — REQUIRED, because without them that
+  every claude Check leaf the harness confines, a claude plan reviewer, a claude
+  publisher, a bounded `[leaves.sandbox]` exemption — REQUIRED, because without them that
   sandbox cannot start and the leaf refuses to run. A codex leaf does not count:
   its posture row covers its own sandbox.
   Both are looked up on the `PATH` a claude leaf gets, which puts the
