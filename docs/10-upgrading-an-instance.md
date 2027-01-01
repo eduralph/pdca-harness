@@ -217,6 +217,20 @@ it may ask before it reads a sibling directory.
 `[leaves.publisher] sandbox = false` keeps the old behaviour. A publisher of another family
 runs as before, and every publish now says that it is not confined.
 
+**A relative `[gates] runner` is always the instance's file (issue #1293).** It is now looked
+up from the instance root in every gate path, and the first word of any runner has to name an
+executable. Three kinds of runner that worked are a configuration error now, and their rows fail
+([05](05-check.md#the-gates-run-automatically)):
+
+- **A script of the target repo** that only `host_ci` rows used, such as `runner = "./gradlew"`.
+  Give the row its own command: `cmd = "./gradlew check"`.
+- **A path the shell has to expand**, with a variable or a wildcard in it: `/opt/$ARCH/x.sh`.
+  Write the path out, or give the row its own `cmd`.
+- **A runner that starts with the shell's `.` command**, such as
+  `. ./engine/env.sh && cargo xtask`. The row says `delegated runner '.' not found on PATH`;
+  there is nothing to install. Put the line into an executable script of the instance and name
+  that as the runner, or give the row its own `cmd`.
+
 **Merge mode refuses fork PRs (issue #806).** An operator who used
 `wave_mode = "merge"` to merge fork PRs into an upstream they hold merge rights on
 is now refused, and merges those PRs by hand.

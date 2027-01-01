@@ -128,7 +128,15 @@ their base (`publish.held_base_refusal`).
 
 **A stopped run.** The run still stops when going on would build on work nobody reviewed: a
 fold whose base or bundle branch would undo work on the line (#623, #673), a carried branch
-rewritten mid-run (#685, #695), or a broken shared integration worktree.
+rewritten mid-run (#685, #695), or a broken shared integration worktree. With
+`[driver].regate_between_waves`, so it does when the repo-scoped gates, run on the folded line,
+fail or reach no verdict (#1060). A re-gate of the line that carries finished prerequisites holds
+their dependents instead. In both cases the message names the gates and the commit, and the full
+output of the rows that ran is under `process/regate-logs/`, in a directory of its own per re-gate
+(#1251). When no row ran a command, or no log could be written, none is kept: the message says
+why, and is the only evidence. The logs are kept for a person; the driver never reads them. A
+`[gates] runner` that cannot be started stops or holds in the same way, but when no gating row
+failed for another reason the message calls it a configuration error (#1293).
 
 **An interrupted run.** Running the same command again resumes every bundle from its files.
 Around the builder, a sizer pass, the gate rows and the sign-off session those files are not

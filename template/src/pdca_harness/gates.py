@@ -43,7 +43,13 @@ bundle-scoped :func:`run_gates` additionally carries ``log`` (the bundle-relativ
 its full-output evidence log, ``gate-logs/<rule_id>.log``) and ``duration_secs`` (issue
 #370) — additive keys, existing consumers unchanged. When that evidence log could NOT be
 written, the row instead carries ``log_error`` (the reason) so a persistence failure is
-never silent — the verdict itself is unaffected either way. ``result`` ∈
+never silent — the verdict itself is unaffected either way. The rows of a between-waves
+re-gate that is not green carry them too, ``log`` as an absolute path under
+:data:`REGATE_LOGS_DIR`, and one of them that never ran a command carries ``no_command``
+instead (:func:`run_integration`, #1251). A row that failed because its ``[gates] runner``
+cannot be started carries ``runner_error``, the runner as configured or ``unset``: nothing was
+run, so it is a configuration error, not a finding (:func:`runner_misconfigured`, #1293).
+``result`` ∈
 ``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``none``. A ``none`` row is a
 judgment cell decided by the reviewer + human (docs 04 §judgment cell); it is listed for
 matrix alignment and never gates. A **gating** ``unverifiable`` row is not a failure, but
@@ -80,15 +86,17 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -122,6 +130,9 @@ DEFERRED_MARKER = "PDCA-DEFERRED:"
 # Defined in `state` (next to the archive list that moves it per round) — re-exported
 # here because gates is the writer.
 GATE_LOGS_DIR = state.GATE_LOGS_DIR
+# Where, under `process_dir`, each integration re-gate that is not green keeps its rows' output
+# in a directory of its own (#1251). For a person to read: the driver never reads it back.
+REGATE_LOGS_DIR = "regate-logs"
 
 # The settled round (issue #1040): a deferred row is recorded PENDING with PENDING_EVIDENCE,
 # and the round's pin goes under SETTLE_KEY (`lane_base`, `verify_base`, `patch_sha256`). The
@@ -555,6 +566,15 @@ def run_integration(cfg: Config, worktree_path: Path, *, hold_lock: bool = True)
     caller STOPs before building the next wave on it, and so does one with no verdict
     (``overall`` ``unverifiable``, #1060). Never writes a frozen record.
 
+    A re-gate that is not green keeps its evidence (#1251, :func:`_keep_regate_logs`): the
+    caller stops or holds on it and the tree is swept, so its rows' output is written under
+    ``cfg.process_dir`` once the verdict is known, after the last row's command. The result
+    then carries, besides the record's own keys, ``commit`` (the tree's HEAD before the first
+    row, None when unknown), ``log_dir`` (the absolute directory, None when nothing was kept)
+    and ``log_note`` (why nothing was, or what else is left there). A configured row that never
+    ran a command (a misconfigured delegation) has no output to keep, so it is marked
+    ``no_command``: its evidence line is all there is of it. A green re-gate writes nothing.
+
     Runs under the tree's lifecycle lock (#297 review round 6): a concurrent
     ``pdca sweep`` — or another flow's publish-boundary sweep — must not remove the
     worktree mid-gate and invalidate this re-gate's result. ``hold_lock=False`` is
@@ -572,9 +592,88 @@ def run_integration(cfg: Config, worktree_path: Path, *, hold_lock: bool = True)
                 raise integrate.IntegrationError(
                     f"could not take the integration lock next to {worktree_path.name} "
                     f"— the re-gate cannot attest an unserialized tree")
+        # Read before the first row: a row's shell could move HEAD (#1251).
+        line, commit = _line_and_commit(worktree_path)
+        started = datetime.now(timezone.utc)
+        logs: list = []
         rows = _run_checks(cfg, cwd=worktree_path, bundle=None, scopes=("repo",),
-                           worktree_override=worktree_path)
-    return _finalize(rows, name="integration", write_to=None)
+                           worktree_override=worktree_path, collect=logs)
+    result = _finalize(rows, name="integration", write_to=None)
+    if result["overall"] != "pass":
+        log_dir, note = _keep_regate_logs(cfg, logs, line=line, commit=commit, started=started)
+        result.update({"commit": commit, "log_dir": log_dir, "log_note": note})
+        ran = {id(row) for row, _label, _kw in logs}
+        for row in rows:
+            if row["result"] != "none" and id(row) not in ran:   # `none`: no gate configured
+                row["no_command"] = True
+    return result
+
+
+def _line_and_commit(tree: Path) -> tuple[str | None, str | None]:
+    """The branch checked out in ``tree`` and its commit, each None when it cannot be told:
+    ``tree`` is not itself the top of a git checkout (one that merely lies inside another is
+    not that one's), or git cannot read it. Never raises."""
+    try:
+        r = subprocess.run(["git", "-C", str(tree), "rev-parse", "--show-toplevel", "HEAD",
+                            "--symbolic-full-name", "HEAD"], capture_output=True)
+        *top, commit, ref = os.fsdecode(r.stdout).splitlines()
+        if r.returncode != 0 or not os.path.samefile("\n".join(top), tree):
+            return None, None
+    except Exception:  # noqa: BLE001 — no git, no such tree, too few lines: it is unknown
+        return None, None
+    head = "refs/heads/"
+    return (ref.removeprefix(head) if ref.startswith(head) else None), commit
+
+
+def _keep_regate_logs(cfg: Config, logs: list, *, line: str | None, commit: str | None,
+                      started: datetime) -> tuple[str | None, str]:
+    """Write the output of a re-gate's rows (``logs``, as :func:`_run_one` collects them) into
+    a new directory under ``process_dir``, never one that exists (#1251): the same line
+    re-gated at the same commit keeps both samples. Returns ``(absolute directory, note)``, or
+    ``(None, why)`` when no file was kept; the note is empty unless what was only staged could
+    not be removed. A row whose own log could not be written carries ``log_error``. No failure
+    here may touch the verdict or the caller's stop, so no ``Exception`` leaves it."""
+    if not logs:
+        return None, "no row ran a command, so there was no output to keep"
+    name = "-".join((re.sub(r"[^A-Za-z0-9._-]", "_", line or "unknown-line")[-100:],
+                     commit[:12] if commit else "unknown-commit",
+                     started.strftime("%Y%m%dT%H%M%SZ")))
+    try:
+        root = Path(os.path.abspath(cfg.process_dir / REGATE_LOGS_DIR))
+        root.mkdir(parents=True, exist_ok=True)
+        for n in itertools.count(1):
+            log_dir = root / (name if n == 1 else f"{name}-{n}")
+            try:
+                log_dir.mkdir()
+                break
+            except FileExistsError:   # an earlier re-gate's, same second: never reused
+                continue
+    except Exception as exc:  # noqa: BLE001 — evidence never breaks the re-gate
+        return None, f"its output could not be kept: {_reason(exc)}"
+    # Each log is written aside and moved in whole: a write that fails part-way (a full disk)
+    # leaves no cut-off file among the kept ones, nor harms an earlier row's of the same name.
+    part = log_dir / ".part"
+    for entry in logs:
+        row = entry[0]
+        try:
+            _write_logs(part, [entry], shown=str(log_dir))
+            if row.get("log"):
+                os.replace(part / Path(row["log"]).name, row["log"])
+        except Exception as exc:  # noqa: BLE001 — this row's log only; the others are written
+            row.pop("log", None)
+            row["log_error"] = f"could not write its log: {_reason(exc)}"
+    kept = any(row.get("log") for row, _label, _kw in logs)
+    # What is kept is settled now. The rest is tidying: whatever it raises is only said. (Not
+    # ``ignore_errors``: it hides why, and does not cover all that rmtree raises.)
+    spent, left = part if kept else log_dir, ""   # made above, and holding no log that is kept
+    try:
+        shutil.rmtree(spent)
+    except Exception as exc:  # noqa: BLE001 — neither the verdict nor the stop waits on it
+        left = (f"what is left in {spent} may be incomplete and could not be removed: "
+                f"{_reason(exc)}")
+    if kept:
+        return str(log_dir), left
+    return None, "no row's log could be written" + (f"; {left}" if left else "")
 
 
 def run_gates_dry(d: Path, cfg: Config) -> dict:
@@ -657,7 +756,10 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
                 worktree_override: Path | None = None,
                 log_dir: Path | None = None, confirm: bool = False,
                 settled: frozenset[str] = frozenset(),
-                record: dict | None = None, watch: _Watch | None = None) -> list[dict]:
+                record: dict | None = None, watch: _Watch | None = None,
+                collect: list | None = None) -> list[dict]:
+    # ``collect`` (issue #1251): without a ``log_dir``, gets each row's evidence log for the
+    # caller to write (or not) once it knows the verdict (:func:`run_integration`).
     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
     # working-tree and integration re-gates keep one run per row, so a red there blocks
@@ -709,7 +811,7 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
     # outputs mid-command; released by :func:`_rows_on`. A busy lane (an in-flight Do, another
     # gate run) raises WorktreeError → the same fail-closed red as a mismatched tree.
     rows_on = contextlib.ExitStack()
-    logs: list | None = [] if log_dir is not None else None   # written once the rows are done
+    logs: list | None = [] if log_dir is not None else collect   # written after the rows
     try:
         wt, run = rows_on.enter_context(_rows_on(
             cfg, bundle, worktree_override,
@@ -789,7 +891,7 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
                                    "else writes to the bundle.")
         record.update({"lane_base": pin.get("base"), "verify_base": verify_pin,
                        "patch_sha256": digest})
-    if logs is not None:
+    if log_dir is not None:
         # One evidence set per Check run (issue #370): clear the previous run's logs, so
         # gate-logs/ holds exactly THIS run's files — a check since removed from the config
         # leaves no stale log masquerading as current evidence. Written only now, after both
@@ -1551,39 +1653,123 @@ class _Watch:
                 f"reads {now}.{distrust}{rerun}{self._judged()}")
 
 
-def _write_logs(log_dir: Path, logs: list) -> None:
+def _write_logs(log_dir: Path, logs: list, *, shown: str = GATE_LOGS_DIR) -> None:
     """Write each row's evidence log (#370) — only once its rows are done and nothing else is
     shown to have changed the bundle (#909) — and give the row its ``duration_secs`` and then
     ``log`` or ``log_error`` key, as each row has always had them. A log that could not be
-    written is named on stderr, never silently (#370 iteration 2)."""
+    written is named on stderr, never silently (#370 iteration 2). ``shown`` is how a reader
+    reaches ``log_dir``: Check's bundle-relative name, or a re-gate's absolute path (#1251)."""
     for row, label, kw in logs:
-        rel, log_error = _write_gate_log(log_dir, **kw)
+        rel, log_error = _write_gate_log(log_dir, shown=shown, **kw)
         row["duration_secs"] = kw["duration"]  # additive keys — existing consumers unchanged
         if log_error is None:
-            row["log"] = rel                   # bundle-relative
+            row["log"] = rel                   # under ``shown``
         else:
             row["log_error"] = log_error
-            print(f"  ! gate {label}: evidence log {GATE_LOGS_DIR}/ not written — "
+            print(f"  ! gate {label}: evidence log {shown}/ not written — "
                   f"{log_error}", file=sys.stderr, flush=True)
 
 
-def _delegated_cmd(chk: dict, runner: str) -> tuple[str, str]:
+def runner_shown(runner: object) -> str:
+    """``[gates] runner`` as a message names it: as configured, or that it is unset (#1293)."""
+    if runner is None or (isinstance(runner, str) and not runner.strip()):
+        return "unset"
+    return f"'{runner}'" if isinstance(runner, str) else repr(runner)
+
+
+#: One piece of a shell word: plain characters, one escaped by ``\``, or a quoted run.
+_WORD_PIECE = re.compile(
+    r"""([^ \t\n|&;()<>'"\\]+)|\\(.)|'([^']*)'|"((?:[^"\\]|\\.)*)\"""", re.DOTALL)
+
+
+def _first_word(text: str) -> tuple[str, str]:
+    """``(word, rest)``: the first word of ``text`` as ``/bin/sh`` delimits and unquotes it, but
+    with nothing expanded, and what follows, as written. ``shlex.split`` is not that: to it an
+    operator does not end a word, so ``/x.sh>log`` would be a file of that name (#1293)."""
+    word, at = "", re.match(r"(?:[ \t\n]|\\\n)*", text).end()
+    while piece := _WORD_PIECE.match(text, at):
+        plain, escaped, single, double = piece.groups(default="")
+        # An escaped newline is a line continuation: it stands for nothing.
+        word += plain + escaped.strip("\n") + single + re.sub(
+            r'\\([$`"\\\n])', lambda m: m[1].strip("\n"), double)
+        at = piece.end()
+    return word, text[at:]
+
+
+def _runner_cmd(runner: object, root: Path) -> tuple[str, str]:
+    """``(runner, error)``: the runner as the shell is to start it, or why it cannot be (#1293).
+
+    A first word with a ``/`` is one file: a relative one is looked up from ``root``, the
+    instance root, whatever directory the row runs in and wherever this process does, so one
+    value names one script in every gate path. It must exist, be a file and be executable; that
+    is the whole rule, the content is not looked at. A bare name is looked up on PATH. All that
+    follows the first word is the shell's, as configured. Fail closed: a first word that is no
+    command to the shell, or resolves to no executable file, is an error, and nothing is run
+    in its place."""
+    shown = runner_shown(runner)
+    if shown == "unset":
+        return "", "check declares 'subcmd' but [gates] runner is unset"
+    if not isinstance(runner, str):
+        return "", f"[gates] runner {shown} is not a string"
+    try:
+        shlex.split(runner)         # only to refuse an unbalanced quote, wherever it is
+    except ValueError as exc:
+        return "", f"[gates] runner {shown} cannot be read: {exc}"
+    # Unquoted, a comment and a variable assignment are no command to the shell, also when a
+    # file has that very path (`#/x.sh`, `A=/x.sh`): it would run nothing, or the next word.
+    no_command = re.match(r"(#)|[A-Za-z_][A-Za-z0-9_]*=",
+                          runner.replace("\\\n", "").lstrip(" \t\n"))
+    if no_command:
+        return "", (f"[gates] runner {shown} starts with a "
+                    f"{'comment' if no_command[1] else 'variable assignment'}, which names no "
+                    "program to the shell")
+    first, rest = _first_word(runner)
+    if "/" not in first:
+        # A clear error beats a cryptic shell failure when the host runner isn't installed.
+        if shutil.which(first) is None:
+            return "", (f"delegated runner '{first or runner}' not found on PATH — install it "
+                        "or fix [gates].runner")
+        return runner, ""
+    # Joined as text, which leaves an absolute one as spelled: its script sees that in `$0`. A
+    # `Path` would drop a `/./`, and a last `/`, which asks for a directory. Only the `./` a
+    # relative one starts with goes, to keep it out of the messages.
+    at = os.path.join(Path(root).absolute(), re.sub(r"^(\./+)+", "", first))
+    why = ("not found" if not os.path.exists(at) else "not a file" if not os.path.isfile(at)
+           else "" if os.access(at, os.X_OK) else "not executable")
+    if why:
+        notes = [] if os.path.isabs(first) else ["a relative runner is looked up from the "
+                                                 "instance root"]
+        if re.search(r"^~|[$`*?[]", first):
+            notes.append("`~`, variables and wildcards are not expanded")
+        return "", (f"[gates] runner {shown} is {why}: {at}"
+                    + (f" ({'; '.join(notes)})" if notes else ""))
+    # Only the first word is replaced, by the very path that was checked.
+    return shlex.quote(at) + rest, ""
+
+
+def _delegated_cmd(chk: dict, runner: object, root: Path) -> tuple[str, str, str]:
     """Resolve a check's command. A check may declare a bare ``subcmd`` (issue #67)
     delegated to the host's single-sourced ``[gates] runner`` (e.g. ``cargo xtask``),
     so PDCA orchestrates the host runner without re-declaring the gate; or a full ``cmd``
     (which may itself be ``cargo xtask ci`` — wholesale delegation). Returns
-    ``(cmd, error)``: a non-empty ``error`` is a misconfiguration to surface as a fail
-    row (a ``subcmd`` with no runner, or a runner binary missing from PATH)."""
+    ``(cmd, shown, error)``: the command to run; the one to record, which is as configured, so
+    that a record names no path of this machine; and, when non-empty, a misconfiguration of the
+    runner to surface as a fail row (:func:`_runner_cmd`, looked up from ``root``), with
+    nothing to run."""
     subcmd = chk.get("subcmd", "")
     if not subcmd:
-        return chk.get("cmd", ""), ""
-    if not runner:
-        return "", "check declares 'subcmd' but [gates] runner is unset"
-    first = shlex.split(runner)[0] if runner.strip() else ""
-    # A clear error beats a cryptic shell failure when the host runner isn't installed.
-    if first and not first.startswith((".", "/")) and shutil.which(first) is None:
-        return "", f"delegated runner '{first}' not found on PATH — install it or fix [gates].runner"
-    return f"{runner} {subcmd}", ""
+        return chk.get("cmd", ""), chk.get("cmd", ""), ""
+    usable = isinstance(runner, str) and runner.strip()
+    shown = f"{runner} {subcmd}" if usable else subcmd
+    start, error = _runner_cmd(runner, root)
+    return "" if error else f"{start} {subcmd}", shown, error
+
+
+def runner_misconfigured(rows: Iterable[Mapping[str, object]]) -> str:
+    """The runner as configured (:func:`runner_shown`) when each of ``rows``, at least one, is
+    a configuration error of ``[gates] runner`` (#1293); else ""."""
+    named = [str(r.get("runner_error") or "") for r in rows]
+    return named[0] if named and all(named) else ""
 
 
 def _gate_timeout(chk: dict, default: int | None) -> int | None:
@@ -1645,7 +1831,7 @@ def _base_ladder(cfg: Config, bundle: Path) -> tuple[str, str]:
     return "PDCA_BRIEF_BASE", f"{cfg.base_remote}/{base}"
 
 
-def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: str = "",
+def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: object = "",
              worktree_path: Path | None = None,
              default_timeout: int | None = None,
              logs: list | None = None, confirm: bool = False,
@@ -1658,17 +1844,22 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
     # first run and a confirm-once re-run alike — and raises to stop the gate run once the
     # bundle differs (:meth:`_Watch.observe`); ``logs`` gets the row's evidence log to write
     # once every row is done (:func:`_write_logs`).
-    cmd, cmd_error = _delegated_cmd(chk, runner)
+    cmd, shown_cmd, cmd_error = _delegated_cmd(chk, runner, cfg.root)
     gating = bool(chk.get("gating", True))
     label = f"{chk.get('id', '')}: {chk.get('label', '')}".strip(": ")
     if cmd_error:
         # Misconfigured delegation — surface as a failing row with a fix hint, never crash.
+        # Its evidence is one line but not cut: it names the path looked up. ``runner_error``
+        # (#1293) tells it from a finding about the code (:func:`runner_misconfigured`).
         print(f"  · gate {label}: {cmd_error}", file=sys.stderr, flush=True)
-        return _row(
+        row = _row(
             f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}",
-            "fail", oracle=chk.get("subcmd", "") or cmd, rule_id=chk.get("id", ""),
-            path_line=cmd_error[:120], gating=gating, element=chk.get("tier", ""),
+            "fail", oracle=shown_cmd, rule_id=chk.get("id", ""),
+            path_line=" ".join(cmd_error.splitlines()), gating=gating,
+            element=chk.get("tier", ""),
         )
+        row["runner_error"] = " ".join(runner_shown(runner).splitlines())
+        return row
     env = {"PDCA_BUNDLE": str(bundle)} if bundle is not None else None
     # Worktree isolation (issue #94): the tree Do edited; a gate cmd targets $PDCA_WORKTREE.
     if worktree_path is not None:
@@ -1751,7 +1942,7 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: 
     duration = round(sum(a["duration"] for a in attempts), 2)
     row = _row(
         f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}",
-        result, oracle=cmd, rule_id=chk.get("id", ""),
+        result, oracle=shown_cmd, rule_id=chk.get("id", ""),
         path_line=evidence[0][:120], gating=gating, element=chk.get("tier", ""),
     )
     if len(attempts) > 1:
@@ -1849,10 +2040,10 @@ def _combine_attempts(attempts: list[dict]) -> tuple[str, list[str], bool]:
 
 def _write_gate_log(log_dir: Path, chk: dict, *, cmd: str, cwd: Path,
                     worktree_path: Path | None, duration: float, result: str,
-                    timeout: int | None, attempts: list[dict],
-                    flaky: bool = False) -> tuple[str | None, str | None]:
-    """Write ``gate-logs/<rule_id>.log`` — a small header, then the combined
-    stdout+stderr VERBATIM (issue #370). Returns ``(bundle_relative_path, None)`` on
+                    timeout: int | None, attempts: list[dict], flaky: bool = False,
+                    shown: str = GATE_LOGS_DIR) -> tuple[str | None, str | None]:
+    """Write ``<log_dir>/<rule_id>.log`` — a small header, then the combined
+    stdout+stderr VERBATIM (issue #370). Returns ``(<shown>/<rule_id>.log, None)`` on
     success, or ``(None, reason)`` on a write failure: evidence persistence is
     best-effort and must never break the gate run (the verdict itself is already in the
     row) — but the failure is returned, not swallowed, so the caller surfaces it as the
@@ -1906,8 +2097,8 @@ def _write_gate_log(log_dir: Path, chk: dict, *, cmd: str, cwd: Path,
         log_dir.mkdir(parents=True, exist_ok=True)
         (log_dir / name).write_text(body, encoding="utf-8")
     except OSError as exc:
-        return None, f"could not write {GATE_LOGS_DIR}/{name}: {exc}"
-    return f"{GATE_LOGS_DIR}/{name}", None
+        return None, f"could not write {shown}/{name}: {exc}"
+    return f"{shown}/{name}", None
 
 
 def _exit_line(rc: int | None, timeout: int | None) -> str:

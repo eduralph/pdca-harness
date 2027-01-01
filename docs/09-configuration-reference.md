@@ -221,7 +221,7 @@ A Check leaf the harness confines ignores its table, with a note on stderr
 
 | Key | Default | What it does |
 |---|---|---|
-| `runner` | `""` or the `gates_runner` answer | A host gate runner (`cargo xtask`, `./engine/xtask.sh`); a row's bare `subcmd` runs as `<runner> <subcmd>`. |
+| `runner` | `""` or the `gates_runner` answer | A host gate runner (`cargo xtask`, `./engine/xtask.sh`); a row's bare `subcmd` runs as `<runner> <subcmd>`. A relative path is looked up from the instance root in every gate path, `host_ci` rows included, so the script must test `$PDCA_WORKTREE`; an absolute one is used as it is, and a name with no `/` is looked up on `PATH`. Only the first word is looked up, and `~` and variables are not expanded in it. One that is missing, not a file or not executable is a configuration error ([05](05-check.md#the-gates-run-automatically)). |
 | `checks` | the shipped `T4-contribution` row, or empty when delegating | The gate rows (below). Empty ⇒ built-in all-PASS stubs so the offline slice runs. |
 | `default_timeout_secs` | unset | Wall-clock bound for every row without its own; expiry records `unverifiable`. |
 | `confirm_gating_fail` | `true` | Re-run a failing gating row once at Check; fail→pass records `pass` with `flaky = true` and a §6 item. |

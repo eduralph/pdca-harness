@@ -297,6 +297,25 @@ line on origin holds a commit the run cannot account for. The message says which
 and what to do; the common fix is to restore the branch or delete the stale
 `pdca-integration/<base>-r<key>` on origin, then re-issue the same command.
 
+**`flow: wave k integration re-gate FAILED — …; STOPPING`**, or
+**`… UNVERIFIABLE — …; STOPPING`**, and **`flow: <bundle> … is not carried onto
+<line>: the re-gate of <line> carrying it is red`** (or `reached no verdict`).
+With `[driver].regate_between_waves`, a repo-scoped gate did not pass on the
+integration line, so nothing more is built on it. The line names each gate with
+its evidence line, the commit tested, and `output kept in <directory>`: open
+`<id>.log` there (under `process/regate-logs/`). The run removes the worktree,
+but the commit is on the named line on origin, so you can check it out and run
+the gate again. An earlier directory for the same commit holds an earlier
+re-gate of it. If the line says `no output kept`, there is no log to open, and
+the line is the only evidence: copy it. It gives the reason, usually an unwritable
+`process/`, or that no gate ran a command. `no log of gate <id>` and `gate <id>
+failed without running a command` mean that this gate alone has no file; the
+second is a `subcmd` with no usable `[gates].runner`. `a configuration error of
+[gates] runner` means that this is all that failed: the fixes were not judged, so
+fix the runner and re-issue the same command. `a combination is
+red` means that two or more fixes are on the line; otherwise look at the one fix
+and at the base first ([07](07-crosscutting.md#waves-in-execution)).
+
 **`merge: <bundle> … was NOT merged — … STOP`** (merge mode). The driver read a
 red, pending or empty check rollup, the branch update failed, or the PR's base
 was not the bundle's target base. The PR is returned to draft; fix CI or the
@@ -314,9 +333,25 @@ cannot compile the test on the red leg reports it this way on purpose: a test
 that calls a symbol the fix adds does not prove a red
 ([03](03-plan.md#what-a-real-brief-looks-like)).
 
-**`runner '…' not found on PATH`.** `[gates].runner` names a command the shell
-cannot find from the project root. Fix the path or the `PATH` the driver runs
-under; `make install` puts the console script on it.
+**`runner '…' not found on PATH`.** `[gates].runner` names a command that is not on
+the `PATH` the driver runs under. Install it or fix that `PATH`; `make install`
+puts the console script on it. For a script of the instance, write its path with a
+`/`: `./engine/x.sh`. If the name is `.`, the runner starts with the shell's command
+for reading a file (`. ./engine/env.sh && cargo xtask`), which cannot be a runner:
+put that line into a script and name the script.
+
+**`[gates] runner '…' starts with a comment`** (or `a variable assignment`).
+Nothing was run. The first word has to name the program. For `CI=1
+./engine/x.sh`, put that line into a script and name the script.
+
+**`[gates] runner '…' is not found: <path>`** (or `not a file`, `not executable`).
+Nothing was run. A relative runner is looked up from the instance root, whatever
+directory the row runs in. `~`, variables and wildcards are not expanded in the
+first word.
+Put the script at the path the line names, `chmod +x` it, or fix `runner` in
+`pdca.toml`. If the script belongs to the target repo, as `./gradlew` does, give
+the `host_ci` row `cmd = "./gradlew check"` instead of a `subcmd`
+([05](05-check.md#the-gates-run-automatically)).
 
 **A row reads `deferred`.** Normal for the contribution check at Check: the
 commit message and PR body do not exist yet. Publish runs it for real
@@ -501,7 +536,8 @@ publish again ([03](03-plan.md#stop-discipline), 6).
 `[gates].host_ci` command failed against the exact base to be pushed, or the PR
 body lacks a `**User impact:**` opener, or the commit message or PR body lacks
 the tracker id. Fix the drafted texts and publish again; `--no-issue` drops only
-the tracker-id rule for a ticketless change.
+the tracker-id rule for a ticketless change. If the line says `configuration error
+of [gates] runner`, neither the tree nor the texts were judged: fix the runner.
 
 **`publish: no open PR with head <owner>:<branch> on <repo> — refusing`.**
 Publish expected to update an existing PR (an `Onto branch` or a re-publish) and
