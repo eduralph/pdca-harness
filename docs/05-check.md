@@ -120,9 +120,46 @@ checks = [
 PDCA runs `./engine/xtask.sh ci` — `cargo xtask ci` in the cycle's worktree —
 and maps the result onto the 5/5/1; the host runner stays the single source of
 truth, and PDCA only orchestrates it. A row with its own `cmd` (every other Wyrd
-row) runs as written. A missing runner surfaces as a clear failing row
-(`runner '…' not found on PATH`), never a crash. Set it at render time with the
-`gates_runner` copier question, or later in `pdca.toml`.
+row) runs as written. Set the runner at render time with the `gates_runner`
+copier question, or later in `pdca.toml`.
+
+A runner given as a relative path (`./engine/xtask.sh`, `engine/xtask.sh`,
+`../tools/x.sh`) is **relative to the instance root**, the directory of
+`pdca.toml`, in every place a gate runs: Check, `gates --working-tree`, the
+re-gate between waves, publish, and `host_ci` rows (issue #1293). An absolute
+path is used as it is, and a name with no `/` is looked up on `PATH`. A few
+things follow for a relative one:
+
+- **The script must test `$PDCA_WORKTREE`**, not its own directory. The re-gate
+  and `host_ci` rows also start it in that tree; Check's other rows start it in
+  the instance root. `gates --working-tree` sets no `$PDCA_WORKTREE`: there the
+  tree is the working directory.
+- **The instance root's copy is the one that runs**, also where the tree under
+  test has a file at the same path, as it does when the instance lives inside
+  its target repo. Before #1293 the re-gate ran the tree's own copy.
+- **A script of the target repo is a `cmd`, not a runner.** `runner =
+  "./gradlew"` for `host_ci` rows used to find the target's file and is a
+  configuration error now. Write the row as `{ cmd = "./gradlew check" }`: a
+  `host_ci` row's `cmd` still runs from the patched tree.
+- **Only the first word is looked up.** The rest is passed on as written, so
+  `sh ./engine/xtask.sh` does not work in the re-gate or a `host_ci` row: make
+  the script executable and the first word.
+
+The first word of any runner has to name the program itself. `~`, variables and
+wildcards are not expanded in it, also not in an absolute path: `/opt/$ARCH/x.sh`
+is looked up as written. Nor can it be a command of the shell, as in
+`. ./engine/env.sh && cargo xtask`, a variable assignment
+(`CI=1 ./engine/xtask.sh`) or a comment. Put such a command into a script and
+name that as the runner, or give the row its own `cmd`.
+
+A runner that is unset, not on `PATH`, missing, not a file or not executable is
+a **configuration error**: nothing is run, and the row fails with the runner as
+you wrote it and the path it was looked up at. When that is all that failed, the
+line that stops a wave or holds a carried prerequisite, and publish's refusal,
+say `configuration error of [gates] runner` instead of blaming the fixes: fix
+the runner and run the same command again. A script that does start and exits
+non-zero is an ordinary red, also with a broken `#!` line, for which the shell
+reports 127.
 
 ### Adding a second opinion
 
@@ -577,7 +614,8 @@ Three properties every row has, learned from rows that lacked them:
   build) used to surface only after the draft PR opened red. Declare them in
   `[gates].host_ci` and they run against the patched tree at Check like any
   other row — and again right before publish pushes, where a failure refuses
-  the push.
+  the push. A row may delegate with `subcmd`, but the runner is the
+  [instance's](#the-gates-run-automatically), not the target's.
 - **A red is confirmed once** (issue #371). A gating row is one sample, and a
   single transient red used to park a bundle as if the patch were broken. At
   Check, a gating row that fails with a real exit code is re-run once with the

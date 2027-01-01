@@ -2700,6 +2700,15 @@ def _regate_facts(tgt: tuple[str, str], line: str, overall: str | None,
     return "; ".join(parts)
 
 
+def _regate_runner_error(overall: str | None, result: Mapping[str, object]) -> str:
+    """The runner as configured when a red re-gate is red through a configuration error of
+    ``[gates] runner`` alone: each gating row that failed is one (#1293). Else ""."""
+    if overall != "fail":
+        return ""
+    return gates.runner_misconfigured(r for r in result.get("rows") or []
+                                      if r.get("gating") and r.get("result") == "fail")
+
+
 def _fixes_on_line(cfg: Config, tgt: tuple[str, str], accepted: Collection[Path],
                    carried: Mapping[str, str], finished: Collection[str]) -> int:
     """How many fixes the run's folds report on ``tgt``'s line (#1251): the accepted bundles
@@ -2722,16 +2731,22 @@ def _announce_regate_stop(k: int, red: tuple[tuple[str, str], str | None],
     """The wave loop's stop line for a re-gate that is not green (#1251), then one line per
     other target whose re-gate was not. The scan ends at the first failure, so each of those
     reached no verdict. ``fixes`` (:func:`_fixes_on_line`): only a line holding two or more is
-    called a combination."""
+    called a combination. A red that is a configuration error of the runner says nothing of
+    the fixes, so it is called that, with the step (#1293)."""
     tgt, overall = red
-    if overall == "unverifiable":
+    runner, then = _regate_runner_error(overall, regates.get(tgt, {})), ""
+    if runner:
+        word, what = "FAILED", (f"a configuration error of `[gates] runner` ({runner}), not a "
+                                "finding about the fixes")
+        then = "; fix the runner, then re-issue"
+    elif overall == "unverifiable":
         word, what = "UNVERIFIABLE", ("the re-gate of a combination reached no verdict"
                                       if fixes > 1 else "it reached no verdict")
     else:
         word, what = "FAILED", ("a combination is red though each fix was green alone"
                                 if fixes > 1 else "the integration line is red")
     print(f"flow: wave {k} integration re-gate {word} — {what}: "
-          f"{_regate_facts(tgt, folded[tgt][0], overall, regates.get(tgt, {}))}; "
+          f"{_regate_facts(tgt, folded[tgt][0], overall, regates.get(tgt, {}))}{then}; "
           f"STOPPING (later waves not run).", file=sys.stderr)
     for other, result in regates.items():
         if other != tgt:
@@ -2816,6 +2831,8 @@ _BUILT_ON_SQUASHED = ("{cause} was squash- or rebase-merged, so a branch built o
 _CARRY_HINTS = {
     "open": "get {name}'s PR open with its branch on origin (re-open it, `pdca publish {iid}`, "
             "or re-drive {name}), then re-issue",
+    # The re-gate of the carried line failed on `[gates] runner` alone (#1293).
+    "runner": "fix the runner, then re-issue",
     "edge": "remove the `Depends on: {iid}` edge from the dependent's brief, then re-issue",
     "line": "delete {line} on origin unless this run's own fold already replaced it, then "
             "re-issue",
@@ -3246,7 +3263,9 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
     on the line: then the line is pushed without it and one stderr line says why, with the
     step. A re-gate that is red, or that reached no verdict (#1060), holds each carried id,
     its stderr line saying which; when the fold put the base on the line, that stderr line
-    also says the base itself may be red, with the ``line`` hint. Otherwise the target is
+    also says the base itself may be red, with the ``line`` hint. One that is red through a
+    configuration error of ``[gates] runner`` alone (#1293) holds them too, called that, with
+    the ``runner`` hint in place of both. Otherwise the target is
     seeded into ``integ`` / ``folded_tips``: wave 0 is pointed at the line and every
     later fold continues it. Any other finished id goes into ``held``, so its plain
     ``Depends on`` dependents wait (:func:`_runnable`), named with its reason on ONE stderr
@@ -3433,8 +3452,13 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
             # holds the same way, under words that do not call the line red.
             verdict = ("reached no verdict" if red[1] == "unverifiable" else "is red")
             facts = _regate_facts(tgt, line, red[1], regates.get(tgt, {}))
+            hint = "line" if took_base else "open"
+            runner = _regate_runner_error(red[1], regates.get(tgt, {}))
+            if runner:      # nothing was run: neither the line nor the base is at fault (#1293)
+                verdict, said, hint = "failed", (" on a configuration error of `[gates] runner` "
+                                                 f"({runner}), not on the line"), "runner"
             why.update({name: (f"the re-gate of {line} carrying it {verdict}{said}: {facts}",
-                               "line" if took_base else "open") for name in carried})
+                               hint) for name in carried})
         elif tgt in folded:
             integ[tgt], folded_tips[tgt] = folded[tgt][0], tips[tgt]
             if finished_heads is not None:
@@ -5496,8 +5520,9 @@ def _drive_and_act(
                                        unsettled=unsettled):
                         pushed.add(d.name)   # its branch is this run's to fold (#593)
                 elif not _publish_said(d, unsettled):
-                    print(f"flow: {d.name} — publish texts not ready (draft/T4 failed); "
-                          f"NOT published this run; fix and run `pdca publish "
+                    print(f"flow: {d.name} — publish texts not ready (the draft or T4 "
+                          f"did not pass, as said above); NOT published this run; fix that "
+                          f"and run `pdca publish "
                           f"{d.name.removeprefix('issue_')}`.", file=sys.stderr)
                 published.add(d.name)
         accepted += complete

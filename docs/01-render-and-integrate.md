@@ -302,6 +302,10 @@ adjudicates). `scope` is `bundle` (this fix) or `repo` (whole tree).
 
 Wyrd's gates are **delegated** rather than declared: `[gates].runner` names the
 host's own runner, and a row with a bare `subcmd` is run as `<runner> <subcmd>`.
+A relative runner (`./engine/xtask.sh`) is looked up from the instance root, for
+every gate and `host_ci` row, whatever directory the row runs in, so the script
+must test `$PDCA_WORKTREE`; only its first word is looked up, and `~` and variables
+are not expanded there ([step 05](05-check.md#the-gates-run-automatically)).
 A row with its own `cmd` runs as written instead — that is how the per-fix rows
 reach the engine scripts:
 
@@ -360,9 +364,10 @@ docs linter, a feature build — jobs like that let a bundle pass Check green an
 open a PR that immediately fails a required status. Declare them in
 `[gates].host_ci` (issue #311) and the harness runs each one against the patched
 tree at Check *and* re-runs it at publish, immediately before anything is pushed
-— a failure there refuses the push. Empty or absent changes nothing. Wyrd has one
-such row — the `tikv` feature, which `cargo xtask ci` leaves out but the host's
-CI compiles on every PR:
+— a failure there refuses the push. A script of the target repo goes in as the
+row's own `cmd`, since `[gates].runner` is looked up in the instance. Empty or
+absent changes nothing. Wyrd has one such row — the `tikv` feature, which
+`cargo xtask ci` leaves out but the host's CI compiles on every PR:
 
 ```toml
 host_ci = [

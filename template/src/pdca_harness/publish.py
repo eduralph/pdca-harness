@@ -1542,9 +1542,11 @@ def publish_gates(cfg: Config) -> list[dict]:
             and c.get("at_publish", c.get("scope", "repo") == "bundle")]
 
 
-def _t4_passes(cfg: Config, d: Path, *, pending_id: bool = False) -> bool:
+def _t4_passes(cfg: Config, d: Path, *, pending_id: bool = False) -> bool | None:
     """Run every configured T4-tier gate over the bundle. No T4 gate → nothing to
-    enforce (True). Keeps publish decoupled from any one project's checker.
+    enforce (True). Keeps publish decoupled from any one project's checker. A refusal is
+    False, or None when it is for a configuration error of ``[gates] runner`` (#1293): the
+    line saying so is out, and no text was judged.
 
     ``pending_id`` (``--no-issue``, #384): the gate must be told which mode it runs
     in, or the amnesty for the not-yet-assigned tracker id covers the WHOLE checker.
@@ -1568,12 +1570,13 @@ def _t4_passes(cfg: Config, d: Path, *, pending_id: bool = False) -> bool:
         # `cmd` ran the empty string for a delegated row — and `subprocess.run("")` exits
         # 0, so a gate an instance believed it had registered passed vacuously at publish
         # while working correctly at Check.
-        cmd, cmd_error = gates._delegated_cmd(chk, cfg.gates_runner)
+        cmd, _shown, cmd_error = gates._delegated_cmd(chk, cfg.gates_runner, cfg.root)
         label = f"{chk.get('id', '')}: {chk.get('label', '')}".strip(": ")
         if cmd_error:
-            print(f"publish: T4 gate '{label}' is misconfigured — {cmd_error}",
-                  file=sys.stderr)
-            return False
+            print(f"publish: T4 gate '{label}' did not run: a configuration error of `[gates] "
+                  f"runner` ({gates.runner_shown(cfg.gates_runner)}) — {cmd_error}. Nothing "
+                  "was pushed; fix the runner and retry.", file=sys.stderr)
+            return None
         # Heartbeat, not a bare captured run (#338): a T4 gate can be minutes of complete
         # silence — 6m25s measured for three parallel model review passes over a 300 KB
         # patch.diff — and on a bundle whose contribution texts already exist this is the
@@ -1615,9 +1618,11 @@ def _through_t4(cfg: Config, d: Path, *, pending_id: bool = False) -> Texts | No
     texts right itself has nothing left to change."""
     for then in ("running it once more", "check them and retry"):
         texts = _read_texts(d)
-        if not _t4_passes(cfg, d, pending_id=pending_id):
-            print(f"publish: T4 contribution gate FAILED on {COMMIT_MSG} / {PR_BODY} for "
-                  f"{d.name} — fix them and retry", file=sys.stderr)
+        passed = _t4_passes(cfg, d, pending_id=pending_id)
+        if not passed:
+            if passed is not None:      # None: the runner's fault, and said so (#1293)
+                print(f"publish: T4 contribution gate FAILED on {COMMIT_MSG} / {PR_BODY} for "
+                      f"{d.name} — fix them and retry", file=sys.stderr)
             return None
         if texts is not None and _read_texts(d) == texts:
             return texts
@@ -1724,6 +1729,12 @@ def _host_ci_passes(cfg: Config, d: Path, repo: Path, fetch_remote: str,
         worktree.overflow_remove(repo, wt)
     failed = [r for r in rows if r["result"] != "pass"]
     if failed:
+        runner = gates.runner_misconfigured(failed)
+        if runner:      # nothing was run, so nothing is said of the tree (#1293)
+            whys = "; ".join(dict.fromkeys(r["path_line"] for r in failed))
+            return _refuse(f"{len(failed)} host CI command(s) did not run: a configuration "
+                           f"error of `[gates] runner` ({runner}) — {whys}; fix the runner "
+                           "and retry", rows, base=sha)
         for r in failed:
             print(f"publish: host CI '{r['rule_id']}' did NOT pass against the pinned "
                   f"base + patch.diff ({r['result']}) — command: {r['oracle']}\n"
