@@ -30,7 +30,7 @@ from pdca_harness.config import Config
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024 ** 3
 SPACE, GRANT = "free temp space", "TMPDIR granted to claude leaves"
-_CLAUDE = '[leaves.planner]\nmode = "command"\nargv = ["claude"]\n'
+_CLAUDE = '[leaves.planner]\nmode = "command"\nfamily = "claude"\nargv = ["claude"]\n'
 
 
 def _stat(gb: float = 50, inodes: int = 500_000, files: int = 1_000_000) -> SimpleNamespace:
@@ -161,12 +161,19 @@ class ATmpdirNoLeafWasGrantedIsNamed(_Case):
         found = doctor._temp_grant(self.cfg(extra))
         return found and found[0]
 
-    def test_no_row_without_tmpdir_or_without_a_claude_leaf(self) -> None:
+    def test_no_row_without_tmpdir_or_without_a_leaf_that_reads_the_grant(self) -> None:
         self.assertIsNone(self.status())
         os.environ["TMPDIR"] = str(self.temp)
         self.assertIsNone(self.status(""))
-        self.assertIsNone(self.status(
-            '[leaves.planner]\nmode = "command"\nfamily = "codex"\nargv = ["codex"]\n'))
+        for other in (_CLAUDE.replace("claude", "codex"),
+                      _CLAUDE.replace('family = "claude"\n', ""),      # a generic CLI
+                      _CLAUDE.replace("planner", "reviewer"),          # has its own policy
+                      _CLAUDE.replace("planner", "publisher")):
+            with self.subTest(other=other):
+                self.assertIsNone(self.status(other))
+        for role in ("signoff", "act"):
+            with self.subTest(role=role):
+                self.assertEqual(self.status(_CLAUDE.replace("planner", role)), doctor.WARN)
 
     def test_an_ungranted_tmpdir_warns(self) -> None:
         os.environ["TMPDIR"] = str(self.temp)

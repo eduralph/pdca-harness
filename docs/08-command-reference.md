@@ -468,7 +468,7 @@ config:
 - free space and free inodes where the run's temporary files go (`$TMPDIR`, else `/tmp`),
   `WARN` below `[doctor].min_free_tmp_gb` or `min_free_tmp_inodes`; the row says whether that
   is a tmpfs, and what `TMPDIR` and `CLAUDE_CODE_TMPDIR` are. With `TMPDIR` set and a Claude
-  leaf configured, a second row warns when no `additionalDirectories` grants it
+  planner, sign-off or act, a second row warns when no `additionalDirectories` grants it
   ([07](07-crosscutting.md#temporary-files));
 - the tracker `notes_cmd`'s tool resolvable;
 - one `reviewer sandbox posture (<role>)` row per command-mode reviewer,

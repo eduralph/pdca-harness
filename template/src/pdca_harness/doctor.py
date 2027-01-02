@@ -250,14 +250,15 @@ def _temp_space(cfg: Config) -> tuple[str, str] | None:
 
 def _temp_grant(cfg: Config) -> tuple[str, str] | None:
     """``(status, hint)`` for whether the interactive claude leaves may use ``$TMPDIR``, or None
-    when it is unset or no leaf runs claude (#1261). ``make setup`` grants ``/tmp``, and
+    when it is unset or there is no such leaf (#1261): the planner, the sign-off and act, which
+    run in the project root and read its settings. Every other leaf is launched with a policy
+    or a directory of its own. ``make setup`` grants ``/tmp``, and
     ``$TMPDIR`` when it is set then; a ``TMPDIR`` set later is in no
     ``additionalDirectories``. Those are read where the leaves read them: the project's two
     settings files and the user's. The project root needs no grant, being their cwd."""
-    from . import families  # lazy: doctor stays import-light
     named = os.environ.get("TMPDIR")
-    if not named or not any((leaf.family.strip().lower() or "claude") == "claude"
-                            for leaf in _command_leaves(cfg).values()):
+    if not named or not any(leaf.mode == "command" and leaf.family.strip().lower() == "claude"
+                            for leaf in (cfg.planner, cfg.signoff, cfg.act)):
         return None
     user = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     granted = [str(cfg.root)]
