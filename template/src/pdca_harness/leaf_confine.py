@@ -1953,6 +1953,16 @@ def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
                 "as a claude or codex leaf, or record in that key why you accept it; docs 05, "
                 "the leaf sandbox)", unconfined)
         return unconfined
+    return _Confinement(True, _pinned_profile(cfg, leaf, key))
+
+
+def _pinned_profile(cfg: Config, leaf: LeafConfig, key: str,
+                    whose: str = "this Check leaf") -> families.FamilyProfile:
+    """The BUILT-IN profile a leaf of family ``key``, its configured argv already read
+    (:func:`_unconfinable_argv`), runs on under a seeded policy: a Check leaf (#936) and a plan
+    advisory (:func:`_plan_leaf_profile`, #1069) alike. Raises :class:`_LeafNotSpawned` for a leaf
+    value opening with ``-`` (:data:`_LEAF_VALUE_KEYS`) or a refused flow variable
+    (:func:`_unconfinable_env`). ``whose`` names the leaf in the line on ignored overrides."""
     for name in _LEAF_VALUE_KEYS:
         if str(getattr(leaf, name, "") or "").startswith("-"):
             raise _LeafNotSpawned(f"its `{name}` key opens with `-`, so the harness would hand "
@@ -1960,8 +1970,39 @@ def _check_leaf_confinement(cfg: Config, leaf: LeafConfig) -> _Confinement:
     if why := _unconfinable_env(os.environ):
         raise _LeafNotSpawned(why)
     pinned = families.BUILTIN["claude" if key == "claude" else "generic"]
-    _note_ignored_overrides(key, cfg.families.get(key) or {}, pinned)
-    return _Confinement(True, pinned)
+    _note_ignored_overrides(key, cfg.families.get(key) or {}, pinned, whose)
+    return pinned
+
+
+def _plan_leaf_seeded(cfg: Config, leaf: LeafConfig) -> bool:
+    """Whether the plan runner seeds this plan advisory its policy
+    (:func:`_seed_plan_sandbox_settings`): a claude one, whatever ``[families.claude]`` says, and
+    one of any other family that declares a ``settings_scope_argv``."""
+    return ((leaf.family or "").strip().lower() == "claude"
+            or bool(cfg.profile(leaf).settings_scope_argv))
+
+
+def _plan_leaf_profile(cfg: Config, leaf: LeafConfig) -> families.FamilyProfile:
+    """The profile a plan advisory spawns with, or :class:`_LeafNotSpawned` (#1069): the ONE
+    reading the plan runner and its ``pdca doctor`` row share.
+
+    One the runner seeds (:func:`_plan_leaf_seeded`) is held to what a confined Check leaf is
+    (#936), by the same code: its configured argv is an allowed shape
+    (:func:`_unconfinable_argv`), then :func:`_pinned_profile`. So nothing in its command, its
+    keys, its family table or the flow's environment can keep the seed from holding. Any other
+    (codex, gemini, one with no ``family``) is seeded nothing that could be undone: it runs on its
+    own profile, and its doctor row says that it is not confined."""
+    if not _plan_leaf_seeded(cfg, leaf):
+        return cfg.profile(leaf)
+    key = (leaf.family or "").strip().lower()
+    try:
+        if why := _unconfinable_argv([str(word) for word in leaf.argv]):
+            raise _LeafNotSpawned(why)
+        pinned = _pinned_profile(cfg, leaf, key, "this plan advisory")
+    except _LeafNotSpawned as exc:
+        raise _LeafNotSpawned(str(exc), "it would have reviewed the brief outside the sandbox "
+                              "policy that keeps your credentials from it") from None
+    return replace(pinned, settings_scope_argv=_CLAUDE_SCOPE_ARGV)
 
 
 def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,

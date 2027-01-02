@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -39,8 +40,8 @@ def _as_written(path: Path | str) -> str:
     return re.sub(r"[][*?{}\\]", "?", str(path))
 
 
-# A stand-in `claude` for issue #526: a Python interpreter in the leaf's own argv that
-# replays PINNED vendor bytes — what the real CLI printed on a host whose sandbox could not
+# A stand-in `claude` for issue #526: a script of that name (a claude plan leaf's argv must be a
+# shape the harness confines, #1069) running a Python that replays PINNED vendor bytes — what the real CLI printed on a host whose sandbox could not
 # start (tests/fixtures/README.md) — so each run goes through the production spawn, stream
 # drain and classification, and nothing the fix adds is mocked. `_invoke` appends the
 # stream and confinement flags (ignored here) and feeds the prompt on stdin. $FAKE_STDOUT /
@@ -251,8 +252,13 @@ class PlanAdvisory(unittest.TestCase):
                            ("writes", writes)):
             files[name] = self.tmp / f"{iid}.{name}"
             files[name].write_text(body, encoding="utf-8")
+        exe = self.tmp / f"{iid}.bin" / "claude"
+        exe.parent.mkdir()
+        exe.write_text("#!/bin/sh\nexec " + " ".join(
+            shlex.quote(w) for w in (sys.executable, "-c", _FAKE_CLAUDE)) + "\n", encoding="utf-8")
+        exe.chmod(0o755)
         reviewer = {"id": "plan-reviewer", "mode": "command", "family": "claude",
-                    "argv": [sys.executable, "-c", _FAKE_CLAUDE]}
+                    "argv": [str(exe), "-p"]}
         cfg = _cfg(self.tmp, plan_advisory=[reviewer])
         d = _brief(cfg, iid)
         env = {"FAKE_STDOUT": str(files["stdout"]), "FAKE_STDERR": str(files["stderr"]),

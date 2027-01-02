@@ -181,6 +181,14 @@ harness confines. It used to run with everything you can read, and the bundle di
 A review filed before the upgrade gets no such row, whichever leaf wrote it: nothing recorded
 then how it ran ([05](05-check.md#a-leaf-the-harness-does-not-confine)).
 
+**A claude plan reviewer is held to the Check leaves' rules (issue #1069).** A
+`[[leaves.plan_advisory]]` leaf with `family = "claude"` no longer runs when its `argv` is not
+one of the shapes the harness confines (a wrapper such as `npx`, an option such as
+`--settings`), or while the flow's environment sets `NODE_OPTIONS` or
+`CLAUDE_CODE_RESTRICTED`: the bundle gets a "NOT COMPLETED" placeholder that says why, and
+step 4's `pdca doctor` exits 1 on it. Its `[families.claude]` table is ignored, with a line on
+stderr. The template's own example needs no edit ([05](05-check.md#the-leaf-sandbox)).
+
 **A claude publisher runs in a sandbox (issue #929).** What it runs and reads no longer
 gets the keys in your environment or the credential files the policy names; the CLI itself
 still logs in ([03](03-plan.md#stop-discipline)). The template's `argv` and

@@ -101,7 +101,9 @@ revision pass over them, and the bundle records `plan-advisory-benefit.json` —
 the brief's hash before and after, whether it was revised, the finding count —
 which surfaces in SUMMARY §10 so Act can judge over cycles whether plan reviews
 pay for themselves. A finding left unrevised lands in §6 for you. Always
-advisory, never a gate; off by default. Wyrd's:
+advisory, never a gate; off by default. A claude leaf runs only with an
+`argv` the harness can confine, as at Check
+([the leaf sandbox](05-check.md#the-leaf-sandbox)). Wyrd's:
 
 ```toml
 [[leaves.plan_advisory]]
