@@ -1644,8 +1644,8 @@ credentials would be readable again. The template's `argv` needs no edit.
 `--model V`, `--color V`, `--local-provider V`; and `--config KEY=V`,
 `--enable V`, `--disable V`, unless the key or the feature is about the
 sandbox, permissions, approvals, `shell_environment_policy`,
-`allow_login_shell` or a config profile. Anything else is **refused, by
-design**: `danger-full-access`,
+`allow_login_shell`, project trust (`projects`) or a config profile. Anything
+else is **refused, by design**: `danger-full-access`,
 `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--profile`,
 `--ask-for-approval`, `--remote`, `--cloud`, `--add-dir`, `--`, a prompt, an
 option the harness does not know, and a command that is not codex under
