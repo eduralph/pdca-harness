@@ -30,13 +30,14 @@ import shlex
 import shutil
 import signal
 import sys
+import time
 import unittest
 from pathlib import Path
 
 from pdca_harness import signoff, state
 from tests.test_unfinished_commands import _Commands
 from tests.test_unfinished_gate_run import (_plants, _tick, _tree, _write, ACCEPTED, FORGED_PATCH,
-                                            GATES_PASS, RECORDS)
+                                            GATES_PASS, PATIENCE, RECORDS)
 from tests.test_unfinished_do import BUILDS
 
 SUMMARY = "SUMMARY.md"
@@ -46,6 +47,8 @@ ESCAPES = """
 import os, subprocess, sys, time
 from pathlib import Path
 marks = Path(sys.argv[1])
+mine = marks / f"late-{os.getpid()}"       # a session can be started more than once
+mine.touch()
 if os.fork():
     os.wait()
     while not (marks / "ready").exists():
@@ -63,7 +66,7 @@ end = time.monotonic() + 180
 while not (marks / "go").exists() and time.monotonic() < end:
     time.sleep(0.02)
 subprocess.run(["sh", sys.argv[2]])
-(marks / "done").touch()
+mine.unlink()
 """
 #: `pdca`, killed in the middle of its own write of SUMMARY.md, or right after it.
 DIES_IN_ITS_WRITE = """
@@ -156,11 +159,13 @@ class _Late(_Commands):
         return " ".join(map(shlex.quote, (sys.executable, str(runs), str(self.out), str(late))))
 
     def _writes_now(self) -> None:
-        """Let what was left behind write, and wait until it has."""
-        self.assertTrue((self.out / "ready").exists(), "the fixture left nothing running")
-        self.assertFalse((self.out / "done").exists(), "it has written already")
+        """Let what was left behind write, and wait until all of it has."""
+        self.assertTrue(list(self.out.glob("late-*")), "the fixture left nothing running")
         (self.out / "go").touch()
-        self._until("done")
+        end = time.monotonic() + PATIENCE
+        while left := list(self.out.glob("late-*")):
+            self.assertLess(time.monotonic(), end, left)
+            time.sleep(0.02)
         self._clear()
 
     def _assert_refused(self, d: Path, *names: str, by: tuple[str, ...] = ("run",)) -> Path:
