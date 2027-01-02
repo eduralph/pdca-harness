@@ -469,6 +469,15 @@ issue_url_pattern = ""
 # non-fatal (Plan falls back to the CSV / asking the human). "" / unset → no fetch.
 # notes_cmd = "./engine/scripts/scrape-notes.sh {id}"
 
+# The target's architecture documents (issue #1227), as paths inside the target checkout. Set,
+# the planner reads them and every brief carries an `Architecture` field: the layer of each
+# touched module, what the change adds across layers, the migration step it serves or works
+# against, and the documents the PR must update. A brief that leaves it unfilled is held before
+# Do. A listed document the target does not have is reported and holds nothing. Unset ⇒ no
+# field, no check. Keep [plan] above any [[plan.source]].
+# [plan]
+# architecture = ["docs/architecture/overview.md"]
+
 # Composable Plan-seeding sources (issue #102) — a brief often draws on MORE than the
 # ticket (a linked proposal / ADR / spec, a CSV row). Declare one or more providers as
 # [[plan.source]]; each contributes context into the bundle's `sources/` dir before the
@@ -524,6 +533,22 @@ base_remote = "{{ 'upstream' if contribution_model == 'fork' else 'origin' }}"
 # issue = "ask"              # pr mode: the tracker issue the batch PR references —
 #                            # "ask" prompts when interactive (a headless run records
 #                            # the commit only, and says so), or a literal number
+
+# Architecture measures (issue #1229): numbers the TARGET repository keeps in a committed JSON
+# file, such as the baseline of an import check or an exit gate. Each Act review reads every
+# one at the start and the end of its window, straight from git (the checkout is not touched
+# and nothing in it is run), records both in process/act-architecture.json, and lists one that
+# got worse as a finding with the bundles whose pull requests moved it. One table per measure;
+# none (the default) leaves the review as it is. `target` is "org/repo@branch"; `key` leads to
+# the value inside the file (a name, or a list of names and list positions; leave it out for
+# the whole file). A number is its own value, a list or table counts its entries. `worse` says
+# which way is worse: "higher" or "lower". What cannot be read shows as "not measured".
+# [[act.measures]]
+# name = "upward imports"
+# target = "org/repo@main"
+# file = "tests/import_baseline.json"
+# key = ["upward"]
+# worse = "higher"
 
 # The six model leaves (docs 03 §Implementation substrate). mode = "stub" runs
 # the offline placeholders (no model/TTY) so the driver works without a model;

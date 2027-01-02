@@ -45,7 +45,7 @@ upstreams the ones proven there since its v0.59.0 render, and step 5 adds `pdca_
 | Offline driver suite | `cd template && PYTHONPATH=src python3 -m unittest discover -s tests` | Locally and in every instance's CI |
 | Root template suite (render + `copier update` from the prior release on the same line) | `python3 -m tests.run_root_suite` | `.github/workflows/render-check.yml` |
 | Workflow rules (pinned actions, no persisted credentials, least permissions) | `python3 -m unittest tests.test_workflows` | `render-check.yml` |
-| Docs lint, site link check, relative links and the ADR index | `lint_docs.py`, `render_site.py --check`, `.github/docs-check/` | `.github/workflows/docs-check.yml` |
+| Docs lint, site link check, relative links, the ADR index and a §5 row for every module | `lint_docs.py`, `render_site.py --check`, `.github/docs-check/` | `.github/workflows/docs-check.yml` |
 | Frozen design documents are not edited | — | `.github/workflows/docs-immutability.yml` |
 | PR has a linked issue | — | `.github/workflows/require-linked-issue.yml` |
 | Every commit is signed off | — | `.github/workflows/dco.yml` |

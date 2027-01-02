@@ -51,16 +51,16 @@ from __future__ import annotations
 import sys
 from typing import NamedTuple
 
-from . import doctor, sizing, split
+from . import architecture, doctor, sizing, split
 
 #: `[driver].size_guard` values. `hold` is NOT among them, deliberately — see
 #: :func:`size_reasons`.
 OFF, WARN, HOLD = "off", "warn", "hold"
 
 #: Reason codes that STOP the beat. Deterministic verdicts only — a heuristic never earns
-#: a block (see :func:`size_reasons`): set membership (#333) and a detect cmd's exit code
-#: (#340) qualify; the size estimate does not.
-_BLOCKING = frozenset({"unregistered-dependency", "failed-dependency"})
+#: a block (see :func:`size_reasons`): set membership (#333), a detect cmd's exit code
+#: (#340) and an unfilled field (#1227) qualify; the size estimate does not.
+_BLOCKING = frozenset({"unregistered-dependency", "failed-dependency", "architecture-field"})
 
 
 class PolicyHold(Exception):
@@ -274,6 +274,16 @@ def dependency_reasons(d, cfg) -> list[HoldReason]:
     return reasons
 
 
+def architecture_reasons(d, cfg) -> list[HoldReason]:
+    """The brief's ``Architecture`` field against ``[plan].architecture`` (#1227): an unfilled
+    field holds; a configured document that is not there is only reported
+    (:mod:`architecture` says why). None when the setting is off."""
+    return ([HoldReason("architecture-field", p)
+             for p in architecture.problems(d / "brief.md", cfg)]
+            + [HoldReason("architecture-document", p)
+               for p in architecture.missing_documents(d, cfg)])
+
+
 def blocking(reasons) -> list[HoldReason]:
     """The subset that should stop the beat. Advisory reasons are reported and passed."""
     return [r for r in reasons if r.code in _BLOCKING]
@@ -291,7 +301,7 @@ def evaluate(d, cfg, *, before_do: bool = True) -> list[HoldReason]:
     # there is no sense buying an advisory for a bundle that is about to be held on a
     # deterministic dependency verdict (set membership, or a detect cmd's exit code) —
     # the human would pay for it again on the retry after registering or fixing the row.
-    deps = list(dependency_reasons(d, cfg))
-    if blocking(deps):
-        return deps
-    return list(size_reasons(d, cfg, before_do=before_do)) + deps
+    fixed = list(dependency_reasons(d, cfg)) + architecture_reasons(d, cfg)
+    if blocking(fixed):
+        return fixed
+    return list(size_reasons(d, cfg, before_do=before_do)) + fixed

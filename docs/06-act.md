@@ -192,6 +192,60 @@ audits its own prescriptions instead of writing them and forgetting. The
 "How effectiveness will be judged" section every Wyrd entry ends with is the
 human half of the same habit.
 
+### Architecture drift — `[[act.measures]]` (issue #1229)
+
+Each Check sees one patch, so a code base can move away from its architecture a few lines at a
+time without any cycle noticing. If the target repository keeps such a number in a committed
+JSON file, an Act review can follow it. Add one table per measure to `pdca.toml`. These read
+the baseline of an import check and that of an exit gate:
+
+```toml
+[[act.measures]]
+name = "upward imports"
+target = "org/repo@main"
+file = "tests/import_baseline.json"
+key = ["upward"]                       # a list: its entries are counted
+worse = "higher"
+
+[[act.measures]]
+name = "lines of leaves.py"
+target = "org/repo@main"
+file = "tests/exit_gate_baseline.json"
+key = ["steps", "3 (#716)", "measures", "lines of leaves.py", "now"]
+worse = "higher"
+```
+
+`pdca act index`, `pdca act log` and the automatic review then show each measure at the start
+and the end of the review's window:
+
+```markdown
+## Architecture measures
+- org/repo@main: from 1f0c2b7a9d3e (where the last review ended) to 8c41d90be672 (origin/main)
+  - upward imports: 43 → 45, ⚠ got worse (higher is worse); moved by issue_1300 (+2; https://github.com/org/repo/pull/1311, commit 5d2e8f01c6ab)
+  - lines of leaves.py: 8525 → 8490, better
+```
+
+A measure that got worse is also listed as a finding under "What the cycles' records exposed".
+The driver only computes and records; whether it calls for a process delta, a design issue or
+nothing is decided in the review.
+
+- **The window** ends at the target branch as it is now (it is fetched first) and starts at the
+  commit where the last recorded review ended. The first review with measures starts at the
+  branch as it was before the day of the last review or, if there was none, before the first
+  sign-off of any finished cycle. `--since` starts on its date, `--all` before the first sign-off.
+- **The record** is `process/act-architecture.json`: one window per review and target, with
+  both commits and every value. `act log --append` and the automatic review write it; a preview
+  does not. Commit it with the act log, since the next window starts from it. A `--since`
+  review is recorded but doesn't move the start of the next window.
+- **Reading** goes through git's object store at those commits. No file, index or branch of the
+  checkout changes, and nothing in the repository is run.
+- **"Not measured"** is what a value reads as when it can't be read: the file or key is not
+  there at that commit, the value is not a number, the checkout is missing, or the row in
+  `pdca.toml` is wrong. The reason is given, and the measure is not compared.
+- **The bundles** are found by evidence: the commits on the branch that changed the value, the
+  merged pull request GitHub names for each (`gh`), and the bundle whose `publish.json` records
+  that pull request. If a link is missing, the line names the commit and says what is missing.
+
 ### External review findings — `pdca triage` (issue #316)
 
 The maintainer review on a *published* PR is the outer loop's highest-value

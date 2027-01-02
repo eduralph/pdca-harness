@@ -1549,7 +1549,8 @@ def _act_index(cfg: Config, args: argparse.Namespace) -> int:
         print(f"act index: {len(entries)} unreviewed of {len(all_entries)} frozen "
               "cycle(s) (--all for the full index)", file=sys.stderr)
     print(act.render_index(entries, act.patterns(all_entries),
-                           act.load_ledger(cfg), act.recurrences(cfg, all_entries)))
+                           act.load_ledger(cfg), act.recurrences(cfg, all_entries),
+                           act.measure_windows(cfg, full=full, since=args.since)))
     return 0
 
 
@@ -1570,8 +1571,11 @@ def _act_log(cfg: Config, args: argparse.Namespace) -> int:
         print(f"no unreviewed frozen cycles ({len(all_entries)} frozen, all covered by "
               "the last Act) — use --all or --since to re-review", file=sys.stderr)
         return 1
-    text = act.scaffold_entry(entries, act.patterns(all_entries), date=args.date,
-                              recs=act.recurrences(cfg, all_entries))
+
+    def scaffold(kept: list, windows: list[dict]) -> str:
+        return act.scaffold_entry(kept, act.patterns(all_entries), date=args.date,
+                                  recs=act.recurrences(cfg, all_entries), windows=windows)
+
     if args.append:
         # Recording is the ONLY writing path (#298 review): the ledger registration
         # (#149) rides --append with the entry, so a plain `act log` stays the safe,
@@ -1587,14 +1591,19 @@ def _act_log(cfg: Config, args: argparse.Namespace) -> int:
                 print("act: another Act session is running (a flow's auto-Act or a "
                       "concurrent append) — retry when it finishes", file=sys.stderr)
                 return 1
-            return _act_log_append(cfg, args, entries, all_entries, text, full,
-                                   started)
-    print(text)
+            # Measured under the lock: the window starts where the LAST review ended (#1229).
+            windows = act.measure_windows(cfg, full=full, since=args.since)
+            rc = _act_log_append(cfg, args, entries, all_entries,
+                                 lambda kept: scaffold(kept, windows), full, started)
+            if rc == 0:
+                act.record_windows(cfg, args.date, windows)
+            return rc
+    print(scaffold(entries, act.measure_windows(cfg, full=full, since=args.since)))
     return 0
 
 
 def _act_log_append(cfg: Config, args: argparse.Namespace, entries, all_entries,
-                    text: str, full: bool, started: float) -> int:
+                    scaffold, full: bool, started: float) -> int:
     """The writing half of ``act log --append`` — runs INSIDE the Act session lock."""
     act.register_signals(cfg, all_entries, args.date)  # track recurring signals (#149)
     if full:
@@ -1603,7 +1612,7 @@ def _act_log_append(cfg: Config, args: argparse.Namespace, entries, all_entries,
         # and the entries' EXTRACTION-time fingerprints ride along (#299 review
         # round 18) — a bundle recreated between the scaffold and this write must
         # not have its new generation attested by a post-append hash.
-        log = act.append_entry(cfg, text)
+        log = act.append_entry(cfg, scaffold(entries))
         withheld = act.mark_reviewed(
             cfg, reviewed=[e.bundle for e in entries], date=args.date,
             delta_guard=started,
@@ -1615,11 +1624,7 @@ def _act_log_append(cfg: Config, args: argparse.Namespace, entries, all_entries,
         # not both log the same cycles; the loser re-scopes to what is STILL
         # unreviewed (re-rendering the entry) or records nothing at all.
         log, kept, withheld = act.append_reviewed(
-            cfg, entries,
-            lambda kept: act.scaffold_entry(kept, act.patterns(all_entries),
-                                            date=args.date,
-                                            recs=act.recurrences(cfg, all_entries)),
-            date=args.date, delta_guard=started)
+            cfg, entries, scaffold, date=args.date, delta_guard=started)
         if log is None:
             print("act: a concurrent Act covered these cycles while this entry "
                   "was prepared — nothing left to record (rerun to preview the "

@@ -166,7 +166,7 @@ class MarkerFormat(unittest.TestCase):
 
         real_stub = leaves._stub_act
 
-        def stub_with_midrun_events(cfg_, date_, bundles=None):
+        def stub_with_midrun_events(cfg_, date_, bundles=None, windows=None):
             real_stub(cfg_, date_, bundles=bundles)
             _freeze(self.cfg, "60")                     # froze while the session ran
             (reviewed_early / "revalidation-2026-07-19.json").write_text(
@@ -330,7 +330,7 @@ class MarkerFormat(unittest.TestCase):
         self.cfg.templates_dir = self.cfg.root / "no-templates"
         real_stub = leaves._stub_act
 
-        def stub_with_confirming_reval(cfg_, date_, bundles=None):
+        def stub_with_confirming_reval(cfg_, date_, bundles=None, windows=None):
             real_stub(cfg_, date_, bundles=bundles)
             (confirmed / "revalidation-2026-07-19.json").write_text(
                 json.dumps({"date": "2026-07-19", "changed": False, "rows": []}),
@@ -397,7 +397,7 @@ class MarkerFormat(unittest.TestCase):
         self.cfg.templates_dir = self.cfg.root / "no-templates"
         real_stub = leaves._stub_act
 
-        def stub_recreates(cfg_, date_, bundles=None):
+        def stub_recreates(cfg_, date_, bundles=None, windows=None):
             real_stub(cfg_, date_, bundles=bundles)
             shutil.rmtree(d)
             _freeze(self.cfg, "55", date="2026-07-10")     # generation B, mid-session
