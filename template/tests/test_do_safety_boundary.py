@@ -8,7 +8,9 @@ from the leaf logic around it. These tests pin the boundary:
 
 * ``pdca_harness.do_safety`` defines every name of the cluster, and ``leaves.py`` defines
   none of them; the leaf / launch logic in the Stay list remains defined in ``leaves``;
-* the module never imports ``leaves``, and a fresh interpreter importing it does not load it;
+* a fresh interpreter importing the module does not load ``leaves`` (that its source never imports
+  it, not even lazily, is checked where the harness is developed: the template repository's
+  ``tests/test_import_direction.py``, #1210);
 * every ``leaves.<name>`` a caller read before the move still resolves, to the same object,
   ``DoRefused`` included as the same class;
 * a patch on a moved name intercepts the call it intercepted before: on ``do_safety`` for a
@@ -101,16 +103,6 @@ def _defined(tree: ast.Module) -> set[str]:
     return names
 
 
-def _names_leaves(node: ast.AST) -> bool:
-    """True iff an import statement (at any depth, a lazy one too) names ``leaves``."""
-    if isinstance(node, ast.Import):
-        return any("leaves" in alias.name.split(".") for alias in node.names)
-    if isinstance(node, ast.ImportFrom):
-        module = (node.module or "").split(".")
-        return "leaves" in module or any(alias.name == "leaves" for alias in node.names)
-    return False
-
-
 class _Planted(Exception):
     """Raised by a patched seam, so a test sees which binding the call went through."""
 
@@ -146,11 +138,6 @@ class DoSafetyBoundary(unittest.TestCase):
         self.assertEqual(len(STAY), 7)
         self.assertEqual(sorted({*STAY, *ALSO_STAY} - defined), [],
                          "leaves.py no longer defines these, but they are leaf / launch logic")
-
-    def test_the_module_never_imports_leaves(self) -> None:
-        found = [f"line {node.lineno}" for node in ast.walk(ast.parse(self._source()))
-                 if _names_leaves(node)]
-        self.assertEqual(found, [], f"{MODULE} imports leaves: the dependency must run one way")
 
     def test_a_fresh_interpreter_imports_it_without_loading_leaves(self) -> None:
         src = str(Path(leaves.__file__).resolve().parents[1])

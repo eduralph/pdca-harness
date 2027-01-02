@@ -62,3 +62,8 @@ jobs:
       # Reads the guard files only (no copier), so plain unittest reports it truthfully.
       - name: Template ships the same secret guard as the repo
         run: python -m unittest tests.test_secret_guard_sync -v
+
+      # Reads the driver's source and architecture §5 only (no copier). On a failure it prints
+      # the command that updates the baseline.
+      - name: Imports between the layers only get fewer
+        run: python -m unittest tests.test_import_direction -v
