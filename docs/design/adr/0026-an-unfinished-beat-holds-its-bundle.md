@@ -129,8 +129,8 @@ Rejected:
   may still be running then, and what it plants next would read as evidence.
 - **A digest of all evidence the driver writes.** It would also cover a write made after the last
   comparison, but every place the driver writes evidence would have to keep it, and it needs
-  rules for a human's own edits and for bundles that have none. It can be built on this record
-  later (#1289).
+  rules for a human's own edits and for bundles that have none. ADR-0027 builds one
+  on this record, for the files that decide the state (#1289).
 
 ## Consequences
 
@@ -150,10 +150,10 @@ command that acts on a bundle has to ask for the hold itself as well.
 One held bundle can stop work on others: a `pdca flow` that names it, and every publish in merge
 or none mode. That is on purpose, and ends when a human releases the bundle.
 
-These stay open: a process that writes after the driver's last comparison (#1289). While the
-driver lives, only one that detached itself can. After a SIGKILL it is any process the driver had
-started, since nothing stops it: once a re-run has made its own comparison, what the old one still
-writes is believed. So the line for a held bundle tells the operator to make sure that it has
+These stay open: a process that writes after the driver's last comparison, to a file that the
+digests of ADR-0027 do not cover. While the driver lives, only one that detached itself can. After a SIGKILL it is any process the driver had
+started, since nothing stops it: once a re-run has made its own comparison, only those digests show what
+the old one still writes. So the line for a held bundle tells the operator to make sure that it has
 ended before they release the bundle or re-run. Also open: a write into a bundle other than the
 one the process was started for; a gate row that finds the record and rewrites or removes it, as
 rows run as the driver's own user; who really approved a tick or a decision a session wrote; and

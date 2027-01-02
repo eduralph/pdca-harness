@@ -132,6 +132,14 @@ passed your contribution check (T4): one that rewrites either of them every time
 stops the publish, so let it leave a text alone that is in order.
 Nothing needs migrating, but if you keep your own `.gitignore`, add `.unfinished-beats/`.
 
+**Evidence that changes after the driver's last look at it holds the bundle (issue #1289).**
+The driver now keeps digests of `patch.diff`, `close-disposition`, `check-gates.json` and a signed
+§9 in `.unfinished-beats/`. Bundles you have get them when a beat next runs on them, and read as
+before until then. If a script of yours writes one of these files, or types an outcome into §9,
+the bundle reads `HELD` afterwards: use `pdca signoff` for the outcome, and delete the bundle's
+`.seal` file after another such edit
+([05](05-check.md#evidence-written-after-the-last-comparison)).
+
 **A codex Check leaf that turns its sandbox off is refused (issue #981).** The
 harness now runs a codex reviewer or `[[leaves.advisory]]` under a policy of its own,
 which keeps your credentials from the commands the leaf runs. The template's `argv`
@@ -180,6 +188,14 @@ harness confines. It used to run with everything you can read, and the bundle di
 
 A review filed before the upgrade gets no such row, whichever leaf wrote it: nothing recorded
 then how it ran ([05](05-check.md#a-leaf-the-harness-does-not-confine)).
+
+**A claude plan reviewer is held to the Check leaves' rules (issue #1069).** A
+`[[leaves.plan_advisory]]` leaf with `family = "claude"` no longer runs when its `argv` is not
+one of the shapes the harness confines (a wrapper such as `npx`, an option such as
+`--settings`), or while the flow's environment sets `NODE_OPTIONS` or
+`CLAUDE_CODE_RESTRICTED`: the bundle gets a "NOT COMPLETED" placeholder that says why, and
+step 4's `pdca doctor` exits 1 on it. Its `[families.claude]` table is ignored, with a line on
+stderr. The template's own example needs no edit ([05](05-check.md#the-leaf-sandbox)).
 
 **A claude publisher runs in a sandbox (issue #929).** What it runs and reads no longer
 gets the keys in your environment or the credential files the policy names; the CLI itself

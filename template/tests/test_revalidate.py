@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from pdca_harness import act, cli, gates, revalidate, state
+from pdca_harness import act, cli, evidence, gates, revalidate, state
 from pdca_harness.config import Config, LeafConfig
 
 # A real bundle-scoped gate keyed on a stable (element, rule_id, check) so a frozen row
@@ -62,9 +62,8 @@ class Revalidate(unittest.TestCase):
         (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
         self.cfg.gates_checks = [frozen_gate]
         gates.run_gates(d, self.cfg)  # writes the frozen check-gates.json / .md
-        (d / "SUMMARY.md").write_text(
-            "## 9. Check sign-off\n- Outcome: accepted\n- By / date: t / 2026-06-04\n",
-            encoding="utf-8")
+        evidence.write(d, "SUMMARY.md",   # as the driver records it (#1289)
+                       "## 9. Check sign-off\n- Outcome: accepted\n- By / date: t / 2026-06-04\n")
         self.assertEqual(state.state(d), state.COMPLETE)
         return d
 
@@ -134,9 +133,8 @@ class Revalidate(unittest.TestCase):
         (d / "brief.md").write_text("- **Slug:** dup\n", encoding="utf-8")
         (d / state.CLOSE_MARKER).write_text("duplicate\n", encoding="utf-8")
         gates.run_close_gates(d, self.cfg)  # frozen N/A matrix
-        (d / "SUMMARY.md").write_text(
-            "## 9. Check sign-off\n- Outcome: accepted\n- By / date: t / 2026-06-04\n",
-            encoding="utf-8")
+        evidence.write(d, "SUMMARY.md",   # as the driver records it (#1289)
+                       "## 9. Check sign-off\n- Outcome: accepted\n- By / date: t / 2026-06-04\n")
         self.assertEqual(state.state(d), state.COMPLETE)
         self.cfg.gates_checks = [_FAIL]  # a real gate that WOULD fail on a missing patch
         result = revalidate.revalidate(self.cfg, d, "2026-06-12")

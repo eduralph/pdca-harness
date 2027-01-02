@@ -63,6 +63,7 @@ from . import rubric as rubric_mod
 from . import sizing, split
 from . import assemble
 from . import brief
+from . import evidence
 from . import families
 from . import gates
 from . import guard
@@ -132,7 +133,7 @@ from .leaf_confine import (_BUILDER_PERMISSION_MODES,
                            _meets, _missing_value,
                            _names_claude_code, _not_allowed, _note_ignored_overrides,
                            _operator_denies, _option_values, _physical_twin,
-                           _posture_reason, _quoted,
+                           _plan_leaf_profile, _plan_leaf_seeded, _posture_reason, _quoted,
                            _reaches, _read_rule,
                            _read_rules_around, _resolves, _rule_name, _rule_path, _sandbox_argv,
                            _seed_plan_sandbox_settings, _seed_sandbox_agents,
@@ -768,9 +769,11 @@ def sandbox_bin_dir() -> Path | None:
     """:data:`SANDBOX_BIN_DIR` when it may go on a claude leaf's ``PATH``, else None. Fail
     closed: what this cannot show is not trusted. It may when
 
-    * it and its ``bwrap`` are owned by uid 0, neither is group- or other-writable, and neither
-      is a symlink: a directory on PATH that anyone else can write lets them plant any command
-      a leaf runs (the installer refuses the same layouts);
+    * it, the directory it is in and its ``bwrap`` are owned by uid 0, none is group- or
+      other-writable, and none is a symlink: a directory on PATH that anyone else can write lets
+      them plant any command a leaf runs, and who can write the one above it can put another in
+      its place (#1079). The installer refuses the same layouts (``check_paths``), and like it
+      this looks no higher;
     * it holds ``bwrap`` and nothing else: anything more would shadow that name further down
       PATH for every command the leaf runs;
     * this process can execute that ``bwrap``: a PATH lookup skips one it cannot, so the leaf
@@ -780,7 +783,8 @@ def sandbox_bin_dir() -> Path | None:
       replace or remove it, is stale and is not used."""
     d = SANDBOX_BIN_DIR
     bwrap = d / "bwrap"
-    if not (_root_owned_unwritable(d, is_dir=True)
+    if not (_root_owned_unwritable(d.parent, is_dir=True)
+            and _root_owned_unwritable(d, is_dir=True)
             and _root_owned_unwritable(bwrap, is_dir=False)):
         return None
     try:
@@ -5389,7 +5393,8 @@ def _records_changed(d: Path, rec: _Siblings, now: dict[str, tuple],
     rest: list[str] = []
     for rel, how in there.items():
         name, record = rel[len(at) + 1:], f"{rel.rpartition('.')[0]}.json"
-        if unfinished.of_a_beat(name) and (how == "made" or record in was or record in now):
+        if unfinished.of_a_beat(name) and (how == "made" or record in was or record in now
+                                           or name.endswith(evidence.SUFFIX)):
             beats.setdefault(unfinished.whose(name), []).append(rel)
         else:
             rest.append(rel)
@@ -6175,11 +6180,11 @@ def _stub_build(d: Path, cfg: Config) -> None:
         "def test_placeholder():\n    assert True\n",
         encoding="utf-8",
     )
-    (d / "patch.diff").write_text(
+    evidence.write(
+        d, "patch.diff",
         "# Stub patch produced by the Do leaf for the vertical slice.\n"
         "# A real builder writes a unified diff here.\n"
         f"# (the shipped test is {test_rel})\n",
-        encoding="utf-8",
     )
     (d / "build-notes.md").write_text(
         "# Build notes (builder rationale — withheld from the reviewer)\n\n"
@@ -6614,7 +6619,16 @@ def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: P
         return leaf, confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
                                                     confined=confine.confined), preflight
     except _LeafNotSpawned as exc:
-        reason = _not_spawned_reason(exc)
+        _file_not_spawned(exc, error_log, unavailable)
+    return None
+
+
+def _file_not_spawned(exc: _LeafNotSpawned, error_log: Path,
+                      unavailable: Callable[[str, str], None]) -> None:
+    """File a leaf the harness refused before its spawn, as :func:`_confine_and_seed` says: the
+    error log first, settled, then the site's own ``unavailable`` with ``_FAIL_STARTUP``. Shared
+    with the plan runner (#1069)."""
+    reason = _not_spawned_reason(exc)
     memory_log = _memory_log_for(error_log)
     if memory_log is not None:
         with contextlib.suppress(OSError):
@@ -6624,7 +6638,6 @@ def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: P
     except OSError as log_exc:
         print(f"leaves: could not write {error_log.name} ({log_exc})", file=sys.stderr)
     unavailable(reason, _FAIL_STARTUP)
-    return None
 
 
 def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
@@ -7902,7 +7915,20 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
     could not start on this host — the CLI refusing outright, or every Bash call dying
     in the sandbox's own startup while the CLI exits 0 — is filed as ``sandbox-empty``
     infra, on the vendor's own evidence, never as a substantive empty result. A review
-    the leaf still delivered without Bash is kept, with a note that Bash was down."""
+    the leaf still delivered without Bash is kept, with a note that Bash was down.
+
+    A leaf whose argv, keys or environment could undo the seeded policy is NOT spawned
+    (#1069, :func:`_plan_leaf_profile`), and is filed as a Check leaf refused for it is."""
+    error_log = d / f"plan-advisory-{leaf_id}.error.log"
+
+    def unavailable(reason: str, failure: str) -> None:
+        _plan_advisory_unavailable(d, leaf_id, reason, failure=failure, error_log=error_log)
+
+    try:
+        profile = _plan_leaf_profile(cfg, leaf)
+    except _LeafNotSpawned as exc:
+        _file_not_spawned(exc, error_log, unavailable)
+        return
     with tempfile.TemporaryDirectory(prefix="pdca-plan-advisory-") as tmp, \
             _pinned_plan_target(d, cfg) as target:
         sandbox = Path(tmp)
@@ -7915,7 +7941,6 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
         if manifest:
             (sandbox / "dependency-state.json").write_text(
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        profile = cfg.profile(leaf)
         _seed_sandbox_agents(cfg, sandbox)
         # DELIBERATELY no _seed_sandbox_settings / _sandbox_argv here (#301 review
         # round 6): those carry the CHECK-leaf sandbox grants ([leaves.sandbox]
@@ -7937,7 +7962,6 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
         if seeded:
             extra += list(profile.settings_scope_argv)
         out = sandbox / f"plan-advisory-{leaf_id}.md"
-        error_log = d / f"plan-advisory-{leaf_id}.error.log"
         bash = _BashSandboxProbe()
         # The third site on the SAME artifact owner (#541): the plan reviewer's sandbox is
         # no different, so a dead attempt's residue must not be filed as the brief's review
@@ -7948,15 +7972,14 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
         empty = "produced no artifact"
         filed = _LeafHarvest(
             produced=out, dest=plan_advisory_artifact(d, leaf_id),
-            unavailable=lambda reason, failure: _plan_advisory_unavailable(
-                d, leaf_id, reason, failure=failure, error_log=error_log),
-            empty_reason=empty, explain=_sandbox_account(bash, empty),
+            unavailable=unavailable, empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
             leaf, sandbox, _plan_advisory_prompt(spec, leaf_id),
             error_log=error_log,
             label=f"Plan advisory {leaf_id} {d.name}",
             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
-            stream_json=True, env=env, extra_argv=extra, cfg=cfg, on_event=bash)
+            stream_json=True, env=env, extra_argv=extra, cfg=cfg, on_event=bash,
+            profile=profile)   # the pinned built-in one for a seeded leaf (#1069)
         dead = bash.sandbox_start_failure() if filed else ""
         if dead:  # delivered without Bash (#526): say so, whatever the leaf said
             _note_bash_unavailable(plan_advisory_artifact(d, leaf_id), dead)

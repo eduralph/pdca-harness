@@ -268,7 +268,7 @@ status: active
   not merged. The run goes on with the rest, names the bundle and the way out, and exits 3
   unless another bundle failed ([09](09-parallel-lanes.md)). A bundle that reads **`HELD`**
   is another thing: its files changed while a beat was left unfinished in it (the driver was
-  killed, say), so none of them is evidence, in this run or a later one. Every command
+  killed, say), or after the driver last compared them, so none of them is evidence, in this run or a later one. Every command
   refuses it, and `pdca flow` drives nothing when it was named one, until a human puts the
   files right or deletes the record beside the bundle
   ([03](03-cycle-automation.md#evidence-is-owned-by-the-beat-that-wrote-it--built)).
