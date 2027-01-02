@@ -723,6 +723,31 @@ start. In each case a reused lane goes back on the branch it held ([04](04-do.md
 A Check leaf that runs unconfined starts through the same probe, so that §6 says it ran only
 if its command did ([05](05-check.md#a-leaf-the-harness-does-not-confine), #982).
 
+### What a leaf used
+
+Each leaf attempt leaves one JSON line in the bundle's `usage.jsonl` (issue #1207): builder,
+reviewer, advisories, plan advisories, sizer, splitter and publisher. The driver reads the
+figures from the event stream of the vendor's CLI.
+
+```json
+{"leaf": "check-review", "round": 2, "attempt": 1, "family": "codex", "model": "gpt-6-astra", "ok": true, "measured": true, "input_tokens": 41200, "cache_read_tokens": 380416, "cache_write_tokens": null, "output_tokens": 9120, "at": "2027-01-02T10:15:00+00:00"}
+```
+
+- `input_tokens` leaves the cached input out. `round` counts the iterates, `attempt` the
+  retries of one launch. `ok` says whether the process succeeded, not what the review said.
+- An iterate does not archive the file, so the sum over its lines covers every round.
+- **Not measured is never zero.** `"measured": false` with `null` counts means that no figure
+  is known: the leaf was killed before it reported one or could not be started, its family has
+  no stream (gemini, no family), or it was an interactive publisher or splitter session. A count that the vendor
+  does not report is `null` too. A sum is then a lower bound.
+- Plan, sign-off and Act sessions have no line: one session can cover several bundles.
+- Recording never fails a leaf. A line that cannot be written is dropped, with a message on
+  stderr; so is that of a leaf whose bundle is held afterwards ([11](11-troubleshooting.md)).
+- No command reads the file and it decides nothing. It is the driver's: what a builder, a
+  sizer or a gate row changes in it refuses the Do or the gate run, as for its other files.
+  A publisher or splitter session is not compared that way, so the file is a cost record and
+  no evidence.
+
 ### Waves in execution
 
 [Step 03](03-plan.md#ordering-and-routing-the-batch) covers *declaring* the

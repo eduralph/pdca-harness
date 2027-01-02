@@ -245,6 +245,9 @@ DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl", UNCO
 # Yet a bundle cannot hold any of them without having run a cycle, so each is unambiguous
 # evidence. Adding them to DOWNSTREAM_OF_BRIEF instead would fix the misclassification
 # below and break termination, which is the worse bug.
+#
+# Not here, though an iterate keeps it too: `usage.jsonl` (#1207). A plan reviewer, the sizer
+# and the splitter leave rows in it before any Do, so it is no evidence that a cycle ran.
 CYCLE_EVIDENCE_ONLY = ("auto-iterate.json", "loop-telemetry.json", "deferred-findings.json")
 
 # Which beat owns each state-bearing bundle file (#919 / #976). A bundle file counts as
@@ -291,6 +294,7 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "build.memory.jsonl": OWNER_DRIVER,
     "auto-iterate.json": OWNER_DRIVER,
     "loop-telemetry.json": OWNER_DRIVER,
+    "usage.jsonl": OWNER_DRIVER,   # `usage.USAGE_LOG` (#1207)
     "deferred-findings.json": OWNER_DRIVER,
     "sizing.json": OWNER_DRIVER,
     "stack-base": OWNER_DRIVER,
