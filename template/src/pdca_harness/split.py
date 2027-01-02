@@ -819,8 +819,9 @@ def _parent_plan(parent: Path, cfg) -> tuple[str, str, str] | None:
         # The fields only, not the dependency clause: the rebuilt brief declares no
         # external dependency (:func:`_split_parent_brief`), so the archive's declarations
         # never reach it — one this host no longer registers or provides must not refuse
-        # the split.
-        problems = handoff.check_planner(source.parent, cfg, dependencies=False)
+        # the split. Nor the Architecture field (#1227): the parent builds nothing.
+        problems = handoff.check_planner(source.parent, cfg, dependencies=False,
+                                         architecture=False)
         slug = _brief.whole_field(source, "slug")
         target = _brief.whole_field(source, "repo + branch target")
     except (OSError, ValueError) as exc:   # ValueError: bytes that are not UTF-8
