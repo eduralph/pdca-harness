@@ -180,13 +180,20 @@ class TwoLanesMakeTheirWorktreesAtOnce(unittest.TestCase):
         self.assertEqual([p.name for p in self.tmp.glob("*-registry.lock")],
                          ["checkout.pdca-wt-registry.lock"])
 
-    def test_no_lock_means_no_change(self) -> None:
+    def test_no_lock_means_no_add_but_a_removal_still_goes_through_git(self) -> None:
+        gone = self.tmp / "gone"
+        self._git("worktree", "add", "-q", "--detach", str(gone), "HEAD")
         (self.tmp / "checkout.pdca-wt-registry.lock").mkdir()  # it cannot be opened
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertIsNone(worktree.ensure(self.d, self.cfg))
         self.assertIn("-registry.lock", err.getvalue())
         self.assertFalse((self.tmp / "checkout.pdca-wt").exists())
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                worktree._git(self.primary, "worktree", "remove", "--force", str(gone)), 0)
+        self.assertFalse(gone.exists())
+        self.assertEqual(list((self.primary / ".git" / "worktrees").glob("*")), [])
 
     def test_a_failed_add_says_what_git_said(self) -> None:
         wt = self.tmp / "checkout.pdca-wt"

@@ -172,8 +172,10 @@ def _git_out(repo: Path, *args: str, stdin: bytes | None = None, objects: str | 
     lacks (#1052). ``index``: an index file of the driver's own, read and written in place of
     the work tree's.
 
-    A command that changes ``repo``'s list of worktrees runs under :func:`_registry_lock`,
-    and is not run when that lock cannot be had (exit code 1). A failed ``worktree add`` has
+    A command that changes ``repo``'s list of worktrees runs under :func:`_registry_lock`.
+    When that lock cannot be had, an ``add`` is not run (exit code 1). A ``remove`` or
+    ``prune`` runs without it: its callers answer a failure by deleting the tree themselves,
+    which would leave git's entry for it behind. A failed ``worktree add`` has
     git's own words printed, since its callers only say that it failed (#1218)."""
     env = None if objects is None and index is None else dict(os.environ)
     if objects is not None:
@@ -182,15 +184,19 @@ def _git_out(repo: Path, *args: str, stdin: bytes | None = None, objects: str | 
     if index is not None:
         env["GIT_INDEX_FILE"] = index
     verb = _worktree_verb(args)
-    try:
-        with (_registry_lock(repo) if verb in ("add", "remove", "prune")
-              else contextlib.nullcontext()):
-            run = subprocess.run(["git", *_NO_HOOKS, "-C", str(repo), "--work-tree",
-                                  os.path.abspath(repo), *args], input=stdin,
-                                 capture_output=True, env=env)
-    except _RegistryBusy as exc:
-        print(f"worktree: {exc}; `git worktree {verb}` was not run", file=sys.stderr)
-        return 1, b""
+    with contextlib.ExitStack() as held:
+        if verb in ("add", "remove", "prune"):
+            try:
+                held.enter_context(_registry_lock(repo))
+            except _RegistryBusy as exc:
+                print(f"worktree: {exc}; `git worktree {verb}` "
+                      f"{'was not run' if verb == 'add' else 'runs without it'}",
+                      file=sys.stderr)
+                if verb == "add":
+                    return 1, b""
+        run = subprocess.run(["git", *_NO_HOOKS, "-C", str(repo), "--work-tree",
+                              os.path.abspath(repo), *args], input=stdin,
+                             capture_output=True, env=env)
     if verb == "add" and run.returncode != 0:
         said = " ".join(run.stderr.decode("utf-8", "replace").split())
         print(f"worktree: `git worktree add` exited {run.returncode}: {said[-500:]}",
