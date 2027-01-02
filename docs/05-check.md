@@ -1529,18 +1529,19 @@ The harness puts `sandbox-bin/` first on the `PATH` of every claude leaf,
 interactive or headless, also when the rest of that `PATH` has no `bwrap`,
 only while all of these hold:
 
-- that directory and its `bwrap` are owned by root, not group- or
-  other-writable, and not symlinks;
+- that directory, the `/usr/local/lib/pdca-harness` it is in and its `bwrap`
+  are owned by root, not group- or other-writable, and not symlinks;
 - the directory holds nothing else;
 - the leaf can execute that `bwrap`;
 - that `bwrap` has the same bytes as `/usr/bin/bwrap`, so a stale copy is
   never used.
 
 A directory on `PATH` that someone else can write would let them plant any
-command, and anything beside `bwrap` would shadow a command of that name. If a
-leaf has the `gh` guard shim, the shim stays first. That applies only to a
-directory the harness made for the shim; a directory that is merely named like
-one gets no place ahead of the copy. codex and generic leaves are never changed.
+command; if they can write its parent, they can replace it whole. Anything
+beside `bwrap` would shadow a command of that name. If a leaf has the `gh`
+guard shim, the shim stays first. That applies only to a directory the harness
+made for the shim; a directory that is merely named like one gets no place
+ahead of the copy. codex and generic leaves are never changed.
 
 **The cost.** One program on the host, the copy, may create user namespaces
 under an unconfined profile. That is what the stock restriction exists to

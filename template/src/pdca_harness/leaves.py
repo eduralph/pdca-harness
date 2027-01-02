@@ -766,9 +766,11 @@ def sandbox_bin_dir() -> Path | None:
     """:data:`SANDBOX_BIN_DIR` when it may go on a claude leaf's ``PATH``, else None. Fail
     closed: what this cannot show is not trusted. It may when
 
-    * it and its ``bwrap`` are owned by uid 0, neither is group- or other-writable, and neither
-      is a symlink: a directory on PATH that anyone else can write lets them plant any command
-      a leaf runs (the installer refuses the same layouts);
+    * it, the directory it is in and its ``bwrap`` are owned by uid 0, none is group- or
+      other-writable, and none is a symlink: a directory on PATH that anyone else can write lets
+      them plant any command a leaf runs, and who can write the one above it can put another in
+      its place (#1079). The installer refuses the same layouts (``check_paths``), and like it
+      this looks no higher;
     * it holds ``bwrap`` and nothing else: anything more would shadow that name further down
       PATH for every command the leaf runs;
     * this process can execute that ``bwrap``: a PATH lookup skips one it cannot, so the leaf
@@ -778,7 +780,8 @@ def sandbox_bin_dir() -> Path | None:
       replace or remove it, is stale and is not used."""
     d = SANDBOX_BIN_DIR
     bwrap = d / "bwrap"
-    if not (_root_owned_unwritable(d, is_dir=True)
+    if not (_root_owned_unwritable(d.parent, is_dir=True)
+            and _root_owned_unwritable(d, is_dir=True)
             and _root_owned_unwritable(bwrap, is_dir=False)):
         return None
     try:
