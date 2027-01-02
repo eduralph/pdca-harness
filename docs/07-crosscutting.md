@@ -1614,16 +1614,24 @@ df -i "${TMPDIR:-/tmp}"
   `sudo systemctl mask tmp.mount`, then reboot.
 
 **Keeping them trimmed.** A tmpfs is emptied at every reboot; a directory on disk may not be.
-Give it an age limit in `/etc/tmpfiles.d/tmp.conf`, which replaces the distribution's rule for
-`/tmp`, and which `systemd-tmpfiles-clean.timer` applies daily:
+`systemd-tmpfiles-clean.timer` removes old files daily, by the rules in `tmpfiles.d`. For
+`/tmp`, copy the distribution's file and set the age on its `/tmp` line. Copy it whole: a file
+in `/etc` replaces the one of the same name, and that one often trims `/var/tmp` too.
+
+```bash
+sudo cp /usr/lib/tmpfiles.d/tmp.conf /etc/tmpfiles.d/tmp.conf
+# then edit the /tmp line, for example:  q /tmp 1777 root root 10d
+```
+
+For a `TMPDIR` of your own, put a rule with its full path in a file of its own, such as
+`/etc/tmpfiles.d/pdca-tmp.conf`:
 
 ```
-q /tmp 1777 root root 10d
+e /home/you/.cache/pdca-tmp - - - 10d
 ```
 
-For a `TMPDIR` of your own, add a line `e /home/you/.cache/pdca-tmp - - - 10d` with its full
-path. Keep the age well above your longest run: a file a running leaf has not touched for that
-long is removed too.
+Keep the age well above your longest run: a file a running leaf has not touched for that long
+is removed too.
 
 ### Housekeeping: sweep & cleanup
 

@@ -128,10 +128,13 @@ class TheRowMeasuresWhereTempFilesGo(_Case):
         mounts = self.tmp / "mounts"
         spaced = str(self.temp / "a b")
         (self.temp / "a b").mkdir()
+        def at(path: str) -> str:   # as the kernel writes a path there
+            return path.replace(" ", "\\040")
+
         mounts.write_text("/dev/x / ext4 rw 0 0\n"
-                          f"tmpfs {self.temp} tmpfs rw 0 0\n"
-                          f"/dev/y {spaced.replace(' ', chr(92) + '040')} ext4 rw 0 0\n"
-                          f"tmpfs {self.temp}-other tmpfs rw 0 0\n", encoding="utf-8")
+                          f"tmpfs {at(str(self.temp))} tmpfs rw 0 0\n"
+                          f"/dev/y {at(spaced)} ext4 rw 0 0\n"
+                          f"tmpfs {at(str(self.temp))}-other tmpfs rw 0 0\n", encoding="utf-8")
         self.assertTrue(doctor._on_tmpfs(self.temp, mounts=mounts))
         self.assertFalse(doctor._on_tmpfs(Path(spaced), mounts=mounts))
         self.assertFalse(doctor._on_tmpfs(self.tmp, mounts=mounts))
