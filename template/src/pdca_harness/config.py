@@ -62,6 +62,19 @@ def memory_max_value(raw, where: str) -> str:
     return val
 
 
+def plan_architecture_value(raw) -> list[str]:
+    """``[plan].architecture`` as the list of paths it must be (#1227), or a ``ValueError``.
+
+    Refused rather than read as unset, as ``wave_mode`` is: a setting that is there but not
+    understood would switch the Plan-exit check off without a word."""
+    if not isinstance(raw, list) or not all(
+            isinstance(p, str) and p.strip() and not Path(p.strip()).is_absolute()
+            and ".." not in Path(p.strip()).parts for p in raw):
+        raise ValueError(f"[plan].architecture {raw!r} is not a list of document paths inside "
+                         'the target checkout, e.g. ["docs/architecture.md"]')
+    return [p.strip() for p in raw]
+
+
 def check_leaf_concurrency_value(raw, *, note: bool = True) -> int:
     """``[driver].check_leaf_concurrency`` as a width (issue #1043): ``0`` = every selected
     Check leaf at once, ``1`` = one after another (today's order), ``k`` = at most ``k``.
@@ -165,6 +178,10 @@ class Config:
     # a linked proposal AND a spec — not just one notes_cmd. Each: {type, ...} where type ∈
     # {github, gitlab, csv, file, command}; empty ⇒ only the legacy notes_cmd path.
     plan_sources: list[dict] = field(default_factory=list)
+    # The target's architecture documents (issue #1227), paths inside the target checkout.
+    # Set ⇒ the planner reads them and every brief carries an ``Architecture`` field, checked
+    # before Do (pdca_harness.architecture). Empty ⇒ off. ``[plan].architecture``.
+    plan_architecture: list[str] = field(default_factory=list)
     # Publish mechanics — config-driven so the harness ships project-agnostic.
     # Branch patterns are .format(id=, slug=) strings; issue_trailer is .format(id=).
     fix_branch_pattern: str = "fix/{id}-{slug}"
@@ -504,6 +521,11 @@ class Config:
     # invocations, not per-run). Below it, the flow skips Act with a hint. ``1`` restores
     # run-after-every-flow; ``--no-act`` always forces skip. ``[driver].act_cadence``.
     act_cadence: int = 5
+    # Architecture measures an Act review reads from the target repository at the start and the
+    # end of its window (issue #1229). ``[[act.measures]]``: {name, target, file, key, worse}.
+    # Kept as configured: a row that is wrong is reported in the review, not dropped here.
+    # Empty ⇒ the review says nothing about measures.
+    act_measures: list = field(default_factory=list)
     # Close-disposition fast path (issue #60): the disposition-hint classes that mark a
     # bundle as close / no-fix, so the driver skips the builder + reviewer leaves and
     # routes it straight to sign-off. ``[driver].close_dispositions`` in pdca.toml; the
@@ -653,6 +675,7 @@ class Config:
         paths = data.get("paths", {})
         tracker = data.get("tracker", {})
         plan_sources = list(data.get("plan", {}).get("source", []))  # [[plan.source]] (#102)
+        plan_architecture = plan_architecture_value(data.get("plan", {}).get("architecture", []))
         publisher_cfg = data.get("publisher", {})
         leaves = data.get("leaves", {})
         gates = data.get("gates", {})
@@ -697,6 +720,10 @@ class Config:
         # CI and the offline self-test (`make`) stay deterministic (=stub, no
         # Claude/TTY) even when the shipped config wires the leaves to "command".
         mode_override = os.environ.get("PDCA_LEAVES_MODE") or None
+        # No planner model runs then, so nobody fills the Architecture field (#1227): an
+        # offline rehearsal of the toy brief must not be held for it.
+        if mode_override == "stub":
+            plan_architecture = []
 
         def leaf(name: str) -> LeafConfig:
             d = leaves.get(name, {})
@@ -885,6 +912,9 @@ class Config:
                   "it is fixed", file=sys.stderr)
         regate_between_waves = bool(driver_cfg.get("regate_between_waves", False))
         act_cadence = max(1, int(driver_cfg.get("act_cadence", 5)))  # issue #109
+        act_measures = data.get("act", {}).get("measures", [])       # issue #1229
+        if not isinstance(act_measures, list):   # a single [act.measures] table is one row
+            act_measures = [act_measures]
         # Footprint sweep mode (issue #297). An unknown value falls back to "clean" with a
         # note — the fail-safe direction is "still sweeps", never a silently-growing quota.
         sweep_worktrees = str(driver_cfg.get("sweep_worktrees", "clean")).strip().lower()
@@ -955,6 +985,7 @@ class Config:
             tracker_export_csv=tracker.get("export_csv", ""),
             notes_cmd=tracker.get("notes_cmd", ""),
             plan_sources=plan_sources,
+            plan_architecture=plan_architecture,
             fix_branch_pattern=publisher_cfg.get("fix_branch_pattern", "fix/{id}-{slug}"),
             feature_branch_pattern=publisher_cfg.get("feature_branch_pattern", "enhancement/{id}-{slug}"),
             base_remote=publisher_cfg.get("base_remote", "upstream"),
@@ -1009,6 +1040,7 @@ class Config:
             expected_checks_error=expected_checks_error,
             regate_between_waves=regate_between_waves,
             act_cadence=act_cadence,
+            act_measures=act_measures,
             sweep_worktrees=sweep_worktrees,
             leaf_memory_max=leaf_memory_max,
             check_leaf_concurrency=check_leaf_concurrency,

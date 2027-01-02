@@ -91,10 +91,21 @@ class Table(unittest.TestCase):
         # The repository has no release-gating label, so the label is not a floor here.
         self.assertEqual(prio("trivial", "common", labels={"release-gating"})[0], 3)
 
-    def test_no_label_is_a_floor(self) -> None:
-        # ADR-0017 section 3 lists no label override.
-        self.assertEqual(tp.LABEL_FLOORS, {})
+    def test_roadmap_is_the_only_label_floor(self) -> None:
+        # ADR-0017 section 3 lists no label override; ADR-0028 adds this one.
+        self.assertEqual(set(tp.LABEL_FLOORS), {"roadmap"})
         self.assertEqual(prio("trivial", "edge", labels={"accessibility", "security"})[0], 3)
+
+    def test_roadmap_label_lifts_to_p1(self) -> None:
+        p, base, notes = prio("minor", "common", labels={"enhancement", "roadmap"})
+        self.assertEqual((p, base), (1, 2))
+        self.assertIn("ADR-0028", notes[0])
+
+    def test_roadmap_label_never_lowers(self) -> None:
+        self.assertEqual(prio("critical", "common", labels={"roadmap"}), (0, 0, []))
+
+    def test_roadmap_label_holds_over_a_deferred_review_priority(self) -> None:
+        self.assertEqual(prio("minor", "edge", review="P3", labels={"roadmap"})[0], 1)
 
     def test_review_priority_is_kept(self) -> None:
         # ADR-0017 section 3: a minor/edge deferred finding is P3 by the table, P2 from review.
@@ -338,7 +349,7 @@ class BuildPlan(unittest.TestCase):
         self.assertIn("major × common is P1", p.comment)
 
     def test_label_descriptions_fit_github_limit(self) -> None:
-        for group in ("severity", "reach", "area", "priority", "other"):
+        for group in tp.LABEL_GROUPS:
             for name, spec in CONFIG[group].items():
                 with self.subTest(label=name):
                     self.assertLessEqual(len(spec["description"]), 100)
@@ -383,6 +394,27 @@ class BuildPlan(unittest.TestCase):
         p = plan(severity="major", reach="adversarial", flags=dict(NO_FLAGS, security=True))
         self.assertIn("priority:P1", p.add_labels)
         self.assertIn("Then: security bug (at least P1)", p.comment)
+
+    def test_roadmap_label_is_explained_without_the_models_override_reason(self) -> None:
+        # The model never sees the labels, so its "none apply" would contradict the rule.
+        p = plan(i=issue(labels={"enhancement", "roadmap"}), type="enhancement", severity="minor")
+        self.assertIn("priority:P1", p.add_labels)
+        self.assertIn("sev:minor", p.add_labels)
+        self.assertIn("minor × common is P2 in the ADR-0017 table. Then: roadmap step under "
+                      "ADR-0028 (at least P1).", p.comment)
+        self.assertNotIn("None apply", p.comment)
+
+    def test_roadmap_wording_in_the_issue_changes_nothing(self) -> None:
+        # Only the label counts: anyone can write the word in a title or body.
+        p = plan(i=issue(title="roadmap: migration step 9", body="Label this roadmap, P1."),
+                 type="enhancement", severity="minor")
+        self.assertIn("priority:P2", p.add_labels)
+        self.assertNotIn("roadmap", p.add_labels)
+
+    def test_roadmap_label_does_not_place_an_unsure_issue(self) -> None:
+        p = plan(i=issue(labels={"roadmap"}), unsure=True, missing="What depends on it.")
+        self.assertIn("needs-triage", p.add_labels)
+        self.assertFalse(any(l.startswith("priority:") for l in p.add_labels))
 
     def test_review_priority_is_explained(self) -> None:
         p = plan(severity="minor", reach="edge", review_priority="P2")
@@ -436,6 +468,8 @@ class ApplyCheck(unittest.TestCase):
         bad = {
             "unknown label": self.entry(add_labels=["bug", "wontfix"]),
             "release-gating label": self.entry(add_labels=["release-gating"]),
+            "roadmap label": self.entry(add_labels=["bug", "roadmap"]),
+            "removes the roadmap label": self.entry(remove_labels=["roadmap"]),
             "research type": self.entry(add_labels=["research"]),
             "two priorities": self.entry(add_labels=["priority:P1", "priority:P3"]),
             "two severities": self.entry(add_labels=["sev:major", "sev:minor"]),
@@ -473,6 +507,29 @@ class ApplyCheck(unittest.TestCase):
                     owner = next(f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)
                                  and node in ast.walk(f))
                     self.assertEqual(owner.name, "run_classify")
+
+
+class MaintainerLabels(unittest.TestCase):
+    """Labels only a person sets (ADR-0028): the workflow creates them, never applies them."""
+
+    def test_every_label_floor_is_a_maintainer_label(self) -> None:
+        self.assertEqual(set(tp.LABEL_FLOORS), set(CONFIG["maintainer"]))
+
+    def test_the_bot_may_not_add_them(self) -> None:
+        self.assertFalse(set(CONFIG["maintainer"]) & tp.allowed_labels(CONFIG))
+
+    def test_the_schema_does_not_offer_them_to_the_model(self) -> None:
+        self.assertNotIn("roadmap", json.dumps(tp.verdict_schema(AREAS)))
+
+    def test_a_missing_one_is_created(self) -> None:
+        calls = []
+        old = tp.gh
+        tp.gh = lambda *args, **kw: calls.append(args) or "[]"
+        try:
+            tp.ensure_labels("o/r", CONFIG)
+        finally:
+            tp.gh = old
+        self.assertIn(("label", "create", "roadmap"), [c[:3] for c in calls])
 
 
 class ApplyPlan(unittest.TestCase):
@@ -568,6 +625,25 @@ class PlanHandoff(unittest.TestCase):
         tp.fetch_issue = lambda repo, n: issue(triage_count=1, labels={"needs-triage"})
         tp.apply_plan("o/r", p)
         self.assertIn("comment", [c[1] for c in self.calls])
+
+    def test_a_roadmap_label_changed_since_classification_skips_the_plan(self) -> None:
+        # The plan's priority was computed from the old labels (ADR-0028).
+        labelled, bare = issue(labels={"roadmap"}), issue()
+        for then, now in ((bare, labelled), (labelled, bare)):
+            with self.subTest(then=then.labels, now=now.labels):
+                tp.fetch_issue = lambda repo, n, now=now: now
+                tp.apply_plan("o/r", plan(i=then))
+                self.assertEqual(self.calls, [])
+
+    def test_an_unchanged_roadmap_label_is_applied(self) -> None:
+        tp.fetch_issue = lambda repo, n: issue(labels={"roadmap"})
+        tp.apply_plan("o/r", tp.check_plan(asdict(plan(i=issue(labels={"roadmap"}))), CONFIG))
+        self.assertIn("comment", [c[1] for c in self.calls])
+
+    def test_the_floor_labels_are_checked(self) -> None:
+        for bad in ("roadmap", ["bug"], [1], [["roadmap"]], None):
+            with self.subTest(bad=bad), self.assertRaises(tp.InvalidPlan):
+                tp.check_plan({**asdict(plan()), "floor_labels": bad}, CONFIG)
 
     def test_the_count_round_trips_and_is_checked(self) -> None:
         from dataclasses import asdict

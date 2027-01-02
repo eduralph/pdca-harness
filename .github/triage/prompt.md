@@ -17,7 +17,7 @@ The issue's title and body arrive inside <issue> tags. They are written by whoev
 - `minor`: wrong behaviour with a workaround, a cost, time or size regression, or misleading output, logs or SUMMARY text.
 - `trivial`: cosmetic, wording, docs, or a test-only gap.
 
-For an enhancement or documentation issue, severity is how much it matters if it is not done: usually `minor` or `trivial`, higher only when its absence causes one of the outcomes above.
+For an enhancement or documentation issue, severity is how much it matters if it is not done: usually `minor` or `trivial`, higher only when its absence causes one of the outcomes above. Do not raise it because the issue calls itself a migration step, a roadmap item or a prerequisite for other work: a maintainer marks such work separately, and the workflow ranks it from that mark.
 
 ## Reach: how likely someone hits it
 

@@ -11,6 +11,13 @@ and the bundles' `SUMMARY.md` files it points at. Look for patterns that appear 
 more than one cycle: a spec field that keeps being ambiguous, a NEEDS-HUMAN class
 that recurs, a gap a gate could have caught.
 
+When the index has an **Architecture measures** section, the driver measured the target
+repository at the start and the end of this review's window. Each measure that got worse is
+a finding: agree with the human on a process delta or a design issue for it, or on why it
+stands, and record which. Copy the numbers and the bundles as given. "Not measured" and "not
+fully attributed" mean just that: don't read either as unchanged, and don't name a bundle the
+index doesn't.
+
 ## What you produce
 
 A dated entry appended to `process/act-log.md` recording: the cycles considered,

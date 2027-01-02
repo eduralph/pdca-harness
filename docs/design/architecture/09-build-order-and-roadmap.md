@@ -87,7 +87,9 @@ flowchart LR
 ## 9.4 The migration
 
 A strangler (ADR-0016): each step keeps the suite green, opens with its ADR, and is done only
-when its exit gate is met. The arrows are the dependencies between steps.
+when its exit gate is met. The arrows are the dependencies between steps. A step that other
+steps or milestones wait for carries the `roadmap` label, which ranks it at least P1
+(ADR-0028, proposed).
 
 ```mermaid
 flowchart LR

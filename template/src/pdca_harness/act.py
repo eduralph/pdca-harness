@@ -19,11 +19,12 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import revalidate, signoff, size_signal, sizing, state
+from . import act_measures, revalidate, signoff, size_signal, sizing, state, targets
 from .config import Config
 
 # Cross-platform advisory file lock (#299 review): ``fcntl`` is Unix-only, and cli.py
@@ -563,8 +564,73 @@ def patterns(entries: list[ActEntry]) -> dict[str, list[str]]:
 
 
 # ----------------------------------------------------------------------------
+# Architecture measures (issue #1229): the configured numbers of the target repository at the
+# start and the end of this review's window. ``act_measures`` reads them; here is where the
+# window comes from.
+# ----------------------------------------------------------------------------
+def measure_windows(cfg: Config, *, full: bool = False, since: str | None = None) -> list[dict]:
+    """The windows a review made now covers, one per configured target; ``[]`` without
+    ``[[act.measures]]``. Each ends at the target branch as it is now. It starts where the last
+    recorded review ended or, without one, on the day of the last review. ``since`` starts it
+    on that date instead, and a ``full`` review (``--all``) on the first sign-off of any frozen
+    cycle, which is also what remains when no earlier review is known."""
+    if not cfg.act_measures:
+        return []
+
+    def day(target: str) -> tuple[str, str]:
+        if since:
+            return since, "the --since date"
+        last = "" if full else act_measures.reviewed_before(cfg.process_dir, target)
+        if last is None:
+            last = _load_marker_date(cfg)
+        if last:
+            return last, "the date of the last review"
+        signed = [e.date for e in index(cfg) if e.date]
+        return min(signed, default=""), "the first sign-off"
+
+    windows = act_measures.measure(
+        cfg.act_measures, checkout=lambda spec: targets._checkout_path(cfg, spec),
+        remote=cfg.base_remote, bundle_root=cfg.bundle_root, day=day,
+        last_end=lambda target: ("" if full or since else
+                                 act_measures.last_end(cfg.process_dir, target)),
+        scope="since" if since else "all" if full else "since the last review")
+    for w in windows:
+        before = act_measures.reviewed_before(cfg.process_dir, w["target"])
+        w["reviewed_before"] = _load_marker_date(cfg) if before is None else before
+    return windows
+
+
+def record_windows(cfg: Config, date: str, windows: list[dict]) -> None:
+    """Record what the review of ``date`` measured, AFTER the review itself is recorded: a
+    crash between the two measures that window again, and never skips it. Inside
+    :func:`act_session`. A record that cannot be written costs the review nothing else."""
+    why = act_measures.record(cfg.process_dir, date, windows)
+    if why:
+        print(f"act: architecture measures not recorded: {why}", file=sys.stderr)
+
+
+def review_index(cfg: Config, date: str, bundles: list[Path] | None,
+                 windows: list[dict] | None = None) -> str:
+    """The index a cadence-driven review reads, its recurring signals registered (#149)."""
+    entries = index(cfg, bundles=bundles)
+    register_signals(cfg, entries, date)
+    return render_index(entries, patterns(entries), load_ledger(cfg),
+                        recurrences(cfg, entries), windows)
+
+
+def review_entry(cfg: Config, date: str, bundles: list[Path] | None,
+                 windows: list[dict] | None = None) -> str:
+    """The entry a stubbed review writes, its recurring signals registered (#149)."""
+    entries = index(cfg, bundles=bundles)
+    register_signals(cfg, entries, date)
+    return scaffold_entry(entries, patterns(entries), date=date,
+                          recs=recurrences(cfg, entries), windows=windows)
+
+
+# ----------------------------------------------------------------------------
 def render_index(entries: list[ActEntry], pats: dict[str, list[str]],
-                 ledger: list[dict] | None = None, recs: list[dict] | None = None) -> str:
+                 ledger: list[dict] | None = None, recs: list[dict] | None = None,
+                 windows: list[dict] | None = None) -> str:
     lines = [f"# Act bundle index — {len(entries)} frozen cycle(s)", ""]
     if not entries:
         # NOT an early return (#299 review): with the frontier default, an empty scoped
@@ -617,17 +683,25 @@ def render_index(entries: list[ActEntry], pats: dict[str, list[str]],
         for r in recs:
             lines.append(f"- {r['signal']} — applied {r['applied']}, recurred in "
                          + ", ".join(r["recurred_in"]))
+    if windows:
+        lines += ["", *act_measures.render(windows)]
     return "\n".join(lines) + "\n"
 
 
 def scaffold_entry(entries: list[ActEntry], pats: dict[str, list[str]], date: str,
-                   recs: list[dict] | None = None) -> str:
+                   recs: list[dict] | None = None,
+                   windows: list[dict] | None = None) -> str:
     """A dated act-log entry with bundles + patterns filled, deltas left to the human.
+
+    ``windows`` (issue #1229) are the architecture measures of the review's window; each one
+    that got worse is listed with what the cycles exposed.
 
     ``recs`` (issue #149) are applied process-deltas whose miss recurred — surfaced as a
     loud section so the review revisits the ineffective delta, not just new signals."""
     ids = ", ".join(e.bundle.name.replace("issue_", "") for e in entries) or "—"
-    exposed = [f"- [{label}] {it}" for label, items in pats.items() for it in items] or [
+    exposed = [f"- [{label}] {it}" for label, items in pats.items() for it in items]
+    exposed += [f"- [architecture] {f}" for f in act_measures.findings(windows or [])]
+    exposed = exposed or [
         "- (no recurring signal surfaced — note any single-cycle observation worth a delta)"
     ]
     body = [
@@ -641,6 +715,8 @@ def scaffold_entry(entries: list[ActEntry], pats: dict[str, list[str]], date: st
         body += [f"- {r['signal']} (applied {r['applied']}) recurred in "
                  f"{', '.join(r['recurred_in'])} — the delta may be ineffective; revisit it"
                  for r in recs]
+    if windows:
+        body += ["", *act_measures.render(windows)]
     body += [
         "",
         "## Process deltas  (TODO — the human decides these; each must be located)",

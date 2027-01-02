@@ -116,6 +116,12 @@ matters>", not a description of the code. Use `N/A` with a reason when an elemen
 does not apply — **do not drop the row.** The harness lifts every NEEDS-HUMAN row
 into `SUMMARY.md` §6, so a row you omit is a verdict the human never sees.
 
+**One more row, only when your task asks for it.** When the brief carries an `Architecture`
+field, your task ends the table with an `Architecture` row: compare the modules, the
+dependencies across layers and the documents in `patch.diff` with what the field declared. A
+mismatch is **NEEDS-HUMAN, never FAIL**: the human decides whether the architecture or the
+patch is wrong. Without that field, do not add the row.
+
 **Tag a builder-fixable C5 / T5 concern `NEEDS-HUMAN [impl]`.** On the `C5 Causal
 adequacy` and `T5 Judgment` rows **only**, when your NEEDS-HUMAN concern is an
 implementation defect the builder can fix by iterating — a logic bug, a missed case, a
