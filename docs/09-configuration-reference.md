@@ -215,6 +215,8 @@ A Check leaf the harness confines ignores its table, with a note on stderr
 | Key | Default | What it does |
 |---|---|---|
 | `[doctor].min_free_gb` | `10.0` | Free-space floor under the project root; below it the workspace row warns. `0` disables. |
+| `[doctor].min_free_tmp_gb` | `2.0` | The same for the filesystem the run's temporary files go to: `$TMPDIR`, else `/tmp` ([07](07-crosscutting.md#temporary-files)). `0` disables. |
+| `[doctor].min_free_tmp_inodes` | `100000` | Free-inode floor on that filesystem. Ignored where it has no inode limit (btrfs). `0` disables; with both at `0` there is no row. |
 | `[[doctor.checks]]` rows | none | `group`, `id`, `cmd`, `hint`, `level` (`MISSING` or `WARN`), `required`, `per_lane`. A brief's `External dependencies` token must equal a row `id`; that row's `cmd` then also runs as the dependency guard, so keep it cheap and read-only ([08](08-command-reference.md#pdca-doctor--report-every-prerequisite-change-nothing)). |
 
 ## `[gates]`

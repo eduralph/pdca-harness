@@ -43,7 +43,7 @@ real answers.
 | `scripts/bootstrap-tools.sh [--check]` | What `make install` and `make install-check` call. Ships verbatim from the template; your toolchain goes in `scripts/bootstrap-tools.d/*.sh` and `[install].extra_bootstrap`. | [01](01-render-and-integrate.md#make-install--provision-every-tool-flow-needs) |
 | `pwsh -File scripts/install.ps1` | Windows: the equivalent of `make install` plus `make setup`, where GNU make is not standard. | [01](01-render-and-integrate.md#1d-install--doctor-verify-the-toolchain) |
 | `make sandbox-install` / `make sandbox-uninstall` | Opt-in, needs `sudo`: runs `scripts/install-leaf-sandbox.sh` (`--uninstall`), which lets Claude Code's leaf sandbox start on a host whose AppArmor restricts user namespaces (Ubuntu 24.04 and later). It installs a `bwrap` copy with an AppArmor `userns` grant for that one path; a failed run puts the host back as it was. `scripts/install-leaf-sandbox.sh --print` shows every file it would install, without root. `make install` never runs it. | [05](05-check.md#the-leaf-sandbox) |
-| `make setup` | One-time, Claude leaves only: writes the gitignored `.claude/settings.local.json` granting the interactive leaves read of the sibling workspace and `/tmp`, so they don't prompt per file (a claude publisher in its sandbox does not load that file). Permissions, not trust — the first interactive `pdca flow` still asks once to trust the project. | [01](01-render-and-integrate.md#make-setup--grant-the-interactive-claude-leaves-workspace-read) |
+| `make setup` | One-time, Claude leaves only: writes the gitignored `.claude/settings.local.json` granting the interactive leaves read of the sibling workspace, `/tmp` and, when it is set, `$TMPDIR`, so they don't prompt per file (a claude publisher in its sandbox does not load that file). Permissions, not trust — the first interactive `pdca flow` still asks once to trust the project. | [01](01-render-and-integrate.md#make-setup--grant-the-interactive-claude-leaves-workspace-read) |
 | `pdca doctor [--strict]` | Reports every prerequisite — derived from `pdca.toml` plus your `[[doctor.checks]]` rows — and changes nothing. Run it after `make install` and whenever a red gate might be a missing tool. Full contract [below](#pdca-doctor--report-every-prerequisite-change-nothing). | [01](01-render-and-integrate.md#pdca-doctor--verify-prerequisites-change-nothing) |
 | `make check` | The fast offline self-test: the driver's unit tests (`python3 -m unittest discover -s tests`), about a second. | [02](02-rehearse-offline.md) |
 | `make` / `make test` | `check`, then a full driver cycle on a throwaway bundle with stub leaves — `init-issue selftest` and `run selftest` under `PDCA_LEAVES_MODE=stub`. Inspect `results/issue_selftest/`. | [02](02-rehearse-offline.md) |
@@ -465,6 +465,11 @@ config:
 - `git` with an identity, and `gh` present and authenticated (publish, merge
   and revert need it);
 - the bundle root writable, and free space where the harness cuts worktrees;
+- free space and free inodes where the run's temporary files go (`$TMPDIR`, else `/tmp`),
+  `WARN` below `[doctor].min_free_tmp_gb` or `min_free_tmp_inodes`; the row says whether that
+  is a tmpfs, and what `TMPDIR` and `CLAUDE_CODE_TMPDIR` are. With `TMPDIR` set and a Claude
+  leaf configured, a second row warns when no `additionalDirectories` grants it
+  ([07](07-crosscutting.md#temporary-files));
 - the tracker `notes_cmd`'s tool resolvable;
 - one `reviewer sandbox posture (<role>)` row per command-mode reviewer,
   advisory and plan advisory, judged as the run will spawn it: `OK` when the

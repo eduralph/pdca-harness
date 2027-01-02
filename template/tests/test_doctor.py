@@ -404,6 +404,8 @@ class SandboxDeps(unittest.TestCase):
         and `gh auth status` answering, claude credentials found, no secret guard to verify. Pair
         it with `[doctor] min_free_gb = 0`: the disk-space row reads the real disk."""
         stack = contextlib.ExitStack()
+        for row in ("_temp_space", "_temp_grant"):   # the real $TMPDIR (#1261)
+            stack.enter_context(mock.patch.object(doctor, row, return_value=None))
         stack.enter_context(mock.patch.object(doctor, "_have", return_value=True))
         stack.enter_context(mock.patch.object(
             doctor.subprocess, "run",

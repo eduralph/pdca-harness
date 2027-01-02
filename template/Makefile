@@ -28,14 +28,16 @@ PDCA := $(PYTHON) -m pdca_harness.cli
 .PHONY: test check install install-check setup sandbox-install sandbox-uninstall
 
 # One-time permission setup so the interactive leaves don't prompt: grant Claude
-# read of the whole workspace. Writes the machine-local .claude/settings.local.json
+# read of the whole workspace, and of /tmp and $TMPDIR (when set), where the leaves put
+# temporary files. Writes the machine-local .claude/settings.local.json
 # (gitignored). Add your project's sibling repos / build dirs to that file as needed.
 setup:
 	@$(PYTHON) -c "import json, os; ws = os.path.dirname(os.getcwd()); \
+tmp = os.environ.get('TMPDIR'); \
 json.dump({'permissions': {'allow': ['Read(' + ws + '/**)'], \
-'additionalDirectories': [ws, '/tmp']}}, \
+'additionalDirectories': [ws, '/tmp'] + ([os.path.abspath(tmp)] if tmp else [])}}, \
 open('.claude/settings.local.json', 'w'), indent=2)"
-	@echo "wrote .claude/settings.local.json — workspace read + /tmp (PERMISSIONS only)"
+	@echo "wrote .claude/settings.local.json — workspace read + /tmp and TMPDIR (PERMISSIONS only)"
 	@echo "(folder TRUST is separate — it lives in the GLOBAL ~/.claude.json, not here:"
 	@echo " the first interactive '<cli> flow' asks once to TRUST this project — accept it.)"
 	@# Secret guard (.pre-commit-config.yaml): git hooks are not cloned, so activate per clone.

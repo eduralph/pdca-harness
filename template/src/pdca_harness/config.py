@@ -493,6 +493,11 @@ class Config:
     # quota exhaustion is a preflight warning instead of a mid-gate `os error 122`.
     # 0 disables the row. ``[doctor].min_free_gb``.
     doctor_min_free_gb: float = 10.0
+    # The same for the filesystem a run's temporary files go to (`$TMPDIR`, else `/tmp`), in
+    # GiB and in inodes (#1261). 0 disables each.
+    # ``[doctor].min_free_tmp_gb`` / ``[doctor].min_free_tmp_inodes``.
+    doctor_min_free_tmp_gb: float = 2.0
+    doctor_min_free_tmp_inodes: int = 100_000
     # Act cadence (issue #109): Act is a cross-cycle beat that only yields a real delta
     # once enough cycles have frozen to show a pattern, so ``flow`` auto-runs it only when
     # this many cycles have frozen SINCE the last Act review (counted across flow
@@ -895,6 +900,16 @@ class Config:
             doctor_min_free_gb = max(0.0, float(data.get("doctor", {}).get("min_free_gb", 10.0)))
         except (TypeError, ValueError):
             doctor_min_free_gb = 10.0
+        try:  # the temp filesystem's two floors (#1261), read the same way
+            doctor_min_free_tmp_gb = max(
+                0.0, float(data.get("doctor", {}).get("min_free_tmp_gb", 2.0)))
+        except (TypeError, ValueError):
+            doctor_min_free_tmp_gb = 2.0
+        try:
+            doctor_min_free_tmp_inodes = max(
+                0, int(data.get("doctor", {}).get("min_free_tmp_inodes", 100_000)))
+        except (TypeError, ValueError, OverflowError):
+            doctor_min_free_tmp_inodes = 100_000
 
         # Close-disposition classes (issue #60): a configured list retunes the default
         # for an instance's tracker vocabulary; absent ⇒ the built-in default.
@@ -998,6 +1013,8 @@ class Config:
             leaf_memory_max=leaf_memory_max,
             check_leaf_concurrency=check_leaf_concurrency,
             doctor_min_free_gb=doctor_min_free_gb,
+            doctor_min_free_tmp_gb=doctor_min_free_tmp_gb,
+            doctor_min_free_tmp_inodes=doctor_min_free_tmp_inodes,
             close_dispositions=close_dispositions,
             sizing=sizing,
             size_signal=size_signal,

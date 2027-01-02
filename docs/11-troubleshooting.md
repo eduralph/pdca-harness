@@ -480,6 +480,14 @@ worktrees have accumulated build state. `pdca sweep` reclaims it;
 makes the doctor warn before it happens
 ([07](07-crosscutting.md#housekeeping-sweep--cleanup)).
 
+If the path in the error is under `/tmp` or your `TMPDIR`, the cause is the temp
+filesystem, not the worktrees. It shows up as `[Errno 28]` from pip unpacking a
+package, a docs render that fails, `mktemp -d failed` in a gate, or an advisory leaf
+that can't write its sandbox policy, often several at once. It is often out of inodes
+with bytes to spare, so look at both: `df -h "${TMPDIR:-/tmp}"` and
+`df -i "${TMPDIR:-/tmp}"`. [07](07-crosscutting.md#temporary-files) says how to move or
+trim it.
+
 **A leaked test process is still running after the gate finished.** The driver
 sweeps each gate's process group on exit and prints one note naming the
 command. If something survives, it was started outside that group; kill it and

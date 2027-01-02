@@ -1061,6 +1061,8 @@ argv = []
 # The built-in workspace section also WARNs when free disk space under the project root
 # drops below [doctor].min_free_gb GiB (issue #297 — quota exhaustion mid-gate produces
 # an arbitrary failing test name, misattributed to the patch). 0 disables the row.
+# The same for the filesystem the run's temporary files go to ($TMPDIR, else /tmp), in GiB and
+# in free inodes, which a tmpfs can run out of first.
 # It also WARNs, per clone the harness commits into (this repo and each target checkout),
 # when the secret guard that clone's default branch ships (.secret-guard/activate.sh) is not
 # active there, or any artifact it installed differs from what that script writes in a dry
@@ -1069,6 +1071,8 @@ argv = []
 # user's clones.
 # [doctor]
 # min_free_gb = 10.0
+# min_free_tmp_gb = 2.0          # 0 disables
+# min_free_tmp_inodes = 100000   # 0 disables
 # Each cmd runs from the project root; exit 0 = OK. A row a brief's `External
 # dependencies` token names is ALSO executed by the pre-dispatch dependency guard
 # ([driver].dependency_guard, default "hold"): a non-zero exit holds that bundle before
