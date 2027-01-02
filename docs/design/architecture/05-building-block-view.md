@@ -28,7 +28,7 @@ module is listed once, with its line count at `02a45db`.
 | Orchestration | `waves.py` (657), `integrate.py` (3,371), `integ_tree.py` (57), `merge.py` (1,076), `merged.py` (317), `revert.py` (176), `hold.py` (720), `lane.py` (28), `queue.py` (50), `preflight.py` (55) | Wave levelling; the stack-mode integration line, per-bundle bases, the pre-wave carry and the continued-line refresh; the integration worktree's name and lock; merge mode; merged-prerequisite and revert detection; which bundles a run holds; lanes. |
 | Act and housekeeping | `act.py` (873), `triage.py` (613), `cleanup.py` (676), `handoff.py` (695), `revalidate.py` (146), `drift.py` (116) | Act index and log; PR-review triage into the ledger; tracker cleanup; interactive-session hand-off and exit contracts. |
 | Entry and config | `cli.py` (1,676), `config.py` (1,059), `doctor.py` (1,312), `guard.py` (91), `registry.py` (89), `manual_test.py` (104), `__init__.py` (9) | The `pdca` command; `pdca.toml`; environment and sandbox-posture checks; the STOP-discipline guard; `pdca try`. |
-| Records | `usage.py` (195) | Append each leaf attempt's token usage to the bundle's `usage.jsonl`. |
+| Records | `usage.py` (196) | Append each leaf attempt's token usage to the bundle's `usage.jsonl`. |
 
 `leaves.py` grew from 4,706 lines at `d6057eb` to 11,470 at `ff0cedb` (2026-12-11), with the
 builder's staging, the per-family builder sandboxes and the seeded Check-leaf policies. #1059

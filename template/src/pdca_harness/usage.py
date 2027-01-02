@@ -82,8 +82,9 @@ class Collector:
         if not isinstance(u, dict):
             return
         total, cached = _count(u.get("input_tokens")), _count(u.get("cached_input_tokens"))
-        # codex counts the cached input in ``input_tokens``, and reports no cache writes.
-        turn = {"input_tokens": None if total is None else max(total - (cached or 0), 0),
+        # codex counts the cached input in ``input_tokens``, so without that count the rest is
+        # unknown too. It reports no cache writes.
+        turn = {"input_tokens": None if None in (total, cached) else max(total - cached, 0),
                 "cache_read_tokens": cached,
                 "cache_write_tokens": None,
                 "output_tokens": _count(u.get("output_tokens"))}

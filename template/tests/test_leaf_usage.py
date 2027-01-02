@@ -157,7 +157,8 @@ class UsageTest(unittest.TestCase):
         self.assertEqual([c.counts[k] for k in usage._FIELDS], [3, None, None, 2])
         c = usage.Collector()
         c({"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 2}})
-        self.assertEqual([c.counts[k] for k in usage._FIELDS], [3, None, None, 2])
+        # Its input count includes the cached part, which it does not tell here.
+        self.assertEqual([c.counts[k] for k in usage._FIELDS], [None, None, None, 2])
 
     def test_a_report_of_zeros_or_garbage_is_not_measured(self):
         for ev in ({"type": "result", "usage": {"input_tokens": 0, "output_tokens": 0}},
