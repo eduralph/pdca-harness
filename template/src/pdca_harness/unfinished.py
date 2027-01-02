@@ -115,6 +115,9 @@ _VERSION = 1
 #: (#1295), a sign-off session (#1296). This version cannot judge any other, so a record that
 #: names one holds its bundle too.
 GATES, DO, SIZER, SIGNOFF = "gates", "do", "sizer", "sign-off"
+#: No window, and in no record: what :class:`Held` says of a bundle that its seal holds, as a file
+#: in it was written after every comparison (#1289, :mod:`evidence`).
+EVIDENCE = "evidence"
 #: The one file a sign-off session's record is of, and only its §9 (:func:`signoff_entries`).
 _SUMMARY = "SUMMARY.md"
 #: How that differs where §9 was changed since, and where there was none to read before the session:
@@ -126,9 +129,12 @@ _NOT_PUT_RIGHT = ("may hold an outcome in §9 that the driver did not record, or
                   "where C6 does not read it")
 #: How the name of a record begins while it is being written (:func:`_save`).
 _WRITING = ".writing-"
+#: How one that stands there ends: a record, the two locks beside it, and the bundle's seal and its
+#: lock (:mod:`evidence`).
+_SUFFIXES = ("json", "lock", "settling", "seal", "sealing")
 #: What a beat names a file in :data:`RECORD_DIR`: a record, while it is being written and after
 #: that, or a lock beside one (:func:`_stem`).
-_NAME = re.compile(rf"{re.escape(_WRITING)}[^/]*|[^/]*-[0-9a-f]{{12}}\.(json|lock|settling)")
+_NAME = re.compile(rf"{re.escape(_WRITING)}[^/]*|[^/]*-[0-9a-f]{{12}}\.({'|'.join(_SUFFIXES)})")
 #: The largest record this writes, or reads back.
 _RECORD_MAX = 16 * 1024 * 1024
 #: What :func:`record_step` answers where the command's own record of its step on the host could not
@@ -173,6 +179,8 @@ _WORDS = {
     SIZER: _Words("a sizer ran on it", "the sizer", "the sizer", "the sizer", "sizer pass"),
     SIGNOFF: _Words("a sign-off session was open on it", "the session", "the session",
                     "the session", "sign-off session"),
+    EVIDENCE: _Words("something wrote to it after the driver last compared it",
+                     "any process", "another process", "what ran", "beat"),
 }
 #: The same where the window is not known, or not one alone.
 _ANY = _Words("something that can write it ran", "what", "something else", "what ran", "beat")
@@ -309,7 +317,7 @@ def _covers(window: str, name: str) -> bool:
 def _at_once(path: str, flags: int) -> int:
     """For :func:`open`, with no wait for a writer, as a FIFO would have
     (:func:`worktree._small_file`)."""
-    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o666)
 
 
 def signoff_entries(summary: str | None) -> dict[str, list[str] | None]:
@@ -447,7 +455,7 @@ def own_entries(d: object) -> set[str]:
     Do's check of all that lies beside ``d`` (``leaves._siblings_changed``, #1038), to which the
     driver's own record of that Do is no change. Raises ``OSError`` as :func:`_records` does."""
     return {f"{RECORD_DIR}/{record.with_suffix(suffix).name}" for _, record in _records(d)
-            for suffix in (".json", ".lock", ".settling")}
+            for suffix in map(".{}".format, _SUFFIXES)}
 
 
 def whose(name: str) -> str | None:
@@ -456,7 +464,7 @@ def whose(name: str) -> str | None:
     a bundle's own is cut short in it (:func:`_stem`), or the file is no such one."""
     stem, _, suffix = name.rpartition(".")
     last = stem.rpartition("-")[0]
-    if not last or suffix not in ("json", "lock", "settling"):
+    if not last or suffix not in _SUFFIXES:
         return None
     return next((key for key in (last, f"completed/{last}") if _stem(key) == stem), None)
 
@@ -664,9 +672,10 @@ def _untold(where: Path, exc: Exception) -> Held:
 
 
 def found(d: object) -> Held | None:
-    """Why bundle ``d`` is held by its record, or None: no record, one whose window a live run
-    still has open, no bundle there, or nothing that differs; and for a ``d`` that is no path,
-    so no bundle. No side effect, never raises: any fault in the look itself is held."""
+    """Why bundle ``d`` is held by its record, or by its seal (:func:`evidence.found`), or None: no
+    record, one whose window a live run still has open, no bundle there, or nothing that differs;
+    and for a ``d`` that is no path, so no bundle. No side effect, never raises: any fault in the look itself is held."""
+    from . import evidence   # lazy: it imports this module
     where = Path(RECORD_DIR)
     try:
         try:
@@ -676,7 +685,7 @@ def found(d: object) -> Held | None:
         where = _split(p)[0] / RECORD_DIR
         for at, record in _left(p):
             where = record
-            held = _judge(at, record)
+            held = _judge(at, record) or evidence.found(at, record)
             if held is not None:
                 return held
     except Exception as exc:  # noqa: BLE001 — unanswerable: held
@@ -825,9 +834,11 @@ class Window:
         """The record goes. One that cannot be removed says from here on that it was judged, and
         leaves out what the driver brought in: as it was opened, a later command would call this
         beat unfinished, and name the driver's own files as what is to be taken out."""
+        from . import evidence   # lazy: it imports this module
         stay, why, noted = [], "", ""
         for r in self._open:
             try:
+                evidence.settled(r.path)
                 r.path.unlink(missing_ok=True)
             except OSError as exc:
                 stay.append(r)
@@ -904,9 +915,12 @@ class Window:
         it is made one that cannot be read, which holds the bundle, and a line says so. Does
         nothing where all is done already; where an interrupt stopped it, a second call does all
         of it."""
+        from . import evidence   # lazy: it imports this module
         for r in self._open:
             if str(r.path) not in _OPEN:
                 continue
+            with contextlib.suppress(OSError):
+                evidence.settled(r.path, r.was)
             if r.was is None:
                 with contextlib.suppress(OSError):
                     r.path.unlink(missing_ok=True)
@@ -953,6 +967,7 @@ def open_window(d: Path, entries: Mapping[str, tuple | list[str] | None], *, win
     is replaced, whichever window it is of; the caller must not have it removed first. Raises
     :class:`Unrecorded` when the window cannot be recorded, and nothing it is for may then be
     started."""
+    from . import evidence   # lazy: it imports this module
     marks = {n: mark if window == SIGNOFF else _mark(mark) for n, mark in entries.items()}
     rec = {"version": _VERSION, "window": window, "bundle": "", "leads_to": [],
            "opened": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
@@ -973,6 +988,10 @@ def open_window(d: Path, entries: Mapping[str, tuple | list[str] | None], *, win
             for (at, path), by in names.items():
                 where = path
                 out._take(at, path, by, rec)
+            # The seal of each directory there is, and last: a link's own record names no other.
+            for at, path in dict.fromkeys(_records(name)[-1] for name in (d, *also)):
+                where = path.with_suffix(evidence.SUFFIX)
+                evidence.begin(at, path, next(r.was for r in out._open if r.path == path))
     except BaseException as exc:
         # One that holds nothing (`_take` has just judged it), and could not be replaced.
         leftover = any(r.path == where and r.was is not None for r in out._open)
@@ -1041,6 +1060,8 @@ def told_of_all(bundles: Mapping[Path, Held]) -> tuple[str, str]:
 
 def _by(held: Held) -> str:
     at = json.dumps(str(held.record))
+    if held.window == EVIDENCE:
+        return f" (held by the digests of its evidence in {at}: {_what(held)})"
     return (f" (held by what is recorded in {at}: {_what(held)})"
             if held.record.name == RECORD_DIR else
             f" (held by the record {at} that {_words([held.record])[1]} left)")
@@ -1102,6 +1123,7 @@ def settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
 def _settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
                 skip_held: bool = False) -> _Stop:
     """:func:`settle_all`, before anything is worded."""
+    from . import evidence   # lazy: it imports this module
     names = None if only is None else sorted(set(only))
     held: list[tuple[Path, Held]] = []
     stuck: list[tuple[Path, Path, Exception]] = []
@@ -1140,6 +1162,7 @@ def _settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
                 gone.append(record)
                 try:
                     if names is None:
+                        evidence.settled(record)
                         record.unlink(missing_ok=True)
                     else:
                         _save(record, _without(raw, names))
@@ -1148,6 +1171,9 @@ def _settle_all(bundles: Iterable[Path], *, only: Iterable[str] | None = None,
                     stuck.append((d, record, exc))
             if not (held or stuck):
                 gone = []
+                if names is None:         # one made where a bundle was begins with no seal
+                    for record, (_, at) in left.items():
+                        evidence.forget_bundle(at, record)
         finally:
             for record in gone:
                 try:
@@ -1423,6 +1449,12 @@ def ways_out(held: Held, *, named: str = "here") -> str:
                 "makes it again)")
     if held.window == SIGNOFF:
         return _ways_out_of_signoff(held, record)
+    if held.window == EVIDENCE and (_SUMMARY in dict(held.differ) or held.why):
+        right = ("make that file readable to the driver again; or " if held.why else
+                 f"put each file named {named} right by hand: take out what appeared, restore what "
+                 "changed, or move SUMMARY.md away, so that the bundle reassembles; or ")
+        return (f"Do one of these: {right}delete {record} to accept the bundle as it now stands, a "
+                "forged accept included")
     right = (f"Put each entry named {named} right by hand (take out what appeared, restore what "
              "changed or went)" if held.differ else
              "Make the bundle and the record readable to the driver again, so that it can be "
@@ -1456,6 +1488,8 @@ def _ways_out_of_signoff(held: Held, record: str) -> str:
 
 
 def _line(d: object, held: Held) -> str:
+    if held.window == EVIDENCE:
+        return _line_of_evidence(d, held)
     # What a record that cannot be read is about is not known: it can be a later version's.
     words = _WORDS.get(held.window, _ANY) if held.differ else _ANY
     own = (" An outcome you wrote into §9 by hand since then reads as the session's too: put §9 "
@@ -1474,6 +1508,18 @@ def _line(d: object, held: Held) -> str:
             f"with the bundle. First make sure that {words.who} the driver had started has ended, "
             f"as it can still be running and write to the bundle. {ways_out(held)}, then "
             f"re-run.{own}")
+
+
+def _line_of_evidence(d: object, held: Held) -> str:
+    """:func:`_line` for a bundle that its seal holds (#1289)."""
+    own = ("An outcome you wrote into §9 by hand reads the same: take it out, and record it with "
+           "`pdca signoff`." if _SUMMARY in dict(held.differ) else
+           "An edit of your own reads the same: if that is all that changed, delete that file.")
+    return (f"{_called(d)} is held — {_WORDS[EVIDENCE].ran}, so that is not what the driver wrote "
+            f"or took in: {_what(held)}. None of it is evidence, so the command goes no further "
+            f"with the bundle. First make sure that nothing a gate row, a builder or a session "
+            f"started is still running, as it can write to the bundle again. {ways_out(held)}, "
+            f"then re-run. {own}")
 
 
 def _in_the_way(stuck: list[tuple[Path, Path, Exception]], *, rewrite: bool) -> str:

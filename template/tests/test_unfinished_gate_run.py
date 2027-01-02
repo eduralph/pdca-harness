@@ -294,7 +294,7 @@ def _read(record):
     raw = read(record)
     if raw is not None:
         reads.append(raw)
-        record.write_text(json.dumps({**json.loads(raw), "token": str(len(reads))}))
+        record.write_text(json.dumps({**json.loads(raw), "again": len(reads)}))
     return read(record)
 
 unfinished._read = _read

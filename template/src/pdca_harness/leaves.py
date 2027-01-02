@@ -63,6 +63,7 @@ from . import rubric as rubric_mod
 from . import sizing, split
 from . import assemble
 from . import brief
+from . import evidence
 from . import families
 from . import gates
 from . import guard
@@ -5353,7 +5354,8 @@ def _records_changed(d: Path, rec: _Siblings, now: dict[str, tuple],
     rest: list[str] = []
     for rel, how in there.items():
         name, record = rel[len(at) + 1:], f"{rel.rpartition('.')[0]}.json"
-        if unfinished.of_a_beat(name) and (how == "made" or record in was or record in now):
+        if unfinished.of_a_beat(name) and (how == "made" or record in was or record in now
+                                           or name.endswith(evidence.SUFFIX)):
             beats.setdefault(unfinished.whose(name), []).append(rel)
         else:
             rest.append(rel)
@@ -6135,11 +6137,11 @@ def _stub_build(d: Path, cfg: Config) -> None:
         "def test_placeholder():\n    assert True\n",
         encoding="utf-8",
     )
-    (d / "patch.diff").write_text(
+    evidence.write(
+        d, "patch.diff",
         "# Stub patch produced by the Do leaf for the vertical slice.\n"
         "# A real builder writes a unified diff here.\n"
         f"# (the shipped test is {test_rel})\n",
-        encoding="utf-8",
     )
     (d / "build-notes.md").write_text(
         "# Build notes (builder rationale — withheld from the reviewer)\n\n"

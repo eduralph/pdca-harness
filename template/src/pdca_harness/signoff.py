@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from . import unfinished
+from . import evidence, unfinished
 
 # Canonical §9 outcome tokens written into SUMMARY.md. The token → bundle-state
 # mapping lives in :mod:`pdca_harness.state` (which owns the state names); this
@@ -231,6 +231,14 @@ def signoff_section(text: str) -> str:
     """The driver's own §9 (:func:`_own_signoff`), heading included, or ``""``. Every reader of
     an outcome, a signer or a sign-off date takes it from here, so they cannot disagree."""
     return _section(text, SIGNOFF_HEADING, whole_on_missing=False)
+
+
+def signed_section(text: str) -> str:
+    """:func:`signoff_section` once it holds an outcome that :func:`is_set` recognizes, else "":
+    what of SUMMARY.md's ``text`` only the driver may write (#1289, :mod:`evidence`)."""
+    section = signoff_section(text)
+    m = _OUTCOME_RE.search(section)
+    return section if m and m.group(1).strip() in VALID_OUTCOMES else ""
 
 
 def is_set(summary_path: Path) -> bool:
@@ -525,7 +533,7 @@ def record(summary_path: Path, *, action: str, by: str, date: str, delta: str = 
     # byte-for-byte the real one, and the first match of that text is the quote (#710).
     lines[start:end] = [updated]
     unfinished.before_write(summary_path.parent)
-    summary_path.write_text("".join(lines), encoding="utf-8")
+    evidence.write(summary_path.parent, summary_path.name, "".join(lines))
 
 
 def _around(lines: list[str]) -> tuple[list[str], list[str], int] | None:
@@ -572,7 +580,7 @@ def put_back_signoff(summary_path: Path, before: str | None) -> bool | None:
     if span is None or had is None or lines[slice(*span)] == was[slice(*had)]:
         return False
     lines[slice(*span)] = was[slice(*had)]
-    summary_path.write_text("".join(lines), encoding="utf-8")
+    evidence.write(summary_path.parent, summary_path.name, "".join(lines))
     now = signoff_section(summary_path.read_text(encoding="utf-8"))
     return True if now == signoff_section(before) else None
 

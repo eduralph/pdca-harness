@@ -25,11 +25,21 @@ driver: the builder, a sizer pass, the gate rows, and the sign-off session for �
 record on disk while its comparison is owed, and a bundle that changed meanwhile is held for every
 command (ADR-0026, #1294 to #1297).
 
-**[OPEN]** The files carry no provenance of their own, so these stay open: a write after the
-driver's last comparison (#1289); a write into another bundle than the one the process was started
-for, unless an unconfined builder made it and the Do lived to see it (#1038); a gate row that
-rewrites or removes the record, as rows run as the driver's own user; and who approved a §6 tick or
-a decision that a session wrote.
+A process can also write after the last of these comparisons. So the driver keeps a digest of each
+file that decides the state, as it wrote it or took it in: `patch.diff`, `close-disposition`,
+`check-gates.json` and, once it has an outcome, §9 of `SUMMARY.md` (`evidence.py`, ADR-0027,
+#1289). They lie beside the record. A file that differs holds the bundle in the same way. Every
+writer of these files goes through `evidence.write`, `writing` or `accept`, and every reader of a
+bundle's state asks through `unfinished.found`.
+
+**Known limit, a risk to accept or close:** gate rows run as the driver's own user, so a row that
+knows where the record and the digests lie can rewrite or remove them, and then plant an accept
+that is believed. Only confined gate rows would close that (R11).
+
+**[OPEN]** a late write to a file that decides no state (a review, `publish.json`, `stack-base`); a
+write into another bundle than the one the process was started for, where that one has no digests
+(#1331), unless an unconfined builder made it and the Do lived to see it (#1038); and who approved
+a §6 tick or a decision that a session wrote (#1332).
 
 ## 8.2 Beats and leaves
 
@@ -252,7 +262,7 @@ session then holds the bundle for every later command, if §9 changed (ADR-0026,
 **[OPEN]** known gaps: no interactive leaf but a claude publisher has an OS sandbox (#551);
 a gemini, antigravity or custom-family Check leaf an operator accepts runs without harness
 confinement, and §6 says so from a bundle file such a leaf could write to as well (#982);
-bundle files carry no provenance, with what that leaves open in [§8.1](#81-the-bundle) (#1289).
+what the digests of a bundle's evidence leave open is in [§8.1](#81-the-bundle).
 Proposal 0006 (draft) gives each agent its own least-privilege
 identity. A codex Check leaf is not given the read denies the operator wrote into their own
 codex or Claude Code configuration (docs 05).

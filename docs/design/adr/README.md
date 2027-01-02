@@ -90,3 +90,4 @@ that accepts the ADR brings it up to date one last time.
 | [0024](0024-one-pinned-shell-reader.md) | The driver stays stdlib-only, with one exactly pinned exception: bashwalker, the STOP guard's shell reader | 2026-11-14 | Accepted |
 | [0025](0025-a-session-outcome-is-never-believed.md) | An outcome a sign-off session leaves in §9 is never believed; only `signoff.record`, after C6, changes a bundle's state | — | Proposed |
 | [0026](0026-an-unfinished-beat-holds-its-bundle.md) | A bundle whose files changed while a beat was left unfinished in it is held, by a record beside it, until a human releases it | — | Proposed |
+| [0027](0027-late-evidence-writes-hold-the-bundle.md) | Evidence that reads otherwise than the driver's digest of it holds the bundle; gate rows that edit the digests are a known limit | — | Proposed |

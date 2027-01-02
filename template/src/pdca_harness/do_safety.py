@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import brief
+from . import evidence
 from . import hold
 from . import lane
 from . import rubric as rubric_mod
@@ -1081,6 +1082,12 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         raise _refuse(d, f"{unsafe}; {undone}. The builder's output stays in "
                          f"{json.dumps(str(staging))}.{stays} Move any Check or sign-off file "
                          f"out of {json.dumps(str(d))}, then re-run.")
+    try:
+        evidence.accept(d, "patch.diff")   # before the record goes, so no kill finds neither
+    except unfinished.Unsettled as exc:
+        _undo_copy_in(undo, copied, made)
+        raise _refuse(d, f"{exc} The builder's output stays in {json.dumps(str(staging))}."
+                         f"{hold.judged(copied)}") from None
     stays = hold.judged(copied)   # what copy-in brought is Do's own; nothing else may differ
     for _name, _dest, backup in undo:
         if backup is not None:

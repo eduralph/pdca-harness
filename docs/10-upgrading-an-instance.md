@@ -132,6 +132,14 @@ passed your contribution check (T4): one that rewrites either of them every time
 stops the publish, so let it leave a text alone that is in order.
 Nothing needs migrating, but if you keep your own `.gitignore`, add `.unfinished-beats/`.
 
+**Evidence that changes after the driver's last look at it holds the bundle (issue #1289).**
+The driver now keeps digests of `patch.diff`, `close-disposition`, `check-gates.json` and a signed
+§9 in `.unfinished-beats/`. Bundles you have get them when a beat next runs on them, and read as
+before until then. If a script of yours writes one of these files, or types an outcome into §9,
+the bundle reads `HELD` afterwards: use `pdca signoff` for the outcome, and delete the bundle's
+`.seal` file after another such edit
+([05](05-check.md#evidence-written-after-the-last-comparison)).
+
 **A codex Check leaf that turns its sandbox off is refused (issue #981).** The
 harness now runs a codex reviewer or `[[leaves.advisory]]` under a policy of its own,
 which keeps your credentials from the commands the leaf runs. The template's `argv`

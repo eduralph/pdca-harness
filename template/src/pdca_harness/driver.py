@@ -16,7 +16,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import (assemble, autoiterate, brief, dependency_halt, gates, leaves, plan_policy,
+from . import (assemble, autoiterate, brief, dependency_halt, evidence, gates, leaves, plan_policy,
                signoff, size_signal, state, unfinished)
 from .config import Config
 
@@ -329,7 +329,7 @@ def _do_close(d: Path, cfg: Config, close_class: str) -> None:
     records WHY no patch exists, so a frozen close bundle never looks like an incomplete
     Do. A manual-verification close also seeds MANUAL-VERIFICATION.md for the human.
     """
-    (d / state.CLOSE_MARKER).write_text(close_class + "\n", encoding="utf-8")
+    evidence.write(d, state.CLOSE_MARKER, close_class + "\n")
     (d / "build-notes.md").write_text(
         "# Build notes — NO PATCH (close disposition)\n\n"
         f"Leaves skipped: disposition={close_class}. The Plan concluded a close / no-fix "
@@ -566,3 +566,4 @@ def _archive_iteration(d: Path, n: int, *, include_brief: bool) -> None:
         if src.is_file() or src.is_dir():
             arch.mkdir(parents=True, exist_ok=True)
             src.rename(arch / Path(name).name)
+    evidence.forget_gone(d)
