@@ -37,6 +37,8 @@ TABLE = "the component table in §5.1 (column `Modules today`)"
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ENTRY_RE = re.compile(r"(?:^|[,;])\s*`([\w./-]+\.py)`")
 BARE_RE = re.compile(r"`(\w+\.py)`")
+TEXT_RE = re.compile(r"(?:(`+)(?!`).*?(?<!`)\1(?!`)|`+|(?!<!--)[^`])*")
+ROW_RE = re.compile(r" {0,3}\|")  # indented further, it is a code block
 DELIMITER_RE = re.compile(r":?-+:?")
 CELL_RE = re.compile(r"(?<!\\)\|")
 
@@ -65,9 +67,11 @@ def visible(text: str) -> list[str]:
                 _, end, line = line.partition("-->")
                 comment = not end
             else:
-                before, start, line = line.partition("<!--")
-                out += before
-                comment = bool(start)
+                m = TEXT_RE.match(line)  # up to a comment that opens outside a code span
+                out += m[0]
+                line = line[m.end():]
+                comment = bool(line)
+                line = line[4:]
         m = FENCE_RE.match(out)
         if m and not (m[1][0] == "`" and "`" in m[2]):
             fence = m[1]
@@ -92,7 +96,7 @@ def component_tables(lines: list[str]) -> list[list[tuple[int, str]]]:
     column = -1
     in_table = False
     for n, line in enumerate(lines, 1):
-        if not line.lstrip().startswith("|"):
+        if not ROW_RE.match(line):
             in_table = False
             rows = None
             continue
@@ -100,7 +104,7 @@ def component_tables(lines: list[str]) -> list[list[tuple[int, str]]]:
         if not in_table:
             in_table = True
             column = next((i for i, c in enumerate(row) if c.lower().startswith(COLUMN)), -1)
-            below = cells(lines[n]) if n < len(lines) else []
+            below = cells(lines[n]) if n < len(lines) and ROW_RE.match(lines[n]) else []
             if column >= 0 and len(below) == len(row) and all(map(DELIMITER_RE.fullmatch, below)):
                 rows = []
                 tables.append(rows)

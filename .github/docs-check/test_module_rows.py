@@ -82,6 +82,13 @@ MUST_FAIL = {
     "delimiter row of too few cells": (
         repo(chapter(header=HEADER.replace("|---|---|---|", "|---|---|"))),
         "0 tables with a `Modules today` column"),
+    "component table indented as a code block": (
+        repo(chapter(["    " + r for r in ROWS],
+                     header="".join(f"    {h}\n" for h in HEADER.splitlines()))),
+        "0 tables with a `Modules today` column"),
+    "stale name after a comment opener in code marks": (
+        repo("Write `<!--` or ``<!-- ` `` to open one.\n\n" + chapter(prose="\n`gone.py` x\n")),
+        "names `gone.py`, which is not a module"),
     "two component tables": (
         repo(chapter(prose=f"\n{HEADER}{ROWS[0]}\n")), "2 tables with a `Modules today` column"),
     "no chapter": (repo(None), f"{CHAPTER}: missing"),
@@ -98,6 +105,7 @@ MUST_PASS = {
         chapter(ROWS + ["| Roles | `roles/reviewer.py` (3) | x |"]), "roles/reviewer.py"),
     "aligned columns, no closing pipe": repo(
         chapter(header=HEADER.replace("|---|---|---|", "| :--- | --- | ---:"))),
+    "a comment opener in code marks before the table": repo("Write `<!--`.\n\n" + chapter()),
     "a comment before the table": repo("<!-- draft\n| `gone.py` | -->\n" + chapter()),
     "file that is no Python module": repo(chapter(), "data.json"),
 }
