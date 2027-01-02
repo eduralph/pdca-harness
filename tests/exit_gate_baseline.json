@@ -1,0 +1,54 @@
+{
+  "about": "Where the countable exit gates of the migration (architecture §9.4) stand. May only get better; see tests/exit_gates.py. Lower it with: python3 -m tests.exit_gates --update",
+  "steps": {
+    "1 (#712)": {
+      "met": false,
+      "measures": {
+        "uses of _section_span, _OUTCOME_RE, _needs_human_rows and _FIELD_RE": {
+          "now": 15,
+          "at_most": 0
+        }
+      }
+    },
+    "2 (#711)": {
+      "met": false,
+      "measures": {
+        "uses of subprocess in leaves.py": {
+          "now": 11,
+          "at_most": 0
+        }
+      }
+    },
+    "3 (#716)": {
+      "met": false,
+      "measures": {
+        "lines of leaves.py": {
+          "now": 8525,
+          "at_most": 799
+        }
+      }
+    },
+    "4 (#713)": {
+      "met": false,
+      "measures": {
+        "flow.flow is defined": {
+          "now": 1,
+          "at_most": 0
+        },
+        "lines of flow._drive_and_act": {
+          "now": 626,
+          "at_most": 119
+        }
+      }
+    },
+    "5 (#714)": {
+      "met": false,
+      "measures": {
+        "calls of _isolate in flow.py": {
+          "now": 13,
+          "at_most": 0
+        }
+      }
+    }
+  }
+}
