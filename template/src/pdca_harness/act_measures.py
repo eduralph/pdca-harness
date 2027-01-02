@@ -157,8 +157,10 @@ def _end(repo: Path, remote: str, branch: str) -> dict:
     """The target branch as it is now. A fetch that fails leaves the last fetched commit, and
     the record says so: the next window starts there, so nothing is skipped."""
     ref = f"refs/remotes/{remote}/{branch}"
+    # `--refmap=`: no other mapping of the remote is applied; one may name a local branch
     fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
-                   "--no-write-fetch-head", remote, f"+refs/heads/{branch}:{ref}")[0] == 0
+                   "--no-write-fetch-head", "--refmap=", remote,
+                   f"+refs/heads/{branch}:{ref}")[0] == 0
     commit = _commit(repo, ref)
     if not commit:
         return {"commit": None, "how": f"{remote}/{branch} cannot be read"}

@@ -306,6 +306,9 @@ class Measures(unittest.TestCase):
         (self.primary / "untracked").write_text("x", encoding="utf-8")
         self.git("checkout", "-q", "-b", "mine", repo=self.primary)
         self.git("fetch", "-q", "origin", repo=self.primary)     # the human's own FETCH_HEAD
+        self.git("branch", "-q", "backup", repo=self.primary)
+        self.git("config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/backup",
+                 repo=self.primary)                              # git applies this one as well
         hook = self.tmp / "hooked"
         fsmonitor = self.tmp / "fsmonitor"
         fsmonitor.write_text(f"#!/bin/sh\ntouch {hook}\n", encoding="utf-8")
