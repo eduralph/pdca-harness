@@ -850,8 +850,9 @@ or remove the record of one, or put its §9 back, it goes on with neither.
 
 The record belongs to one host, as a drive claim does: a clone has none. It is
 found by the bundle's path under the bundle root, so renaming the instance
-directory, or mounting it elsewhere, releases nothing. A live run's bundle reads
-as usual from another shell: the run holds a lock that the OS drops when it dies.
+directory, or mounting it elsewhere, releases nothing. The record of
+a live run holds nothing for another shell: the run holds a lock that the OS drops when it
+dies. Only [the digests](#evidence-written-after-the-last-comparison) are compared then too.
 Commands that remove or rewrite a leftover record take turns by a lock of their own,
 which holds nothing; one that has waited five seconds for its turn stops and says so.
 The empty `.lock` and `.settling` files beside a record are never deleted. A held
