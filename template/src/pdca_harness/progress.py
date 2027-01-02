@@ -228,9 +228,9 @@ def run_with_heartbeat(
 
     The append is skipped under ``capture``: there ``output`` is the raw stdout the
     caller asked to keep verbatim (JSONL for a stream family, a gate's evidence line),
-    and the report is already in those bytes. Families whose stream this module has no
-    observed error shape for (codex) and stream-less families degrade to today's
-    behaviour rather than guessing at a vendor's error text.
+    and the report is already in those bytes. Codex's own failure events are kept the same
+    way (:func:`_codex_terminal_error`, #1126) but never classified. A stream-less family
+    has no report to keep.
 
     ``timeout``, if given, is the wall-clock bound in seconds (issue #368): on expiry
     the child's whole process GROUP is terminated (SIGTERM, then SIGKILL after a
@@ -859,9 +859,13 @@ _SUBAGENT_REPORT = "subagent-report"
 #: The session's ``result`` wrap-up: it records the EFFECT (the session ended, in error)
 #: — never the cause.
 _WRAPUP = "wrapup"
+#: A codex ``error`` event (#1126). Not always the end: codex sends one for every retry
+#: (``Reconnecting... 1/5 (…)``) too. So its ``turn.failed`` is the report, and the newest
+#: of these is kept only when the stream stopped without one.
+_ERROR_EVENT = "error-event"
 #: How near each record is to the leaf's OWN death — the order :func:`_note_terminal`
 #: keeps, so a farther record cannot overwrite a nearer one, in either arrival order.
-_TERMINAL_PRECEDENCE = {_SUBAGENT_REPORT: 1, _WRAPUP: 2, _REPORT: 3}
+_TERMINAL_PRECEDENCE = {_SUBAGENT_REPORT: 1, _ERROR_EVENT: 1, _WRAPUP: 2, _REPORT: 3}
 #: Prefix for a retained sub-agent report, so a post-mortem reader sees what it is. A log
 #: that confidently names the wrong death is worse than the "(no output captured)" this
 #: change replaces.
@@ -888,12 +892,11 @@ def _terminal_error(line: str | dict, fmt: str = "claude-stream-json") -> tuple[
 
     The retention companion to :func:`_is_session_event`, in the same shape: dispatch on
     the family's ``stream_format``, the drain's shared best-effort decode
-    (:func:`_stream_event`), and a **degrade-to-today** default. Only the claude format
-    has an observed error shape, so codex — and every stream-less family — answers
-    ``("", "")`` and keeps exactly today's behaviour instead of guessing at a vendor's
-    error text.
+    (:func:`_stream_event`), and a **degrade-to-today** default: a record of no known
+    shape, and every stream-less family, answers ``("", "")``. Codex has its own two
+    shapes (:func:`_codex_terminal_error`, #1126).
 
-    Two event shapes carry it, both marked by the CLI itself:
+    Two claude event shapes carry it, both marked by the CLI itself:
 
     * an ``assistant`` event flagged ``is_api_error_message`` (the stream spelling) /
       ``isApiErrorMessage`` (the persisted transcript's), whose text is the failure the
@@ -912,9 +915,11 @@ def _terminal_error(line: str | dict, fmt: str = "claude-stream-json") -> tuple[
     feeds a retry decision; :func:`_reports_transient_cause` judges the record this keeps
     (#539).
     """
+    ev = _stream_event(line)
+    if fmt == "codex-stream-json":
+        return _codex_terminal_error(ev)
     if fmt != "claude-stream-json":
         return "", ""
-    ev = _stream_event(line)
     if ev.get("type") == "assistant" and (ev.get("is_api_error_message")
                                           or ev.get("isApiErrorMessage")):
         kind = ev.get("error")
@@ -930,6 +935,27 @@ def _terminal_error(line: str | dict, fmt: str = "claude-stream-json") -> tuple[
         # rather than file a banner over an empty line.
         return (text, _WRAPUP) if text else ("", "")
     return "", ""
+
+
+def _codex_terminal_error(ev: dict) -> tuple[str, str]:
+    """:func:`_terminal_error` for codex ``exec --json`` (#1126): ``turn.failed`` with its
+    ``error.message`` is the report, a top-level ``error`` with its ``message`` the
+    fallback (:data:`_ERROR_EVENT`).
+
+    The text is prefixed with the event it came from. That tells the reader what it is, and
+    keeps provider text off the start of the line, where ``leaves._sandbox_refusal`` looks
+    for claude-code's own refusal. Kept as evidence only: no retry verdict reads it
+    (:func:`_reports_transient_cause` answers ``False`` for codex)."""
+    kind = ev.get("type")
+    if kind == "turn.failed":
+        error, shape = ev.get("error"), _REPORT
+        message = error.get("message") if isinstance(error, dict) else None
+    elif kind == "error":
+        message, shape = ev.get("message"), _ERROR_EVENT
+    else:
+        return "", ""
+    text = _report_line([message]) if isinstance(message, str) else ""
+    return (f"{kind}: {text}", shape) if text else ("", "")
 
 
 def _note_terminal(terminal: dict, text: str, shape: str) -> bool:
