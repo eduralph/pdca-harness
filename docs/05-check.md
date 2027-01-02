@@ -1677,6 +1677,19 @@ patch, and raises prior art on `T5` in three cases:
 Prior art never starts a rebuild. If a reviewer raises it on a gate row such as
 `T4` all the same, the driver keeps it for you, since a builder cannot answer it.
 
+#### The patch against the brief's Architecture field
+
+When the brief carries an `Architecture` field
+([03](03-plan.md#placing-each-change-in-the-targets-architecture)), the reviewer's
+table gets one more row, `Architecture` (issue #1228). It compares the patch with
+what the field declared: the modules touched, the modules and cross-layer
+dependencies added, and the architecture documents the PR was to update.
+
+A mismatch is `NEEDS-HUMAN`, never `FAIL`, because either side can be the wrong
+one. It becomes a §6 item for you and never starts a rebuild; when auto-iterate
+rebuilds for another finding, the item is kept for the handover. A brief without
+the field gets no such row.
+
 #### Giving a leaf network hosts (opt-in)
 
 A red→green re-run that fetches packages needs the network, which the sandbox

@@ -6258,6 +6258,14 @@ _REVIEW_PROMPT = (
 )
 
 
+def _reviewer_prompt(d: Path, cfg: Config) -> str:
+    """The whole prompt of bundle ``d``'s reviewer. The closing instruction goes AFTER the
+    project rubric (#541), so it is the last thing the reviewer reads, rubric or not."""
+    return (_REVIEW_PROMPT + architecture.for_reviewer(d / "brief.md")
+            + rubric_mod.for_reviewer(d, cfg)
+            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"))
+
+
 def _reviewer_target(d: Path, cfg: Config) -> Path | None:
     """The local target checkout the reviewer grounds its citations on, or None (#75/#120).
 
@@ -6664,11 +6672,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             failed_reason="reviewer leaf failed",
             empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
-            # The closing instruction goes AFTER the project rubric (#541), so it is the
-            # last thing the reviewer reads, rubric or not.
-            reviewer, sandbox,
-            _REVIEW_PROMPT + rubric_mod.for_reviewer(d, cfg)
-            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"),
+            reviewer, sandbox, _reviewer_prompt(d, cfg),
             error_log=error_log,
             label=f"Check review {d.name}",
             status=lambda: progress.bundle_activity(sandbox, ("check-review.md",)),

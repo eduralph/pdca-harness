@@ -507,7 +507,7 @@ is *why* the harness can automate Do and Check at all:
 | **External dependencies** | the [dependency guard](#entry-and-exit-the-guards-around-plan) at Plan exit (blocking, by default) + Check §6 as a backstop, reconciled against registered `[[doctor.checks]]` rows ([step 01](01-render-and-integrate.md)) | A missing build tool or service surfaces mid-cycle instead of preflighted — or worse, Do silently works around it |
 | **Test file** | Do (ship it here), C4 gate (run it) | The C4 red→green proof has nothing to run |
 | **Citations expected** | reviewer + human sign-off (traceability) | An unreviewable "trust me" diff with no `path:line` anchor |
-| **Architecture** (only with [`[plan].architecture`](#placing-each-change-in-the-targets-architecture) set) | the check before Do (blocking), Do (the documents to update) | Each fix is the smallest local change, and the design erodes one reasonable patch at a time |
+| **Architecture** (only with [`[plan].architecture`](#placing-each-change-in-the-targets-architecture) set) | the check before Do (blocking), Do (the documents to update), [Check's reviewer](05-check.md#the-patch-against-the-briefs-architecture-field) | Each fix is the smallest local change, and the design erodes one reasonable patch at a time |
 | **Prior-art check** | Plan itself and its reviewer; Check's reviewer compares the paths with the patch; sign-off | A duplicate or already-rejected fix reaches Do. Check cannot catch it: it has neither the history nor a `gh` login, so it raises only what this field leaves open |
 | **Disposition hint** | sets expectations for sign-off | — |
 

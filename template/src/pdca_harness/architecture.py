@@ -89,6 +89,34 @@ def _names_document(said: str, documents: list[str]) -> bool:
         token.rstrip(".") in documents for token in re.findall(r"[\w./-]+", said))
 
 
+def _unfilled(said: str) -> bool:
+    return (not said or said.startswith("<") or brief._is_placeholder(said.strip("`*_ ")))
+
+
+def for_reviewer(brief_path: Path) -> str:
+    """What Check's reviewer is told when the brief carries the field (#1228), else ``""``.
+
+    The brief alone decides, not the setting, so a brief is judged by what it declares even
+    when the setting changed after Plan. The row's Item is no 5/5/1 label, so
+    :mod:`assemble` reads a NEEDS-HUMAN on it as the human's, which no rebuild answers."""
+    field = value(brief_path) if brief_path.exists() else ""
+    parts = [(brief._block_for(field, name.lower()) or "").strip() for name, _hint in PARTS]
+    declared = [p for p in parts if p] or [field]
+    if all(_unfilled(p) for p in declared):
+        return ""
+    return (
+        "\n\n## One more row: Architecture\n\nThe brief carries an `Architecture` field: where "
+        "Plan placed this change in the target's design. Add one row to the verdict table, "
+        "below the last one, its Item cell exactly `Architecture`. Compare the field with what "
+        "patch.diff really does: the modules it touches with `Layers`; the modules and the "
+        "dependencies across layers it adds with `Adds`; the documents it changes with those "
+        "`Docs update` promised. Write PASS when they agree. Any mismatch, or a part left "
+        "unfilled, is NEEDS-HUMAN, never FAIL: the human decides whether the architecture or "
+        "the patch is wrong, and the Basis names that decision, with path:line. Raise a "
+        "mismatch on this row only and never tag it `[impl]`: a rebuild cannot settle it."
+    )
+
+
 def problems(brief_path: Path, cfg) -> list[str]:
     """What the brief's field still lacks. Empty when it is filled, or the setting is off."""
     if not _documents(cfg):
@@ -100,7 +128,7 @@ def problems(brief_path: Path, cfg) -> list[str]:
     out = []
     for name, _hint in PARTS:
         said = (brief._block_for(field, name.lower()) or "").strip()
-        if not said or said.startswith("<") or brief._is_placeholder(said.strip("`*_ ")):
+        if _unfilled(said):
             out.append(f"brief.md field '{LABEL}': its '{name}' part is missing, empty or an "
                        "unfilled placeholder")
         elif (name == _DOCS_UPDATE and not _NONE_RE.match(said)
