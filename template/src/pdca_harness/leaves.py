@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import act as act_mod
+from . import architecture
 from . import rubric as rubric_mod
 from . import sizing, split
 from . import assemble
@@ -2070,6 +2071,7 @@ def _plan_prompt(cfg: Config, csv: str | None, d: Path) -> str:
         "every backticked External-dependencies token registered in [[doctor.checks]] "
         "with its detect cmd passing. `/handoff` is your self-check; when the session "
         "ends, the driver reports anything still unmet to the human."
+        + architecture.prompt(cfg)
     )
 
 
@@ -2323,6 +2325,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
             "written, verify it with `/handoff issue_<id>` (ids required, one bundle per "
             "invocation). That is your self-check; when the session ends, the driver "
             "re-checks every listed bundle and reports anything unmet to the human."
+            + architecture.prompt(cfg, each="each brief")
         )
     tracker_csv = csv or cfg.tracker_export_csv
     src = f"the tracker export at '{tracker_csv}'" if tracker_csv \
@@ -2340,6 +2343,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
         "— the driver cannot know mid-session choices, so the passing /handoff runs are "
         "how the session names its work; if none passed, the driver tells the human "
         "when the session ends)."
+        + architecture.prompt(cfg, each="each brief")
     )
 
 
@@ -3225,6 +3229,7 @@ def _split_prompt(d: Path, cfg: Config) -> str:
         "exactly as the template writes them: a child body is a full draft brief and may "
         "contain arbitrary headings and fenced code, so nothing that could appear inside a "
         "child can mark its edge."
+        + architecture.prompt(cfg, each="each child's brief")
     )
 
 
@@ -6298,6 +6303,14 @@ _REVIEW_PROMPT = (
 )
 
 
+def _reviewer_prompt(d: Path, cfg: Config) -> str:
+    """The whole prompt of bundle ``d``'s reviewer. The closing instruction goes AFTER the
+    project rubric (#541), so it is the last thing the reviewer reads, rubric or not."""
+    return (_REVIEW_PROMPT + architecture.for_reviewer(d / "brief.md")
+            + rubric_mod.for_reviewer(d, cfg)
+            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"))
+
+
 def _reviewer_target(d: Path, cfg: Config) -> Path | None:
     """The local target checkout the reviewer grounds its citations on, or None (#75/#120).
 
@@ -6712,11 +6725,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             failed_reason="reviewer leaf failed",
             empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
-            # The closing instruction goes AFTER the project rubric (#541), so it is the
-            # last thing the reviewer reads, rubric or not.
-            reviewer, sandbox,
-            _REVIEW_PROMPT + rubric_mod.for_reviewer(d, cfg)
-            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"),
+            reviewer, sandbox, _reviewer_prompt(d, cfg),
             error_log=error_log,
             label=f"Check review {d.name}",
             status=lambda: progress.bundle_activity(sandbox, ("check-review.md",)),
@@ -6904,6 +6913,8 @@ def _stub_review(d: Path, cfg: Config) -> None:
     for elem, label, _kind, _oracle in gates.canonical_elements():
         verdict = "NEEDS-HUMAN" if elem == "V" else "PASS"
         rows.append(f"| {label} | {verdict} | {_STUB_BASIS.get(elem, '')} |")
+    if architecture.for_reviewer(d / "brief.md"):
+        rows.append(f"| {architecture.LABEL} | PASS | stub: not compared |")
     (d / "check-review.md").write_text(
         "# Cross-vendor reviewer (advisory, artifact-only)\n\n"
         f"Reviewer family: {cfg.reviewer.family or 'stub'}. "
@@ -8047,7 +8058,7 @@ def _plan_revision_prompt(cfg: Config, bundles: list[Path]) -> str:
         "either revise brief.md in place to address a finding, or append a short "
         "`Plan-review response:` line under the brief stating why the brief stands. "
         "Keep the parsed `- **Label:** value` field shape. One pass, no new bundles.\n"
-        + per_bundle
+        + per_bundle + architecture.prompt(cfg, each="each brief")
     )
 
 
@@ -8305,6 +8316,7 @@ def run_act(cfg: Config, date: str) -> None:
         covered = act_mod.frozen_bundles(cfg)
         snap_fps = {d.name: act_mod._fingerprint(d) for d in covered}
         started = time.time()
+        windows = act_mod.measure_windows(cfg)   # [] without [[act.measures]] (#1229)
         if cfg.act.mode == "command":
             # Exit contract (#331): the driver supplies the session-start act-log
             # baseline (an end-of-session check structurally cannot take one), so
@@ -8313,11 +8325,11 @@ def run_act(cfg: Config, date: str) -> None:
                 # Admit the checkouts the REVIEWED bundles name (#494) — the snapshot
                 # `covered`, the same set the prompt indexes and the frontier advances
                 # over, so Act reads no repo it was not handed.
-                _invoke(cfg.act, cfg.root, _act_prompt(cfg, date, bundles=covered),
+                _invoke(cfg.act, cfg.root, _act_prompt(cfg, date, covered, windows),
                         cfg=cfg, env=henv or None,
                         extra_argv=_bundle_grant(covered, cfg, cfg.profile(cfg.act)))
         else:
-            _stub_act(cfg, date, bundles=covered)
+            _stub_act(cfg, date, covered, windows)
 
         # Advance the review frontier (issues #109/#299) whenever the Act beat
         # runs — even if a command-mode Act judged "no delta" and wrote no act-log
@@ -8328,18 +8340,16 @@ def run_act(cfg: Config, date: str) -> None:
         # a confirming revalidation doesn't withhold.
         act_mod.mark_reviewed(cfg, reviewed=covered, date=date, delta_guard=started,
                               fingerprints=snap_fps)
+        act_mod.record_windows(cfg, date, windows)
 
 
-def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> str:
+def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None,
+                windows: list[dict] | None = None) -> str:
     # `bundles` is run_act's pre-session snapshot (#299 review round 13): indexing
     # here must describe EXACTLY the set the frontier will advance over — a bundle
     # freezing between the snapshot and this call would otherwise be reviewed (and
     # logged) now, left out of the frontier, and reviewed AGAIN next cadence.
-    entries = act_mod.index(cfg, bundles=bundles)
-    act_mod.register_signals(cfg, entries, date)  # track recurring signals (#149)
-    recs = act_mod.recurrences(cfg, entries)
-    index_md = act_mod.render_index(entries, act_mod.patterns(entries),
-                                    act_mod.load_ledger(cfg), recs)
+    index_md = act_mod.review_index(cfg, date, bundles, windows)
     return (
         "You are the Act leaf — cross-cycle process review. Below is the read-only "
         "index of frozen cycles and recurring signals. With the human, decide which "
@@ -8353,13 +8363,10 @@ def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> st
     )
 
 
-def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None:
+def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None,
+              windows: list[dict] | None = None) -> None:
     # Same snapshot rule as _act_prompt (#299 review round 13).
-    entries = act_mod.index(cfg, bundles=bundles)
-    act_mod.register_signals(cfg, entries, date)  # track recurring signals (#149)
-    recs = act_mod.recurrences(cfg, entries)
-    text = act_mod.scaffold_entry(entries, act_mod.patterns(entries), date=date, recs=recs)
-    act_mod.append_entry(cfg, text)
+    act_mod.append_entry(cfg, act_mod.review_entry(cfg, date, bundles, windows))
 
 
 # ----------------------------------------------------------------------------

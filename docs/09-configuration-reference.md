@@ -96,6 +96,12 @@ ones, and both placed after every bare `[driver]` key:
 | `export_csv` | unset | A tracker export the planner reads the issue's row from when `flow` runs without `--from-csv`. |
 | `notes_cmd` | unset | A `{id}` shell template run before Plan to write `issue_<id>/notes.json` (the comment thread); `$PDCA_BUNDLE` is set. Best-effort; skipped when the file exists. Wyrd: `./engine/scripts/scrape-notes.sh {id}` ([03](03-plan.md#how-to-use)). |
 
+## `[plan]`
+
+| Key | Default | What it does |
+|---|---|---|
+| `architecture` | `[]` | The target's architecture documents, a list of paths inside the **target** checkout. Set, the planner reads them and every brief carries an `Architecture` field, without which the bundle is held before Do. A listed document the target does not have is reported and holds nothing; a value that is not a list of paths inside the checkout is refused (exit 2) ([03](03-plan.md#placing-each-change-in-the-targets-architecture)). |
+
 ## `[[plan.source]]`
 
 Zero or more providers that write context into the bundle's `sources/` before
@@ -132,6 +138,21 @@ than a conflict check, search prior art at Plan, by affected path, across merged
 history and closed PRs, and keep `wave_mode = "stack"`, since a fork has no merge rights
 upstream. The per-project answers (which branches, which remotes, which
 runners) go in INTEGRATION §2, §5 and §8, not in that file.
+
+## `[[act.measures]]`
+
+Optional; one table per architecture measure that an Act review reads from a target repository
+at the start and the end of its window ([06](06-act.md#architecture-drift--actmeasures-issue-1229)).
+Without any, the review is unchanged. A row that is wrong is reported as "not measured", with
+the reason.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | file and key | What the review calls the measure. |
+| `target` | required | The repository and branch, `"org/repo@branch"`. Its checkout is found as for publish (`[publisher.checkouts]`), and the branch is fetched from `[publisher].base_remote`. |
+| `file` | required | A JSON file committed in that repository, as a path from its top. |
+| `key` | the whole file | Where the value is: a name, or a list of names and list positions. A number is its own value; a list or a table counts its entries. |
+| `worse` | required | Which way is worse: `"higher"` or `"lower"`. |
 
 ## `[records]`
 
