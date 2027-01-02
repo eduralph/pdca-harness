@@ -35,6 +35,7 @@ is hashed against its commit, tree objects and files alike (:func:`_not_base`); 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import itertools
 import os
@@ -101,6 +102,53 @@ class WorktreeError(Exception):
 _NO_HOOKS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=")
 
 
+def _worktree_verb(args: tuple[str, ...]) -> str:
+    """``add`` / ``remove`` / ``prune`` / … when ``args`` is a ``git worktree`` command, past
+    any leading ``-c key=value``; else ``""``."""
+    while args[:1] == ("-c",):
+        args = args[2:]
+    return args[1] if len(args) > 1 and args[0] == "worktree" else ""
+
+
+class _RegistryBusy(Exception):
+    """:func:`_registry_lock` could not be had: its sidecar would not open or lock."""
+
+
+@contextlib.contextmanager
+def _registry_lock(primary: Path):
+    """Hold ``primary``'s list of worktrees while one is added, removed or pruned (#1218).
+
+    ``git worktree add`` takes no lock of its own. It makes ``.git/worktrees/<name>/`` file by
+    file and reads every other entry there, and it dies (``failed to read …/commondir``) on
+    one another ``add`` has only half written. So two lanes that made their worktrees at the
+    same moment could each lose, and the Do was refused. The lock is a ``flock`` on a sidecar
+    beside the checkout, so it holds between threads and between processes.
+
+    Held for one git command and taken last: a lane's own lock (:func:`lane_lock`) is taken
+    before it, never under it. Raises :class:`_RegistryBusy` when the sidecar cannot be
+    opened or locked.
+    """
+    real = Path(os.path.realpath(primary))
+    sidecar = real.with_name(real.name + WT_SUFFIX + "-registry.lock")
+    try:
+        fh = sidecar.open("w")
+    except OSError as exc:
+        raise _RegistryBusy(f"cannot open {sidecar} ({exc})") from exc
+    with fh:
+        while True:
+            try:
+                _lock_file(fh, wait=True)
+                break
+            except OSError as exc:
+                if exc.errno != errno.EDEADLK:  # Windows gives up after 10 s: wait again
+                    raise _RegistryBusy(f"cannot lock {sidecar} ({exc})") from exc
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _unlock_file(fh)
+
+
 def _git(repo: Path, *args: str) -> int:
     """Run ``git -C repo args`` with no hook and no fsmonitor (:data:`_NO_HOOKS`), quietly;
     return the exit code (no raise).
@@ -122,16 +170,31 @@ def _git_out(repo: Path, *args: str, stdin: bytes | None = None, objects: str | 
     ``objects``: an object directory of the driver's own, which git reads and writes objects
     in instead of the store every lane shares, with no alternate and no fetch of an object it
     lacks (#1052). ``index``: an index file of the driver's own, read and written in place of
-    the work tree's."""
+    the work tree's.
+
+    A command that changes ``repo``'s list of worktrees runs under :func:`_registry_lock`,
+    and is not run when that lock cannot be had (exit code 1). A failed ``worktree add`` has
+    git's own words printed, since its callers only say that it failed (#1218)."""
     env = None if objects is None and index is None else dict(os.environ)
     if objects is not None:
         env.pop("GIT_ALTERNATE_OBJECT_DIRECTORIES", None)
         env.update(GIT_OBJECT_DIRECTORY=objects, GIT_NO_LAZY_FETCH="1")
     if index is not None:
         env["GIT_INDEX_FILE"] = index
-    run = subprocess.run(["git", *_NO_HOOKS, "-C", str(repo), "--work-tree",
-                          os.path.abspath(repo), *args], input=stdin, capture_output=True,
-                         env=env)
+    verb = _worktree_verb(args)
+    try:
+        with (_registry_lock(repo) if verb in ("add", "remove", "prune")
+              else contextlib.nullcontext()):
+            run = subprocess.run(["git", *_NO_HOOKS, "-C", str(repo), "--work-tree",
+                                  os.path.abspath(repo), *args], input=stdin,
+                                 capture_output=True, env=env)
+    except _RegistryBusy as exc:
+        print(f"worktree: {exc}; `git worktree {verb}` was not run", file=sys.stderr)
+        return 1, b""
+    if verb == "add" and run.returncode != 0:
+        said = " ".join(run.stderr.decode("utf-8", "replace").split())
+        print(f"worktree: `git worktree add` exited {run.returncode}: {said[-500:]}",
+              file=sys.stderr)
     return run.returncode, run.stdout
 
 

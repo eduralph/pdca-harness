@@ -644,6 +644,13 @@ each lane its own checkout of the target (`wyrd.pdca-wt-l0` … `l2`), and the
 engine's per-fix verifier and coverage runner scope their own worktrees by
 `$PDCA_LANE` the same way (`wyrd-verify-l<N>`, `wyrd-cov-l<N>`).
 
+The lanes share the target checkout's list of worktrees, and git does not lock that list:
+two `git worktree add` at the same moment can make one of them fail. So the driver adds,
+removes and prunes its worktrees one at a time, under a lock on
+`<checkout>.pdca-wt-registry.lock` beside the checkout (#1218). The file is empty and stays
+there. If the lock cannot be taken, the worktree is not made, and the `worktree:` line says
+why.
+
 ### Bounding what a leaf may use
 
 A leaf is a model subprocess doing real work in a real checkout, and lanes run

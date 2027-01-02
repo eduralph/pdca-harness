@@ -118,6 +118,9 @@ class SweepRealGit(unittest.TestCase):
 
     def test_dry_run_reports_without_touching(self) -> None:
         d = self._seed_footprint()
+        # Making the seed's worktrees left the checkout's registry lock (#1218), no lane's.
+        seeded = list(self.tmp.glob("*.lock"))
+        self.assertEqual([p.name for p in seeded], ["checkout.pdca-wt-registry.lock"])
         lines = sweep.sweep(self.cfg, [d], dry_run=True)
         self.assertTrue(any("would clean" in ln for ln in lines))
         self.assertTrue(any("would remove integration tree" in ln for ln in lines))
@@ -126,7 +129,7 @@ class SweepRealGit(unittest.TestCase):
         self.assertTrue(self.ovf.exists())
         # #297 review round 9: "reports without touching" includes the lifecycle
         # sidecars — the dry-run contention probe must not CREATE .lock files.
-        self.assertEqual(list(self.tmp.glob("*.lock")), [])
+        self.assertEqual(list(self.tmp.glob("*.lock")), seeded)
 
     def test_dry_run_still_reports_a_busy_lane(self) -> None:
         # The non-mutating probe still detects real contention: a held lane lock
