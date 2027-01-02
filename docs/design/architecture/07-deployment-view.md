@@ -55,7 +55,7 @@ upstreams the ones proven there since its v0.59.0 render, and step 5 adds `pdca_
 `docs-immutability` (`.github/required-checks.txt`). `render-check` runs on every pull
 request and on every push to those branches, but is not in that list, so a red root suite
 does not block a merge by itself. Scorecard and Dependabot run beside them, and new issues
-are triaged automatically (ADR-0017 and ADR-0027, proposed).
+are triaged automatically (ADR-0017 and ADR-0028, proposed).
 
 ## 7.3 Development environment
 

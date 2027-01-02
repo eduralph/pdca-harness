@@ -7,7 +7,7 @@ tags:
   - governance
   - triage
 ---
-# 0027. Work the roadmap waits for is ranked by a label a maintainer sets, not by the defect table
+# 0028. Work the roadmap waits for is ranked by a label a maintainer sets, not by the defect table
 
 ## Where this stands
 

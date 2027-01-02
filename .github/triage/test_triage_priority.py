@@ -92,14 +92,14 @@ class Table(unittest.TestCase):
         self.assertEqual(prio("trivial", "common", labels={"release-gating"})[0], 3)
 
     def test_roadmap_is_the_only_label_floor(self) -> None:
-        # ADR-0017 section 3 lists no label override; ADR-0027 adds this one.
+        # ADR-0017 section 3 lists no label override; ADR-0028 adds this one.
         self.assertEqual(set(tp.LABEL_FLOORS), {"roadmap"})
         self.assertEqual(prio("trivial", "edge", labels={"accessibility", "security"})[0], 3)
 
     def test_roadmap_label_lifts_to_p1(self) -> None:
         p, base, notes = prio("minor", "common", labels={"enhancement", "roadmap"})
         self.assertEqual((p, base), (1, 2))
-        self.assertIn("ADR-0027", notes[0])
+        self.assertIn("ADR-0028", notes[0])
 
     def test_roadmap_label_never_lowers(self) -> None:
         self.assertEqual(prio("critical", "common", labels={"roadmap"}), (0, 0, []))
@@ -401,7 +401,7 @@ class BuildPlan(unittest.TestCase):
         self.assertIn("priority:P1", p.add_labels)
         self.assertIn("sev:minor", p.add_labels)
         self.assertIn("minor × common is P2 in the ADR-0017 table. Then: roadmap step under "
-                      "ADR-0027 (at least P1).", p.comment)
+                      "ADR-0028 (at least P1).", p.comment)
         self.assertNotIn("None apply", p.comment)
 
     def test_roadmap_wording_in_the_issue_changes_nothing(self) -> None:
@@ -510,7 +510,7 @@ class ApplyCheck(unittest.TestCase):
 
 
 class MaintainerLabels(unittest.TestCase):
-    """Labels only a person sets (ADR-0027): the workflow creates them, never applies them."""
+    """Labels only a person sets (ADR-0028): the workflow creates them, never applies them."""
 
     def test_every_label_floor_is_a_maintainer_label(self) -> None:
         self.assertEqual(set(tp.LABEL_FLOORS), set(CONFIG["maintainer"]))
@@ -627,7 +627,7 @@ class PlanHandoff(unittest.TestCase):
         self.assertIn("comment", [c[1] for c in self.calls])
 
     def test_a_roadmap_label_changed_since_classification_skips_the_plan(self) -> None:
-        # The plan's priority was computed from the old labels (ADR-0027).
+        # The plan's priority was computed from the old labels (ADR-0028).
         labelled, bare = issue(labels={"roadmap"}), issue()
         for then, now in ((bare, labelled), (labelled, bare)):
             with self.subTest(then=then.labels, now=now.labels):

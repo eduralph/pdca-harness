@@ -101,7 +101,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-from . import (brief, do_safety, lane, merged, progress, rubric, signoff, state, unfinished,
+from . import (brief, do_safety, evidence, lane, merged, progress, rubric, signoff, state, unfinished,
                worktree)
 from .config import Config
 
@@ -2285,7 +2285,13 @@ def _finalize(rows: list[dict], *, name: str, write_to: Path | None,
             tmp = write_to / f".{fname}.{os.getpid()}.tmp"
             try:
                 tmp.write_text(text, encoding="utf-8")
-                os.replace(tmp, write_to / fname)
+                with (evidence.writing(write_to, fname, text) if fname == GATES_JSON else
+                      contextlib.nullcontext()):
+                    os.replace(tmp, write_to / fname)
+            except unfinished.Unsettled as exc:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise _refusal(write_to, str(exc)) from exc
             except BaseException:
                 with contextlib.suppress(OSError):
                     tmp.unlink(missing_ok=True)

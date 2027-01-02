@@ -74,8 +74,16 @@ record. Since then, …`, only what it names changed, and after that beat.
    says that what changed cannot be told, first make the bundle and the record readable again.
 3. Re-run.
 
-Moving a held bundle away by hand, to `completed/` too, releases it as deleting the
-record does, so look at its files first. The record stays behind: a bundle you then make by
+**`<bundle> is held — something wrote to it after the driver last compared it`.** A gate row, a
+builder or a session left a process running, or outlived a killed driver, and that wrote one
+of the files that decide the bundle's state; or you did: an edited `patch.diff`, an outcome typed
+into §9, or a `git pull` that brought another host's version. Make sure that nothing of that kind
+is still running. Then put the named file right, or delete the `.seal` file the line names, which
+accepts the bundle as it stands, and re-run
+([05](05-check.md#evidence-written-after-the-last-comparison)).
+
+Moving a held bundle away by hand, to `completed/` too, releases it as deleting the record
+does, so look at its files first. The record stays behind: a bundle you then make by
 hand at the old path is held while it differs from that record, until you delete it
 ([05](05-check.md#an-unfinished-gate-run-holds-the-bundle); for a Do,
 [04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)).

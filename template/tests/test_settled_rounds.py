@@ -34,7 +34,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import assemble, cli, drive_claim, driver, flow, gates, leaves, state
+from pdca_harness import (assemble, cli, drive_claim, driver, evidence, flow, gates, leaves, state,
+                          unfinished)
 from pdca_harness.config import Config, LeafConfig
 
 PENDING = "pending"
@@ -106,6 +107,14 @@ def _tick_all(d: Path) -> None:
     """Every §6 row rewritten `- [x]` — what a human ticking everything does."""
     s = d / "SUMMARY.md"
     s.write_text(s.read_text(encoding="utf-8").replace("- [ ]", "- [x]"), encoding="utf-8")
+
+
+def _accepted_as(d: Path, name: str, text: str) -> None:
+    """File ``name`` changed by hand, by an operator who then accepts the bundle as it stands:
+    deletes the digests that hold it otherwise (#1289). So the guards behind that are walked."""
+    (d / name).write_text(text, encoding="utf-8")
+    for seal in (d.parent / unfinished.RECORD_DIR).glob(f"{d.name}-*{evidence.SUFFIX}"):
+        seal.unlink()
 
 
 def _git(*args: str) -> str:
@@ -343,7 +352,7 @@ class SettledRounds(_Scenario):
         d = self._scenario("SRDP")
         self._wave(d)
         runs = self._runs(d)
-        (d / "patch.diff").write_text("# a patch no row ran on\n", encoding="utf-8")
+        _accepted_as(d, "patch.diff", "# a patch no row ran on\n")
         self.assertEqual(_pending(d), [])
         self.assertFalse((d / MARKER).exists())
 
@@ -362,7 +371,7 @@ class SettledRounds(_Scenario):
         self._wave(d, max_passes=2, signoff=self._accept)
         self.assertNotEqual(state.state(d), state.COMPLETE)
 
-        shutil.copyfile(d / SNAPSHOT, d / "patch.diff")
+        _accepted_as(d, "patch.diff", (d / SNAPSHOT).read_text(encoding="utf-8"))
         _tick_all(d)
         self.assertEqual(_blockers(d), [])
 
@@ -376,13 +385,13 @@ class SettledRounds(_Scenario):
         gating["cmd"] = f'! grep -q "no row ran" "$PDCA_BUNDLE/patch.diff" && {gating["cmd"]}'
         self._wave(d)
         self.assertEqual(_row(d, GATING_ID)["result"], "pass")
-        (d / "patch.diff").write_text("# a patch no row ran on\n", encoding="utf-8")
+        _accepted_as(d, "patch.diff", "# a patch no row ran on\n")
         self.assertEqual(self._gates_cli(d), 1)                        # `pdca gates SRDG`: red
         self.assertEqual(_row(d, GATING_ID)["result"], "fail")
         self.cfg.auto_iterate = False   # so nothing rebuilds it first: the accept meets C6
         self._wave(d, max_passes=2, signoff=self._accept)
         self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
-        shutil.copyfile(d / SNAPSHOT, d / "patch.diff")
+        _accepted_as(d, "patch.diff", (d / SNAPSHOT).read_text(encoding="utf-8"))
         _tick_all(d)
         blockers = _blockers(d)
         self.assertTrue(any("iterate-do" in b for b in blockers), blockers)
@@ -434,8 +443,8 @@ class SettledRounds(_Scenario):
                 rec = d / "check-gates.json"
                 data = json.loads(rec.read_text(encoding="utf-8"))
                 data.pop("settle", None)
-                rec.write_text(json.dumps(data)[:30 if how == "torn" else None], encoding="utf-8")
-                (d / "patch.diff").write_text("# a patch no row ran on\n", encoding="utf-8")
+                _accepted_as(d, rec.name, json.dumps(data)[:30 if how == "torn" else None])
+                _accepted_as(d, "patch.diff", "# a patch no row ran on\n")
                 _tick_all(d)
                 self.assertTrue(_blockers(d))
                 self.assertEqual(self._gates_cli(d), 1)
@@ -493,7 +502,7 @@ class SettledRounds(_Scenario):
         # would attest a patch the rest of the matrix never saw, so neither settling path
         # runs them until the recorded bytes are back — then they settle on those.
         d = self._interrupted("SRDO")
-        (d / "patch.diff").write_text("# a patch no row ran on\n", encoding="utf-8")
+        _accepted_as(d, "patch.diff", "# a patch no row ran on\n")
         self._wave(d, max_passes=2)
         rc, out = self._cli_run(d)
         self.assertNotEqual(rc, 0)
@@ -502,7 +511,7 @@ class SettledRounds(_Scenario):
         self.assertEqual(_pending(d), [SETTLED_ID])
         self.assertEqual(self.signoff_saw, [])
 
-        shutil.copyfile(d / SNAPSHOT, d / "patch.diff")
+        _accepted_as(d, "patch.diff", (d / SNAPSHOT).read_text(encoding="utf-8"))
         rc, out = self._cli_run(d)
         self.assertEqual(rc, 0, out)
         self.assertEqual(self._runs(d), ["0"])
@@ -630,7 +639,7 @@ class SettledRounds(_Scenario):
         # A record some other writer tore is refused by name, never assembled from.
         t = self._interrupted("SRIWX")
         rec = t / "check-gates.json"
-        rec.write_text(rec.read_text(encoding="utf-8")[:30], encoding="utf-8")
+        _accepted_as(t, rec.name, rec.read_text(encoding="utf-8")[:30])
         rc, out = self._cli_run(t)
         self.assertNotEqual(rc, 0)
         self.assertIn("check-gates.json cannot be read", out)
@@ -728,7 +737,7 @@ class PinnedBaseLane(unittest.TestCase):
         target's base, a clean review, a sign-off that records nothing — and ``run_one`` in
         place of ``gates._run_one`` when given. Returns stderr."""
         def do_build(b: Path, cfg: Config) -> None:
-            (b / "patch.diff").write_text(PATCH, encoding="utf-8")
+            evidence.write(b, "patch.diff", PATCH)   # as Do brings it in (#1289)
             (b / "build-notes.md").write_text("# notes\n", encoding="utf-8")
 
         def review(b: Path, cfg: Config) -> None:

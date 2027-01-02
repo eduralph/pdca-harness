@@ -55,7 +55,7 @@ frontmatter, and both sides of every supersession agree. Run
 `Proposed` says that the architecture board has not accepted the record yet. It does not
 say that nothing follows it. Six Proposed ADRs describe a rule that code or CI already
 enforces, or a plan that an accepted proposal has made the plan of record: 0017, 0018,
-0019, 0023, 0025 and 0027. Every Proposed ADR therefore opens with a section, *Where this
+0019, 0023, 0025 and 0028. Every Proposed ADR therefore opens with a section, *Where this
 stands*, which says what of it is in force, since when and where it is enforced, and what
 is not built yet. Keep that section current while the ADR is Proposed; the pull request
 that accepts the ADR brings it up to date one last time.
@@ -90,4 +90,5 @@ that accepts the ADR brings it up to date one last time.
 | [0024](0024-one-pinned-shell-reader.md) | The driver stays stdlib-only, with one exactly pinned exception: bashwalker, the STOP guard's shell reader | 2026-11-14 | Accepted |
 | [0025](0025-a-session-outcome-is-never-believed.md) | An outcome a sign-off session leaves in §9 is never believed; only `signoff.record`, after C6, changes a bundle's state | — | Proposed |
 | [0026](0026-an-unfinished-beat-holds-its-bundle.md) | A bundle whose files changed while a beat was left unfinished in it is held, by a record beside it, until a human releases it | — | Proposed |
-| [0027](0027-roadmap-steps-rank-by-label.md) | Work the roadmap waits for carries a `roadmap` label a maintainer sets, which makes it at least P1; it adds one override to 0017 | — | Proposed |
+| [0027](0027-late-evidence-writes-hold-the-bundle.md) | Evidence that reads otherwise than the driver's digest of it holds the bundle; gate rows that edit the digests are a known limit | — | Proposed |
+| [0028](0028-roadmap-steps-rank-by-label.md) | Work the roadmap waits for carries a `roadmap` label a maintainer sets, which makes it at least P1; it adds one override to 0017 | — | Proposed |

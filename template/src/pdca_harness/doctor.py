@@ -403,22 +403,20 @@ def _check_leaf_posture(cfg: Config, reading: _Reading) -> tuple[str, str, bool]
 
 
 def _plan_leaf_posture(cfg: Config, leaf: LeafConfig) -> tuple[str, str, bool]:
-    """The posture row of one plan advisory (#917). Its runner seeds the minimal plan policy,
-    #935's deny included, exactly when the family has a ``settings_scope_argv``
+    """The posture row of one plan advisory (#917), from its runner's own reading
+    (``leaves._plan_leaf_profile``, #1069). The runner seeds the minimal plan policy, #935's deny
+    included, exactly when that profile has a ``settings_scope_argv``
     (``leaves._seed_plan_sandbox_settings``); it never takes a ``[leaves.sandbox]`` grant.
 
-    That seed holds only inside the harness's trust boundary, the environment
-    ``leaves._unconfinable_env`` reads: ``CLAUDE_CODE_RESTRICTED`` stops Claude Code loading
-    the seeded project settings, and ``NODE_OPTIONS`` hands node options the harness does not
-    read. A Check leaf is refused there (``leaves._check_leaf_confinement``), but the plan
-    runner spawns its leaf in this process's environment regardless. So that row is never OK:
-    it is MISSING and required whatever ``posture_reason`` says, as the refused Check leaf's
-    is. The fix is to unset the variable, not to accept a seed that does not hold."""
+    A leaf the runner refuses, for an argv, a key or a flow variable that could undo the seed, is
+    MISSING and required whatever ``posture_reason`` says, as the refused Check leaf's row is."""
     from . import leaves  # lazy: doctor stays import-light
-    profile = cfg.profile(leaf)
-    if profile.settings_scope_argv and (outside := leaves._unconfinable_env(os.environ)):
-        return (MISSING, f"plan seed not in force: {outside} — the plan runner spawns it "
-                         f"regardless, and {_POSTURE_REASON} cannot accept that", True)
+    try:
+        profile = leaves._plan_leaf_profile(cfg, leaf)
+    except leaves._LeafNotSpawned as exc:
+        return (MISSING, f"not spawned: {exc} — the plan runner will not run it until that is "
+                         f"fixed, and {_POSTURE_REASON} cannot accept a leaf with no sandbox at "
+                         "all", True)
     gaps = [] if profile.settings_scope_argv else [
         f"not confined, so no read deny the sandbox enforces (a {profile.name} plan reviewer "
         "gets no plan seed)"]
@@ -462,7 +460,8 @@ def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
     a MINIMAL fail-closed sandbox (`_seed_plan_sandbox_settings` — enabled, no Check
     grants) for every confinable family, with no `[leaves.sandbox]` exemption involved —
     so a claude-family plan reviewer needs the dependencies even when no exemption is
-    configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them).
+    configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them). One its own
+    row refuses (#1069) counts too: fixing that row is not all it needs.
 
     So does a claude Do BUILDER (#1054, :func:`_builder_sandbox_expected`): the driver seeds it
     the same fail-closed sandbox, unless ``[leaves.builder] sandbox = false``. And a claude
@@ -471,7 +470,8 @@ def _sandbox_expected(cfg: Config, readings: list[_Reading]) -> bool:
     it needs.
     """
     leaves_map = _command_leaves(cfg)
-    if any(cfg.profile(leaf).settings_scope_argv
+    from . import leaves  # lazy: doctor stays import-light
+    if any(leaves._plan_leaf_seeded(cfg, leaf)
            for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
         return True
     if _builder_sandbox_expected(cfg, leaves_map) or _publisher_sandbox_expected(cfg):
