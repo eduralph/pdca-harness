@@ -499,6 +499,11 @@ class Config:
     # invocations, not per-run). Below it, the flow skips Act with a hint. ``1`` restores
     # run-after-every-flow; ``--no-act`` always forces skip. ``[driver].act_cadence``.
     act_cadence: int = 5
+    # Architecture measures an Act review reads from the target repository at the start and the
+    # end of its window (issue #1229). ``[[act.measures]]``: {name, target, file, key, worse}.
+    # Kept as configured: a row that is wrong is reported in the review, not dropped here.
+    # Empty ⇒ the review says nothing about measures.
+    act_measures: list = field(default_factory=list)
     # Close-disposition fast path (issue #60): the disposition-hint classes that mark a
     # bundle as close / no-fix, so the driver skips the builder + reviewer leaves and
     # routes it straight to sign-off. ``[driver].close_dispositions`` in pdca.toml; the
@@ -880,6 +885,9 @@ class Config:
                   "it is fixed", file=sys.stderr)
         regate_between_waves = bool(driver_cfg.get("regate_between_waves", False))
         act_cadence = max(1, int(driver_cfg.get("act_cadence", 5)))  # issue #109
+        act_measures = data.get("act", {}).get("measures", [])       # issue #1229
+        if not isinstance(act_measures, list):   # a single [act.measures] table is one row
+            act_measures = [act_measures]
         # Footprint sweep mode (issue #297). An unknown value falls back to "clean" with a
         # note — the fail-safe direction is "still sweeps", never a silently-growing quota.
         sweep_worktrees = str(driver_cfg.get("sweep_worktrees", "clean")).strip().lower()
@@ -994,6 +1002,7 @@ class Config:
             expected_checks_error=expected_checks_error,
             regate_between_waves=regate_between_waves,
             act_cadence=act_cadence,
+            act_measures=act_measures,
             sweep_worktrees=sweep_worktrees,
             leaf_memory_max=leaf_memory_max,
             check_leaf_concurrency=check_leaf_concurrency,

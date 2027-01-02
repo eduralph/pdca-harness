@@ -426,6 +426,11 @@ usage: pdca act resolve [-h] [--location LOCATION] [--date DATE] signal
 | `log --date <ISO>` | Prints a scaffolded, dated act-log entry; its Process-deltas section is left `TODO` on purpose. With `--append` it is written to `process/act-log.md` and the review frontier advances, so the flow's next automatic Act won't re-cover these cycles. Exits 1 when no frozen cycle exists. |
 | `resolve <signal>` | Marks a tracked recurring signal as a delta you applied, in `process/act-ledger.json`; `--location path:line` says where. A later Act flags it as ineffective if the miss recurs after that date. |
 
+With `[[act.measures]]` configured, `index` and `log` also show the architecture measures over
+the review's window. For that they fetch the target branch, and ask `gh` which pull requests
+made a measure worse. `log --append` records the values in `process/act-architecture.json`
+([06](06-act.md#architecture-drift--actmeasures-issue-1229)).
+
 Covered in: [06](06-act.md).
 
 ### `pdca triage` — ingest a published PR's review findings

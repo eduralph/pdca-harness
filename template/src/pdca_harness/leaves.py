@@ -8242,6 +8242,7 @@ def run_act(cfg: Config, date: str) -> None:
         covered = act_mod.frozen_bundles(cfg)
         snap_fps = {d.name: act_mod._fingerprint(d) for d in covered}
         started = time.time()
+        windows = act_mod.measure_windows(cfg, covered)   # [] without [[act.measures]] (#1229)
         if cfg.act.mode == "command":
             # Exit contract (#331): the driver supplies the session-start act-log
             # baseline (an end-of-session check structurally cannot take one), so
@@ -8250,11 +8251,11 @@ def run_act(cfg: Config, date: str) -> None:
                 # Admit the checkouts the REVIEWED bundles name (#494) — the snapshot
                 # `covered`, the same set the prompt indexes and the frontier advances
                 # over, so Act reads no repo it was not handed.
-                _invoke(cfg.act, cfg.root, _act_prompt(cfg, date, bundles=covered),
+                _invoke(cfg.act, cfg.root, _act_prompt(cfg, date, covered, windows),
                         cfg=cfg, env=henv or None,
                         extra_argv=_bundle_grant(covered, cfg, cfg.profile(cfg.act)))
         else:
-            _stub_act(cfg, date, bundles=covered)
+            _stub_act(cfg, date, covered, windows)
 
         # Advance the review frontier (issues #109/#299) whenever the Act beat
         # runs — even if a command-mode Act judged "no delta" and wrote no act-log
@@ -8265,18 +8266,16 @@ def run_act(cfg: Config, date: str) -> None:
         # a confirming revalidation doesn't withhold.
         act_mod.mark_reviewed(cfg, reviewed=covered, date=date, delta_guard=started,
                               fingerprints=snap_fps)
+        act_mod.record_windows(cfg, date, windows)
 
 
-def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> str:
+def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None,
+                windows: list[dict] | None = None) -> str:
     # `bundles` is run_act's pre-session snapshot (#299 review round 13): indexing
     # here must describe EXACTLY the set the frontier will advance over — a bundle
     # freezing between the snapshot and this call would otherwise be reviewed (and
     # logged) now, left out of the frontier, and reviewed AGAIN next cadence.
-    entries = act_mod.index(cfg, bundles=bundles)
-    act_mod.register_signals(cfg, entries, date)  # track recurring signals (#149)
-    recs = act_mod.recurrences(cfg, entries)
-    index_md = act_mod.render_index(entries, act_mod.patterns(entries),
-                                    act_mod.load_ledger(cfg), recs)
+    index_md = act_mod.review_index(cfg, date, bundles, windows)
     return (
         "You are the Act leaf — cross-cycle process review. Below is the read-only "
         "index of frozen cycles and recurring signals. With the human, decide which "
@@ -8290,13 +8289,10 @@ def _act_prompt(cfg: Config, date: str, bundles: list[Path] | None = None) -> st
     )
 
 
-def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None) -> None:
+def _stub_act(cfg: Config, date: str, bundles: list[Path] | None = None,
+              windows: list[dict] | None = None) -> None:
     # Same snapshot rule as _act_prompt (#299 review round 13).
-    entries = act_mod.index(cfg, bundles=bundles)
-    act_mod.register_signals(cfg, entries, date)  # track recurring signals (#149)
-    recs = act_mod.recurrences(cfg, entries)
-    text = act_mod.scaffold_entry(entries, act_mod.patterns(entries), date=date, recs=recs)
-    act_mod.append_entry(cfg, text)
+    act_mod.append_entry(cfg, act_mod.review_entry(cfg, date, bundles, windows))
 
 
 # ----------------------------------------------------------------------------
