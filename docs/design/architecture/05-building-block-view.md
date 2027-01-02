@@ -59,10 +59,10 @@ sign-off, and the rule that a gate run records only what the driver captured (#9
 
 **[OPEN]** The module graph is cyclic: twelve lazy imports carry a comment that they avoid an
 import cycle, most of them of `publish`, which imports `leaves` when it loads. Calls also run
-against the layers: `rubric` (Records) resolves its target through `publish` and `worktree`
-(Effects). Steps 2–4 of the migration remove the cycles by giving each layer one direction of
-call; #1224 asks for a check that the upward imports can only shrink, and #1223 for one that
-fails when a module has no row in the table above.
+against the layers: `rubric` (Records) calls `publish` and `worktree` (Effects). Steps 2–4 of the
+migration remove the cycles by giving each layer one direction of call; #1224 asks for a
+check that the upward imports can only shrink, and #1223 for one that fails when a module
+has no row in the table above.
 
 ## 5.2 Build-time components
 
