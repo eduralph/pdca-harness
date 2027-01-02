@@ -33,13 +33,15 @@ beat does (ADR-0026).
   builder's patch, what Do copied in. A write changes the digest of its own file alone. It notes the new digest beside the old one before it writes, so a driver killed in between
   holds nothing.
 - **One reader.** The digests are compared where ADR-0026's record is asked, so every command that
-  respects the one respects the other.
+  respects the one respects the other. They are also compared while another run has a beat open on
+  the bundle, as that run does not answer for what an earlier beat left behind.
 - **No self-heal.** Nothing but a write by the driver changes a digest. The bundle is released by
   putting the file right, or by deleting the digests, which accepts it as it stands.
 - **When they are made.** As the driver first starts a process of ADR-0026 on the bundle, from what
   is there then. Without digests a bundle reads as its files say.
 - **A file that is gone** never holds: its beat is done again. Its digest is then dropped, so an
-  archived file that is put back does.
+  archived file that is put back does. An iterate drops the digests before it moves the files: a
+  driver killed in between leaves the bundle held, which is the safe side.
 - **One release.** Where a human deletes ADR-0026's record to accept the bundle, the digests made
   before that count for nothing, and are made again.
 

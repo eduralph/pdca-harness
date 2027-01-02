@@ -559,7 +559,7 @@ def _archive_iteration(d: Path, n: int, *, include_brief: bool) -> None:
             p = d / tf
             if p.is_file() and _within(p, d):
                 names.append(str(tf))
-    with evidence.archiving(d):
+    with evidence.archiving(d) as moved:
         for name in names:
             src = d / name
             # A directory entry (state.GATE_LOGS_DIR, #370 — the round's gate evidence logs)
@@ -567,3 +567,4 @@ def _archive_iteration(d: Path, n: int, *, include_brief: bool) -> None:
             if src.is_file() or src.is_dir():
                 arch.mkdir(parents=True, exist_ok=True)
                 src.rename(arch / Path(name).name)
+                moved.append(name)

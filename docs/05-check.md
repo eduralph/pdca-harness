@@ -890,6 +890,9 @@ What you do yourself needs no extra step:
 - a changed `brief.md`, commit message, PR body or `publish.json`;
 - a file you take away: the bundle goes back to the beat that makes it.
 
+A driver killed in the moment it archives an attempt for an iterate can leave the bundle held
+with nothing wrong in it. Delete the `.seal` file, as above.
+
 A `patch.diff` you edit by hand does hold the bundle. Delete the `.seal` file if you
 mean it.
 

@@ -197,11 +197,17 @@ def _without_gone(at: Path, entries: dict) -> dict:
 # ----------------------------------------------------------------------------
 def found(at: Path, record: Path) -> unfinished.Held | None:
     """Why the seal beside ``record`` holds the bundle at ``at``, or None: there is no seal, or
-    nothing differs, or a live run has a window open on the bundle, which is that run's business.
-    Changes nothing. Raises ``OSError`` where that cannot be told."""
-    if unfinished._absent(record.with_suffix(SUFFIX)) or unfinished._live(record):
+    nothing differs, or this very run has a window open on the bundle, and compares it as that
+    closes. Another run that has one open answers for no change to these files, which an earlier
+    beat's process can make meanwhile. Changes nothing. Raises ``OSError`` where that cannot be
+    told."""
+    if unfinished._absent(record.with_suffix(SUFFIX)) or str(record) in unfinished._OPEN:
         return None
-    held = _against(at, record)
+    held, until = _against(at, record), time.monotonic() + _PATIENCE
+    # Do copies a patch in before it takes its digest in, and a row's change is put back.
+    while held is not None and unfinished._live(record) and time.monotonic() < until:
+        time.sleep(0.05)
+        held = _against(at, record)
     if held is not None:
         # A write of the driver's own may be half-way: look again once it is done. Where the lock
         # cannot be had, what was seen stands.
@@ -323,9 +329,12 @@ def writing(d: Path, name: str, text: str) -> Iterator[None]:
             yield
         except BaseException as exc:  # noqa: BLE001 — raised again, outside what words the seal's
             failed = exc
-        if sealed is not None and failed is None:
+        if sealed is not None:
+            # Of a write that failed, what stood there, unless the text is there all the same.
+            if failed is None or _mark_at(at, name) == mark:
+                entries = {**entries, name: [mark]}
             with contextlib.suppress(OSError):     # what stands there reads as it says already
-                _save(record, {**seal, "entries": {**entries, name: [mark]}})
+                _save(record, {**seal, "entries": entries})
     if failed is not None:
         raise failed
 
@@ -348,20 +357,25 @@ def accept(d: Path, name: str, sha256: str) -> None:
 
 
 @contextlib.contextmanager
-def archiving(d: Path) -> Iterator[None]:
-    """Around the driver's moving files of bundle ``d`` away, after which the digests of these are
-    dropped: one that is put back later was not put there by the driver. Raises
-    :class:`unfinished.Unsettled` where the seal cannot be kept, as a rule before anything moved."""
+def archiving(d: Path) -> Iterator[list[str]]:
+    """Around the driver's moving files of bundle ``d`` away. It adds the name of each it has moved
+    to the list this gives. Their digests go first: one that is put back, at any time from then on,
+    was not put there by the driver. So a driver killed in between leaves the bundle held, where
+    some are still there. Raises :class:`unfinished.Unsettled`, with nothing moved, where the
+    digests cannot be dropped."""
     failed: BaseException | None = None
+    moved: list[str] = []
     with _sealing(d, "archived files") as sealed:
         if sealed is not None:
-            _save(*sealed[1:])           # shows that it can be written, while nothing has moved
+            _save(sealed[1], {**sealed[2], "entries": {}})
         try:
-            yield
+            yield moved
         except BaseException as exc:  # noqa: BLE001 — raised again, as in `writing`
             failed = exc
         if sealed is not None:
             at, record, seal = sealed
-            _save(record, {**seal, "entries": _without_gone(at, seal["entries"])})
+            left = {n: m for n, m in seal["entries"].items() if n not in moved}
+            if left:
+                _save(record, {**seal, "entries": _without_gone(at, left)})
     if failed is not None:
         raise failed

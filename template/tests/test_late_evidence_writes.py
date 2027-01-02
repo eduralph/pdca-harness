@@ -105,6 +105,41 @@ evidence.accept = late
 sys.exit(cli.main(sys.argv[1:]))
 """
 
+#: `pdca`, but as an iterate archives the patch, a process puts it back at once; and killed then,
+#: or not.
+PUT_BACK_AS_IT_IS_ARCHIVED = """
+import os, signal, sys
+from pathlib import Path
+from pdca_harness import cli
+rename = Path.rename
+
+def late(src, to):
+    text = src.read_bytes() if src.name == "patch.diff" else None
+    done = rename(src, to)
+    if text is not None:
+        src.write_bytes(text)
+        if {killed}:
+            os.kill(os.getpid(), signal.SIGKILL)
+    return done
+
+Path.rename = late
+sys.exit(cli.main(sys.argv[1:]))
+"""
+#: `pdca`, but no gate result can be put in its place.
+NO_GATE_RESULT = """
+import os, sys
+from pdca_harness import cli
+replace = os.replace
+
+def fails(src, to, **kw):
+    if str(to).endswith("check-gates.json"):
+        raise OSError(28, "No space left on device")
+    return replace(src, to, **kw)
+
+os.replace = fails
+sys.exit(cli.main(sys.argv[1:]))
+"""
+
 
 def _signed(d: Path) -> str:
     """Bundle ``d``'s own SUMMARY.md with an accept in §9 and §6 ticked, as a forger would."""
@@ -398,6 +433,35 @@ class TheWaysOut(_Sealed):
         self._pdca("run", "7", code=CHANGED_AFTER_THE_READ_BACK)
         self.assertEqual((d / "patch.diff").read_text(encoding="utf-8"), "planted")
         self._assert_refused(d, "patch.diff")
+
+    def test_nor_can_it_while_it_is_archived(self) -> None:
+        for killed in (False, True):
+            with self.subTest(killed=killed):
+                self._afresh()
+                d = self._sealed()
+                signoff.record(d / SUMMARY, action="iterate-do", by="t", date="2026-01-01")
+                self._pdca("run", "7", code=PUT_BACK_AS_IT_IS_ARCHIVED.format(killed=killed))
+                self._assert_refused(d, "patch.diff")
+
+    def test_a_write_that_failed_leaves_no_digest_of_what_was_not_written(self) -> None:
+        d, seal = self._sealed(), self._seal()
+        was = json.loads(seal.read_bytes())["entries"]
+        self._configure(row=self._script("exit 1"))      # another result than the one there
+        self.assertNotEqual(self._pdca("gates", "7", code=NO_GATE_RESULT).returncode, 0)
+        self.assertEqual(json.loads(seal.read_bytes())["entries"], was)
+        self.assertEqual(self._reads(), state.AWAITING_SIGNOFF)
+        self.assertTrue((d / "check-gates.json").exists())
+
+    def test_a_live_beat_hides_no_change_from_another_command(self) -> None:
+        d = self._sealed()
+        self._configure(row=self._script(waits=True))
+        with self._live("gates", "7"):
+            self.assertEqual(self._reads(), state.AWAITING_SIGNOFF)
+            was = (d / SUMMARY).read_text(encoding="utf-8")
+            _write(d, {SUMMARY: _signed(d)})
+            self._assert_refused(d, SUMMARY, by=("publish",))
+            _write(d, {SUMMARY: was})
+        self.assertEqual(self._reads(), state.AWAITING_SIGNOFF)
 
     def test_no_attempt_is_archived_whose_digests_cannot_be_dropped(self) -> None:
         d = self._sealed()

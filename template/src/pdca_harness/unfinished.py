@@ -674,7 +674,8 @@ def _untold(where: Path, exc: Exception) -> Held:
 def found(d: object) -> Held | None:
     """Why bundle ``d`` is held by its record, or by its seal (:func:`evidence.found`), or None: no
     record, one whose window a live run still has open, no bundle there, or nothing that differs;
-    and for a ``d`` that is no path, so no bundle. No side effect, never raises: any fault in the look itself is held."""
+    and for a ``d`` that is no path, so no bundle. No side effect, never raises: any fault in the
+    look itself is held."""
     from . import evidence   # lazy: it imports this module
     where = Path(RECORD_DIR)
     try:

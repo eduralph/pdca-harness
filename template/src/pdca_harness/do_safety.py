@@ -44,7 +44,7 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 from . import brief
 from . import evidence
@@ -885,13 +885,23 @@ def _undo_copy_in(undo: list[_CopiedIn], copied: list[str], made: list[Path]) ->
     return failed
 
 
+class _Hashing(NamedTuple):
+    """A file to copy into, whose bytes go into ``digest`` too."""
+    out: IO[bytes]
+    digest: hashlib._Hash
+
+    def write(self, raw: bytes) -> int:
+        self.digest.update(raw)
+        return self.out.write(raw)
+
+
 def _new_copy(src: Path, where: Path) -> tuple[Path, str]:
     """A copy of ``src`` under a fresh ``.pdca-copy-in-…`` name in directory ``where``, with
     the mode a new file there gets — ``0o666``, or ``0o777`` when ``src`` is executable,
     less the umask — not ``mkstemp``'s ``0o600``. Neither end follows a symbolic link. With it, the
     sha256 of what was copied (#1289)."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    mode = 0o777 if os.lstat(src).st_mode & stat.S_IXUSR else 0o666
+    mode, digest = 0o777 if os.lstat(src).st_mode & stat.S_IXUSR else 0o666, hashlib.sha256()
     for _ in range(100):
         tmp = where / f"{_COPY_IN_PREFIX}{os.urandom(6).hex()}"
         try:
@@ -904,12 +914,11 @@ def _new_copy(src: Path, where: Path) -> tuple[Path, str]:
     try:
         with os.fdopen(out_fd, "wb") as out, \
                 os.fdopen(os.open(src, os.O_RDONLY | nofollow), "rb") as inp:
-            raw = inp.read()
-            out.write(raw)
+            shutil.copyfileobj(inp, _Hashing(out, digest))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    return tmp, hashlib.sha256(raw).hexdigest()
+    return tmp, digest.hexdigest()
 
 
 class _NotCopied(Exception):
