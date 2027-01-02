@@ -193,12 +193,21 @@ class UsageTest(unittest.TestCase):
         self.assertEqual((row["ok"], row["measured"]), (True, False))
 
     def test_an_interactive_session_is_noted_as_not_measured(self):
-        leaf = LeafConfig(mode="command", family="generic", interactive=True,
-                          argv=[sys.executable, "-c", "pass"])
-        leaves._invoke(leaf, self.d, "task", usage_log=usage.Log(self.d, "publisher"))
+        for does in ("pass", "raise SystemExit(5)"):      # leaving it so is not fatal
+            leaf = LeafConfig(mode="command", family="generic", interactive=True,
+                              argv=[sys.executable, "-c", does])
+            leaves._invoke(leaf, self.d, "task", usage_log=usage.Log(self.d, "publisher"))
+        rows = self.rows()
+        self.assertEqual([(r["leaf"], r["ok"], r["measured"]) for r in rows],
+                         [("publisher", True, False), ("publisher", False, False)])
+        self.assertEqual([r[k] for r in rows for k in usage._FIELDS], [None] * 8)
+
+    def test_a_command_that_could_not_be_started_is_a_failed_attempt(self):
+        leaf = _leaf([])
+        leaf.argv = [str(self.d / "missing")]
+        self.assertIsInstance(self.run_leaf(leaf), FileNotFoundError)
         [row] = self.rows()
-        self.assertEqual((row["leaf"], row["ok"], row["measured"]), ("publisher", True, False))
-        self.assertEqual([row[k] for k in usage._FIELDS], [None] * 4)
+        self.assertEqual((row["ok"], row["measured"]), (False, False))
 
     def test_the_callers_observer_still_sees_every_event(self):
         seen = []

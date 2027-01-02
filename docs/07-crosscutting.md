@@ -730,8 +730,8 @@ figures from the event stream of the vendor's CLI.
   retries of one launch. `ok` says whether the process succeeded, not what the review said.
 - An iterate does not archive the file, so the sum over its lines covers every round.
 - **Not measured is never zero.** `"measured": false` with `null` counts means that no figure
-  is known: the leaf was killed before it reported one, its family has no stream (gemini, no
-  family), or it was an interactive publisher or splitter session. A count that the vendor
+  is known: the leaf was killed before it reported one or could not be started, its family has
+  no stream (gemini, no family), or it was an interactive publisher or splitter session. A count that the vendor
   does not report is `null` too. A sum is then a lower bound.
 - Plan, sign-off and Act sessions have no line: one session can cover several bundles.
 - Recording never fails a leaf. A line that cannot be written is dropped, with a message on

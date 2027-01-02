@@ -960,9 +960,10 @@ def _invoke(
     spawn: a codex Check leaf's shows there that codex puts its policy in force (#981), and that
     of one the harness does not confine puts on record that it is about to run (#982).
 
-    ``usage_log``, when given, gets one row for this spawn, however it ends (#1207,
-    :mod:`usage`); one refused before it gets none. An interactive session's says that it was
-    not measured: it has no stream.
+    ``usage_log``, when given, gets one row for this attempt, however it ends (#1207,
+    :mod:`usage`), as the leaf's error log does: one whose command could not be started is not
+    measured and not ok. One refused before the spawn gets none. An interactive session's says
+    that it was not measured: it has no stream.
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     prompt_prefix = _role_injection(cfg, leaf, profile)[1]
@@ -1006,10 +1007,10 @@ def _invoke(
         seed, spill = _seed_positional(prompt, workdir)
         # argv already ends on the family's end-of-options separator, where it has one
         # (#396, `_spawn_argv`): the seed goes right after it.
-        ended = False
+        ok = False
         try:
             if on_spawn is None:
-                subprocess.run(argv + [seed], cwd=workdir, env=run_env)
+                rc = subprocess.run(argv + [seed], cwd=workdir, env=run_env).returncode
             else:
                 # `subprocess.run`, opened up so `on_spawn` is told once the child exists
                 # (#1052): the same wait, and the same kill if that wait is interrupted.
@@ -1029,12 +1030,12 @@ def _invoke(
                     raise LeafError(rc, argv, produced=True, output=(
                         f"the memory bound's wrapper exited {rc} before it ran the leaf's "
                         "command, so the leaf never started"))
-            ended = True
+            ok = rc == 0   # for its row alone: not fatal, as above
         finally:
             if spill is not None:
                 spill.unlink(missing_ok=True)
             if usage_log is not None:   # no stream, so not measured
-                usage_log.add(usage_mod.Collector(), family=leaf.family, model=model, ok=ended)
+                usage_log.add(usage_mod.Collector(), family=leaf.family, model=model, ok=ok)
         return
     # Headless: feed the prompt on stdin (a trailing positional would be swallowed
     # by a variadic --allowedTools) and tick a heartbeat, since `claude -p` prints
