@@ -71,8 +71,15 @@ class Measures(unittest.TestCase):
                               "x = _isolate\n"}
         self.assertEqual(gates.flow_flow_defined(sources), 0)
         self.assertEqual(gates.flow_flow_defined({"flow.py": "def flow(): ...\n"}), 1)
+        for code in ("async def flow(): ...", "from .machine import flow", "flow = flow_ids",
+                     "from .machine import run as flow"):
+            with self.subTest(code):
+                self.assertEqual(gates.flow_flow_defined({"flow.py": code}), 1)
         self.assertEqual(gates.drive_and_act_lines(sources), 5)
+        self.assertEqual(gates.drive_and_act_lines(
+            {"flow.py": "async def _drive_and_act():\n    pass\n"}), 2)
         self.assertEqual(gates.isolate_calls(sources), 1)
+        self.assertEqual(gates.isolate_calls({"flow.py": "helper._isolate(a)\n"}), 1)
 
     def test_code_that_is_not_where_it_was_is_no_zero(self) -> None:
         values, problems = gates.measure({"flow.py": "def flow(): ...\n"})
@@ -145,7 +152,9 @@ class TheCommand(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         file = Path(tmp.name) / "baseline.json"
         baseline = json.loads(gates.BASELINE.read_text(encoding="utf-8"))
-        baseline["steps"]["3 (#716)"]["measures"]["lines of leaves.py"]["now"] = 1
+        # Whatever the migration has reached: step 3 is open here, and its measure worse.
+        baseline["steps"]["3 (#716)"] = {"met": False, "measures": {
+            "lines of leaves.py": {"now": 1, "at_most": 1}}}
         file.write_text(gates.dump(baseline), encoding="utf-8")
 
         def run(*argv: str) -> tuple[int, str]:

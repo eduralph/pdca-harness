@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import json
+import symtable
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -56,8 +57,9 @@ def _text(sources: Sources, name: str) -> str:
     return sources[name]
 
 
-def _function(tree: ast.Module, name: str) -> ast.FunctionDef | None:
-    return next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name), None)
+def _function(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    return next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and n.name == name), None)
 
 
 def _uses(tree: ast.AST, names: set[str]) -> int:
@@ -100,8 +102,10 @@ def leaves_lines(sources: Sources) -> int:
 
 
 def flow_flow_defined(sources: Sources) -> int:
-    """Step 4. 1 while flow.py defines `flow`, else 0."""
-    return int(_function(ast.parse(_text(sources, "flow.py")), "flow") is not None)
+    """Step 4. 1 while flow.py has a `flow` of its own or takes one from elsewhere, else 0."""
+    table = symtable.symtable(_text(sources, "flow.py"), "flow.py", "exec")
+    return int(any(s.get_name() == "flow" and (s.is_assigned() or s.is_imported())
+                   for s in table.get_symbols()))
 
 
 def drive_and_act_lines(sources: Sources) -> int:
@@ -114,7 +118,8 @@ def drive_and_act_lines(sources: Sources) -> int:
 
 def isolate_calls(sources: Sources) -> int:
     """Step 5. Calls of `_isolate` in flow.py."""
-    return sum(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_isolate"
+    return sum(isinstance(n, ast.Call)
+               and getattr(n.func, "id", getattr(n.func, "attr", None)) == "_isolate"
                for n in ast.walk(ast.parse(_text(sources, "flow.py"))))
 
 
