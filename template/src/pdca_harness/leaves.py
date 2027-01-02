@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import act as act_mod
+from . import architecture
 from . import rubric as rubric_mod
 from . import sizing, split
 from . import assemble
@@ -74,6 +75,7 @@ from . import progress
 from . import sources
 from . import state
 from . import unfinished
+from . import usage as usage_mod
 from . import worktree
 from .config import Config, LeafConfig, check_leaf_concurrency_value, memory_max_value
 # Do's input safety (the bundle hold, copy-in, the bundle audit and planted-file scrub, and
@@ -268,7 +270,8 @@ def _mapped_argv(leaf: LeafConfig, profile: families.FamilyProfile,
     through the family profile. Explicit argv is the escape hatch and always wins:
     a flag already present in ``argv`` is never added twice."""
     extra: list[str] = []
-    if leaf.model and profile.model_flag and profile.model_flag not in argv:
+    # Either spelling pins it (`--model x` or `--model=x`), as `_argv_pinned` reads it.
+    if leaf.model and profile.model_flag and _argv_pinned(argv, profile.model_flag) is None:
         extra += [profile.model_flag, leaf.model]
     if leaf.effort and profile.effort_argv:
         rendered = [a.format(effort=leaf.effort) for a in profile.effort_argv]
@@ -301,7 +304,8 @@ def _spawn_argv_at(cfg: Config | None, leaf: LeafConfig, profile: families.Famil
     argv += _mapped_argv(leaf, profile, argv)
     at = range(len(argv), len(argv) + len(extra_argv or []))
     argv += list(extra_argv or [])
-    if _stream_on(leaf, profile, stream_json):
+    # Not where the leaf's own argv has them: codex refuses a second `--json`.
+    if _stream_on(leaf, profile, stream_json) and not set(profile.stream_argv) <= set(argv):
         argv += list(profile.stream_argv)
     if leaf.interactive and profile.seed_separator:
         # End-of-options separator between the instance's argv and the seed (#396): bare, a
@@ -900,6 +904,7 @@ def _invoke(
     drop_env: collections.abc.Iterable[str] = (),
     on_spawn: collections.abc.Callable[[], None] | None = None,
     preflight: collections.abc.Callable[[Path, dict[str, str] | None], None] | None = None,
+    usage_log: usage_mod.Log | None = None,
 ) -> None:
     """Run the leaf's configured command in ``workdir``, feeding it ``prompt``.
 
@@ -960,6 +965,11 @@ def _invoke(
     and the environment the leaf is about to get (None: this process's). It raises to refuse the
     spawn: a codex Check leaf's shows there that codex puts its policy in force (#981), and that
     of one the harness does not confine puts on record that it is about to run (#982).
+
+    ``usage_log``, when given, gets one row for this attempt, however it ends (#1207,
+    :mod:`usage`), as the leaf's error log does: one whose command could not be started is not
+    measured and not ok. One refused before the spawn gets none. An interactive session's says
+    that it was not measured: it has no stream.
     """
     profile = profile or families.resolve(leaf.family, cfg.families if cfg else None)
     prompt_prefix = _role_injection(cfg, leaf, profile)[1]
@@ -991,6 +1001,11 @@ def _invoke(
                 f"line of {leaf.argv[0]}, looked for on the leaf's PATH)", missing)
     if preflight is not None:
         preflight(workdir, run_env)
+    # The model that runs, by the spawn's own precedence (`_mapped_argv`: an argv pin wins), for
+    # a row whose stream names none. Not `_effective_tier`: that renders the effort template too,
+    # and a malformed one the spawn never renders must not stop the leaf.
+    pinned = _argv_pinned(argv, profile.model_flag) if profile.model_flag else None
+    model = (leaf.model if pinned is None else pinned) or ""
     if leaf.interactive:
         # The seed may be spilled to a file when it would blow the OS single-argument
         # limit (#313). `finally` so a non-zero exit or a raising spawn still cleans up;
@@ -998,9 +1013,10 @@ def _invoke(
         seed, spill = _seed_positional(prompt, workdir)
         # argv already ends on the family's end-of-options separator, where it has one
         # (#396, `_spawn_argv`): the seed goes right after it.
+        ok = False
         try:
             if on_spawn is None:
-                subprocess.run(argv + [seed], cwd=workdir, env=run_env)
+                rc = subprocess.run(argv + [seed], cwd=workdir, env=run_env).returncode
             else:
                 # `subprocess.run`, opened up so `on_spawn` is told once the child exists
                 # (#1052): the same wait, and the same kill if that wait is interrupted.
@@ -1020,9 +1036,12 @@ def _invoke(
                     raise LeafError(rc, argv, produced=True, output=(
                         f"the memory bound's wrapper exited {rc} before it ran the leaf's "
                         "command, so the leaf never started"))
+            ok = rc == 0   # for its row alone: not fatal, as above
         finally:
             if spill is not None:
                 spill.unlink(missing_ok=True)
+            if usage_log is not None:   # no stream, so not measured
+                usage_log.add(usage_mod.Collector(), family=leaf.family, model=model, ok=ok)
         return
     # Headless: feed the prompt on stdin (a trailing positional would be swallowed
     # by a variadic --allowedTools) and tick a heartbeat, since `claude -p` prints
@@ -1038,12 +1057,15 @@ def _invoke(
     # session's numbers attributed to one leaf, worse than no numbers.
     telemetry = (_MemoryTelemetry(memory_log, _leaf_memory_bound(leaf, cfg))
                  if cap and memory_log is not None else None)
-    with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
+    with usage_mod.attempt(usage_log, family=leaf.family, model=model,
+                           on_event=on_event) as attempt, \
+            _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
         rc, output, produced = progress.run_with_heartbeat(
             spawn, cwd=workdir, input_text=prompt, label=label, status=status,
             stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
-            env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=on_event,
-            on_spawn=started, pass_fds=fds)
+            env=run_env, telemetry=telemetry.tick if telemetry else None,
+            on_event=attempt.observe, on_spawn=started, pass_fds=fds)
+        attempt.ok = rc == 0
     if rc != 0:
         if telemetry is not None:
             # The death explained next to the death reported: the post-mortem rides
@@ -1218,6 +1240,7 @@ def _invoke_leaf_resilient(
     attempts: int = 3,
     backoff: float = 4.0,
     harvest: _LeafHarvest | None = None,
+    usage_log: usage_mod.Log | None = None,
     **kw,
 ) -> Exception | None:
     """Run a headless reviewer/advisory leaf with bounded retry + error capture (#138).
@@ -1257,12 +1280,18 @@ def _invoke_leaf_resilient(
     Every attempt also runs under memory telemetry when its spawn is memory-capped:
     the ``*.memory.jsonl`` twin of ``error_log`` (`_memory_log_for`), cleared here
     under the same staleness rule, each attempt's samples separated by its ``spawn``
-    record."""
+    record.
+
+    Every attempt spawned also leaves a row of its token usage (#1207), in ``usage_log`` or else
+    the bundle's own, under the name ``error_log`` gives the leaf (``check-review.error.log`` →
+    ``check-review``). That file is never cleared: the rows of all rounds add up."""
     error_log.unlink(missing_ok=True)  # clear any stale tail from a prior cycle run
     memory_log = _memory_log_for(error_log)
     if memory_log is not None:
         memory_log.unlink(missing_ok=True)
         kw.setdefault("memory_log", memory_log)
+    if usage_log is None:
+        usage_log = usage_mod.Log(error_log.parent, error_log.name.removesuffix(".error.log"))
     records: list[str] = []
     last: Exception | None = None
     # An `on_event` observer that keeps state (`_BashSandboxProbe`) starts each attempt
@@ -1277,7 +1306,9 @@ def _invoke_leaf_resilient(
         if callable(reset):
             reset()
         try:
-            _invoke(leaf, workdir, prompt(attempt) if callable(prompt) else prompt, **kw)
+            usage_log.attempt = attempt
+            _invoke(leaf, workdir, prompt(attempt) if callable(prompt) else prompt,
+                    usage_log=usage_log, **kw)
             # Success — leave no error log behind, as before (#138). Now that a failed
             # attempt flushes its record as it happens (#540), "no error log" has to be
             # RESTORED on the retry that recovers: an unfinished record left beside a
@@ -2040,6 +2071,7 @@ def _plan_prompt(cfg: Config, csv: str | None, d: Path) -> str:
         "every backticked External-dependencies token registered in [[doctor.checks]] "
         "with its detect cmd passing. `/handoff` is your self-check; when the session "
         "ends, the driver reports anything still unmet to the human."
+        + architecture.prompt(cfg)
     )
 
 
@@ -2293,6 +2325,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
             "written, verify it with `/handoff issue_<id>` (ids required, one bundle per "
             "invocation). That is your self-check; when the session ends, the driver "
             "re-checks every listed bundle and reports anything unmet to the human."
+            + architecture.prompt(cfg, each="each brief")
         )
     tracker_csv = csv or cfg.tracker_export_csv
     src = f"the tracker export at '{tracker_csv}'" if tracker_csv \
@@ -2310,6 +2343,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
         "— the driver cannot know mid-session choices, so the passing /handoff runs are "
         "how the session names its work; if none passed, the driver tells the human "
         "when the session ends)."
+        + architecture.prompt(cfg, each="each brief")
     )
 
 
@@ -2698,18 +2732,23 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
                          f"builder was started. Remove it from {json.dumps(str(d))} by hand, "
                          "then re-run.") from exc
     launch = _sizer_hold(d, label)
+    usage_log = usage_mod.Log(d, label.replace(" ", "-"), deferred=True)
     try:
-        _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label)
-    except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat…
-        _after_sizer(d, label, launch, failed=exc)  # …unless it left a finding
-        print(f"leaves: {label} did not run ({exc}) — continuing on the structural "
-              "estimate alone", file=sys.stderr)
-        return None
-    except BaseException:
-        with contextlib.suppress(Exception):  # an interrupt: cleaned up and named, goes on
-            _after_sizer(d, label, launch, stopped=True)
-        raise
-    _after_sizer(d, label, launch)
+        try:
+            _invoke(leaf, d, _sizer_prompt(d, cfg), cfg=cfg, label=label, stream_json=True,
+                    usage_log=usage_log)
+        except Exception as exc:  # noqa: BLE001 — an advisory leaf never aborts the beat…
+            _after_sizer(d, label, launch, failed=exc)  # …unless it left a finding
+            print(f"leaves: {label} did not run ({exc}) — continuing on the structural "
+                  "estimate alone", file=sys.stderr)
+            return None
+        except BaseException:
+            with contextlib.suppress(Exception):  # an interrupt: cleaned up and named, goes on
+                _after_sizer(d, label, launch, stopped=True)
+            raise
+        _after_sizer(d, label, launch)
+    finally:
+        usage_log.flush(launch.window)   # only now that the pass was judged (#1207)
     return _read_sizing(d)
 
 
@@ -3190,6 +3229,7 @@ def _split_prompt(d: Path, cfg: Config) -> str:
         "exactly as the template writes them: a child body is a full draft brief and may "
         "contain arbitrary headings and fenced code, so nothing that could appear inside a "
         "child can mark its edge."
+        + architecture.prompt(cfg, each="each child's brief")
     )
 
 
@@ -3213,7 +3253,8 @@ def do_split(d: Path, cfg: Config) -> int:
     # and --accept would materialise a proposal for an earlier version of the brief.
     (d / split.PROPOSAL).unlink(missing_ok=True)
     if cfg.splitter.mode == "command":
-        _invoke(cfg.splitter, d, _split_prompt(d, cfg), cfg=cfg, label="splitter")
+        _invoke(cfg.splitter, d, _split_prompt(d, cfg), cfg=cfg, label="splitter",
+                stream_json=True, usage_log=usage_mod.Log(d, "splitter"))
     else:
         # Never a silent skip (#466): the operator's only OTHER signal that no model ran
         # is recognising the fixture text by eye, after `--accept` has already had a
@@ -5659,6 +5700,7 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
     # (#1052) — none while a launch the driver never saw end is recorded for the lane.
     lane_wt = worktree._wt_dir(target) if cfg.worktree else None
     held = _held_branch(d, lane_wt)
+    usage_log = run["usage"] = usage_mod.Log(d, "build", deferred=True)
     try:
         _do_build_launch(d, cfg, builder, n, target=target, run=run, owned=owned)
     except BaseException:
@@ -5673,6 +5715,8 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
         # The directories the git record holds open for the checks after the builder (#1129).
         if run.get("links") is not None:
             run["links"].kept.close()
+        # The builder's rows (#1207), only now that what it left in the bundle was judged.
+        usage_log.flush(run.get("window"))
 
 
 def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, target: Path,
@@ -5889,6 +5933,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
                 stream_json=_BUILDER_STREAM,
                 env=env, extra_argv=launch.extra or None, cfg=cfg,
                 profile=launch.profile, on_spawn=started, drop_env=launch.drop_env,
+                usage_log=run["usage"],
             )
         finally:
             # The builder has stopped, however it ended: before the driver runs git again
@@ -6256,6 +6301,14 @@ _REVIEW_PROMPT = (
     "not compile' as a blocking C4 (verification) FAIL — that fabricates an ordering-gate "
     "blocker for a patch that is in fact correct."
 )
+
+
+def _reviewer_prompt(d: Path, cfg: Config) -> str:
+    """The whole prompt of bundle ``d``'s reviewer. The closing instruction goes AFTER the
+    project rubric (#541), so it is the last thing the reviewer reads, rubric or not."""
+    return (_REVIEW_PROMPT + architecture.for_reviewer(d / "brief.md")
+            + rubric_mod.for_reviewer(d, cfg)
+            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"))
 
 
 def _reviewer_target(d: Path, cfg: Config) -> Path | None:
@@ -6672,11 +6725,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             failed_reason="reviewer leaf failed",
             empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
-            # The closing instruction goes AFTER the project rubric (#541), so it is the
-            # last thing the reviewer reads, rubric or not.
-            reviewer, sandbox,
-            _REVIEW_PROMPT + rubric_mod.for_reviewer(d, cfg)
-            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"),
+            reviewer, sandbox, _reviewer_prompt(d, cfg),
             error_log=error_log,
             label=f"Check review {d.name}",
             status=lambda: progress.bundle_activity(sandbox, ("check-review.md",)),
@@ -6864,6 +6913,8 @@ def _stub_review(d: Path, cfg: Config) -> None:
     for elem, label, _kind, _oracle in gates.canonical_elements():
         verdict = "NEEDS-HUMAN" if elem == "V" else "PASS"
         rows.append(f"| {label} | {verdict} | {_STUB_BASIS.get(elem, '')} |")
+    if architecture.for_reviewer(d / "brief.md"):
+        rows.append(f"| {architecture.LABEL} | PASS | stub: not compared |")
     (d / "check-review.md").write_text(
         "# Cross-vendor reviewer (advisory, artifact-only)\n\n"
         f"Reviewer family: {cfg.reviewer.family or 'stub'}. "
@@ -8007,7 +8058,7 @@ def _plan_revision_prompt(cfg: Config, bundles: list[Path]) -> str:
         "either revise brief.md in place to address a finding, or append a short "
         "`Plan-review response:` line under the brief stating why the brief stands. "
         "Keep the parsed `- **Label:** value` field shape. One pass, no new bundles.\n"
-        + per_bundle
+        + per_bundle + architecture.prompt(cfg, each="each brief")
     )
 
 
@@ -8395,6 +8446,7 @@ def run_publish(d: Path, cfg: Config) -> None:
                                                              os.path.abspath(workdir))
                               if os.name != "nt" or git.lower().endswith(".exe")), None)
             copy: Path | None = None
+            usage_log = usage_mod.Log(d, "publisher", deferred=True)
             try:
                 # No push-capable remote either (#932): the target is a no-remote copy of
                 # the checkout, built with the environment the leaf starts with, or
@@ -8428,6 +8480,7 @@ def run_publish(d: Path, cfg: Config) -> None:
                                             "the publisher leaf")
                 _invoke(cfg.publisher, workdir, _publish_prompt(d, cfg, copy),
                         env=merged, cfg=cfg, drop_env=drop, profile=profile,
+                        label=f"Publish {d.name}", stream_json=True, usage_log=usage_log,
                         extra_argv=_grant_argv(granted, profile) + extra)
             finally:
                 # However the session ends, Ctrl-C included: the copy's whole directory,
@@ -8436,6 +8489,7 @@ def run_publish(d: Path, cfg: Config) -> None:
                 # directory is left to the sweep (PUBLISH_COPY_INFIX).
                 if copy is not None:
                     _discard_publisher_copy(copy.parent)
+                usage_log.flush()
         return
     _stub_publish(d, cfg)
 

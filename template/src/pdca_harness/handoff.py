@@ -103,7 +103,7 @@ def _unfilled(value: str) -> bool:
 
 
 def check_planner(d: Path, cfg: Config, *, allow_absent: bool = False,
-                  dependencies: bool = True) -> list[str]:
+                  dependencies: bool = True, architecture: bool = True) -> list[str]:
     """The Plan exit contract: an AUTHORED ``brief.md`` whose declared external
     dependencies are registered AND present (#333/#340 — the same probe the
     pre-dispatch guard runs, so the two verdicts cannot drift apart).
@@ -118,10 +118,13 @@ def check_planner(d: Path, cfg: Config, *, allow_absent: bool = False,
     (:func:`stop_problems` reports that once for the session). ``split._parent_plan`` does,
     because it checks an ARCHIVED brief only for the fields it copies into a split
     parent's new brief, and that brief declares no dependency of its own (#481).
-    ``/handoff`` always checks the whole contract.
+    ``architecture=False``, passed by ``split._parent_plan`` for the same reason, skips the
+    ``Architecture`` field (#1227). ``/handoff`` always checks the whole contract.
     """
+    from . import architecture as _architecture
     from . import brief as _brief  # local: keep this module import-light for the hook
     from . import doctor as _doctor
+    from . import driver as _driver
     bp = d / "brief.md"
     if not bp.exists():
         if allow_absent:
@@ -143,6 +146,10 @@ def check_planner(d: Path, cfg: Config, *, allow_absent: bool = False,
     if dependencies:
         problems += _doctor.unregistered_dependencies(bp, cfg)
         problems += _doctor.failing_dependencies(bp, cfg)
+    # The Architecture field, as the pre-dispatch guard checks it (#1227). A close brief
+    # changes no module, and that guard does not look at one either.
+    if architecture and not _driver._close_class(d, cfg):
+        problems += _architecture.problems(bp, cfg)
     return problems
 
 
