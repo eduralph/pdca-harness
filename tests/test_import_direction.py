@@ -228,6 +228,10 @@ class Rules(unittest.TestCase):
         self.assertEqual(ratchet.lowered(now, allowed), State({("a", "b")}, [{"a", "b"}]))
         self.assertEqual(ratchet.load(ratchet.dump(now)), now)
 
+    def test_two_cycles_that_merge_both_stay_in_a_lowered_baseline(self) -> None:
+        merged, apart = State(set(), [{"a", "b", "c", "d"}]), State(set(), [{"a", "b"}, {"c", "d"}])
+        self.assertEqual(ratchet.lowered(merged, apart), apart)
+
 
 class TheTable(unittest.TestCase):
     HEAD = "| Target layer | Modules today (lines) | Responsibility |\n|---|---|---|\n"
@@ -253,6 +257,15 @@ class TheTable(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(said, problems[0])
         self.assertIn("was not found", ratchet.read_layers("no table", ["state"])[1][0])
+
+    def test_a_table_that_does_not_show_gives_no_layer(self) -> None:
+        table = self.HEAD + "| Records | `state.py` (1) | x |\n"
+        for hidden in (f"<!--\n{table}-->\n", f"```\n{table}```\n", f"````md\n```\n{table}````\n",
+                       f"~~~\n```\n{table}~~~\n"):
+            with self.subTest(hidden):
+                self.assertIn("was not found", ratchet.read_layers(hidden, ["state"])[1][0])
+                self.assertEqual(ratchet.read_layers(hidden + "\n" + table, ["state"]),
+                                 ({"state": "Records"}, []))
 
     def test_a_new_module_without_a_row_fails_by_name(self) -> None:
         sources = {**ratchet.read_sources(), "planted_module": "from . import cli\n"}

@@ -135,12 +135,26 @@ def cycles(imports: Graph) -> list[set[str]]:
 
 # -- the layers ---------------------------------------------------------------------------
 
+def _shown(text: str) -> Iterator[str]:
+    """The lines of a Markdown text that are in no HTML comment and no fenced block."""
+    fence = ""
+    for line in re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).split("\n"):
+        mark = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+        elif mark:
+            fence = mark[1]
+        else:
+            yield line
+
+
 def read_layers(chapter: str, modules: Iterable[str]) -> tuple[dict[str, str], list[str]]:
     """(module -> layer, problems) from §5's component table for each of `modules`."""
     where = f"the component table of {CHAPTER.relative_to(ROOT)} (§5.1)"
     rows: list[list[str]] = []
     inside = False
-    for line in chapter.split("\n"):
+    for line in _shown(chapter):
         cells = [c.strip() for c in re.split(r"(?<!\\)\|", line)[1:]] if line[:1] == "|" else []
         if inside and cells:
             rows.append(cells)
@@ -230,7 +244,7 @@ def shrunk(now: State, allowed: State) -> list[str]:
 
 def lowered(now: State, allowed: State) -> State:
     """The baseline without what is gone, and without anything new."""
-    kept = [cycle & _home(cycle, allowed.cycles) for cycle in now.cycles]
+    kept = [cycle & old for cycle in now.cycles for old in allowed.cycles]
     return State(now.upward & allowed.upward,
                  sorted((c for c in kept if len(c) > 1), key=lambda c: (-len(c), sorted(c))))
 
