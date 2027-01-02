@@ -938,6 +938,7 @@ def _make_sandbox_layout(parent: Path) -> tuple[Path, Path]:
     ``_make_layout`` in test_leaf_sandbox_install.py (tests/ is no package to import from)."""
     sys_bin = parent / "usr-bin"
     sys_bin.mkdir(parents=True)
+    os.chmod(parent, 0o755)  # the trust check reads it too (#1079); umask may be 002
     d = parent / "sandbox-bin"
     d.mkdir()
     os.chmod(d, 0o755)
@@ -948,12 +949,12 @@ def _make_sandbox_layout(parent: Path) -> tuple[Path, Path]:
 
 
 class _FakeSandboxOwner:
-    """``os.stat`` that reports uid 0 as the owner of the sandbox-bin directory and its
-    ``bwrap`` and the truth for everything else, so the real trust check runs. As
+    """``os.stat`` that reports uid 0 as the owner of the sandbox-bin directory, its parent and
+    its ``bwrap`` and the truth for everything else, so the real trust check runs. As
     ``_FakeOwner`` in test_leaf_sandbox_install.py."""
 
     def __init__(self, bin_dir: Path) -> None:
-        self.paths = {bin_dir, bin_dir / "bwrap"}
+        self.paths = {bin_dir.parent, bin_dir, bin_dir / "bwrap"}
         self.real = os.stat
 
     def __call__(self, path, *args, **kwargs):

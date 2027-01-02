@@ -114,12 +114,13 @@ def _patch_path(case: unittest.TestCase, *dirs: Path | str) -> None:
 
 
 class _FakeOwner:
-    """``os.stat`` that reports ``uid[...]`` as the owner of the sandbox-bin directory and its
-    ``bwrap`` and the truth for everything else. The mode stays real: cells chmod the files."""
+    """``os.stat`` that reports ``uid[...]`` as the owner of the sandbox-bin directory, its
+    parent and its ``bwrap``, and the truth for everything else. The mode stays real: cells
+    chmod the files."""
 
     def __init__(self, bin_dir: Path) -> None:
-        self.paths = {bin_dir: "dir", bin_dir / "bwrap": "bwrap"}
-        self.uid = {"dir": 0, "bwrap": 0}
+        self.paths = {bin_dir.parent: "parent", bin_dir: "dir", bin_dir / "bwrap": "bwrap"}
+        self.uid = {"parent": 0, "dir": 0, "bwrap": 0}
         self.real = os.stat
 
     def also(self, bin_dir: Path) -> None:
@@ -973,7 +974,20 @@ class LaunchPath(unittest.TestCase):
             bwrap.unlink()
             bwrap.symlink_to(system)
 
+        parent = self.bin.parent
+        above = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, above, ignore_errors=True)
+        (above / "lib").symlink_to(parent)
+        self.owner.paths.update({above / "lib": "parent", above / "lib" / "sandbox-bin": "dir",
+                                 above / "lib" / "sandbox-bin" / "bwrap": "bwrap"})
+
         cases = {
+            # #1079: who can write the parent can swap the whole directory for another
+            "parent user-owned": owned_by("parent", 1000),
+            "parent group-writable": lambda: os.chmod(parent, 0o775),
+            "parent other-writable": lambda: os.chmod(parent, 0o757),
+            "parent is a symlink": lambda: _setattr_for_test(
+                self, leaves, "SANDBOX_BIN_DIR", above / "lib" / "sandbox-bin"),
             "dir user-owned": owned_by("dir", 1000),
             "dir group-writable": lambda: os.chmod(self.bin, 0o775),
             "dir other-writable": lambda: os.chmod(self.bin, 0o757),
@@ -996,7 +1010,8 @@ class LaunchPath(unittest.TestCase):
         for name, make_untrusted in cases.items():
             with self.subTest(name):
                 _setattr_for_test(self, leaves, "SANDBOX_BIN_DIR", self.bin)
-                self.owner.uid.update(dir=0, bwrap=0)
+                self.owner.uid.update(parent=0, dir=0, bwrap=0)
+                os.chmod(parent, 0o755)
                 for f in self.bin.iterdir():
                     f.unlink()
                 _write_exe(bwrap, _BWRAP_TEXT)
@@ -1261,11 +1276,12 @@ class DoctorNestedUserns(unittest.TestCase):
             "another command beside it": (lambda: _write_exe(bin_dir / "ls", "#!/bin/sh\n"),
                                           sys_bin, system),
             "user-owned": (lambda: owner.uid.update(dir=1000), sys_bin, system),
+            "parent user-owned": (lambda: owner.uid.update(parent=1000), sys_bin, system),
             "no copy, no bwrap": (lambda: shutil.rmtree(bin_dir), no_bwrap, None),
         }
         for name, (make, path_dir, want) in states.items():
             with self.subTest(name):
-                owner.uid.update(dir=0, bwrap=0)
+                owner.uid.update(parent=0, dir=0, bwrap=0)
                 bin_dir.mkdir(exist_ok=True)
                 for f in bin_dir.iterdir():
                     f.unlink()
