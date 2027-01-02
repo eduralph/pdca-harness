@@ -37,6 +37,7 @@ from pdca_harness import signoff, state
 from tests.test_unfinished_commands import _Commands
 from tests.test_unfinished_gate_run import (_plants, _tick, _tree, _write, ACCEPTED, FORGED_PATCH,
                                             GATES_PASS, RECORDS)
+from tests.test_unfinished_do import BUILDS
 
 SUMMARY = "SUMMARY.md"
 #: A process that leaves its parent's group and session, and is nobody's child any more. It says
@@ -79,6 +80,28 @@ def write_text(p, text, **kw):
     os.kill(os.getpid(), signal.SIGKILL)
 
 Path.write_text = write_text
+sys.exit(cli.main(sys.argv[1:]))
+"""
+
+#: `pdca`, killed as it has written a window's record, before it has noted that window's digests.
+DIES_BEFORE_ITS_DIGESTS = """
+import os, signal, sys
+from pdca_harness import cli, evidence
+evidence.begin = lambda *args: os.kill(os.getpid(), signal.SIGKILL)
+sys.exit(cli.main(sys.argv[1:]))
+"""
+#: `pdca`, but once it has read back what a builder made, before it notes the digest of that, a
+#: process the builder left changes it.
+CHANGED_AFTER_THE_READ_BACK = """
+import sys
+from pdca_harness import cli, evidence
+accept = evidence.accept
+
+def late(d, name, *args):
+    (d / name).write_text("planted")
+    accept(d, name, *args)
+
+evidence.accept = late
 sys.exit(cli.main(sys.argv[1:]))
 """
 
@@ -351,6 +374,42 @@ class TheWaysOut(_Sealed):
         self.assertEqual((self._reads(), self._records()), (state.AWAITING_SIGNOFF, []))
         _write(d, {SUMMARY: _signed(d)})
         self._assert_refused(d, SUMMARY)
+
+    def test_so_does_one_whose_successor_died_before_its_digests(self) -> None:
+        """A session's record covers §9 alone, so only the digests see the patch."""
+        d = self._sealed()
+        self._configure(row=self._script(waits=True), signoff=self._script())
+        self._killed("gates", "7")
+        got = self._pdca("flow", "7", "--no-publish", code=DIES_BEFORE_ITS_DIGESTS)
+        self.assertEqual(got.returncode, -signal.SIGKILL, got.stderr)
+        self.assertEqual(self._reads(), state.AWAITING_SIGNOFF)
+        was = (d / "patch.diff").read_text(encoding="utf-8")
+        _write(d, {"patch.diff": FORGED_PATCH})
+        self._assert_refused(d, "patch.diff")
+        _write(d, {"patch.diff": was})
+        self._configure(row=self._script())
+        self.assertEqual(self._pdca("gates", "7").returncode, 0)
+        _write(d, {"patch.diff": FORGED_PATCH})
+        self._assert_refused(d, "patch.diff")
+
+    def test_a_patch_changed_before_its_digest_is_noted_holds_the_bundle(self) -> None:
+        d = self._bundle()
+        self._configure(builder=self._script(BUILDS))
+        self._pdca("run", "7", code=CHANGED_AFTER_THE_READ_BACK)
+        self.assertEqual((d / "patch.diff").read_text(encoding="utf-8"), "planted")
+        self._assert_refused(d, "patch.diff")
+
+    def test_no_attempt_is_archived_whose_digests_cannot_be_dropped(self) -> None:
+        d = self._sealed()
+        signoff.record(d / SUMMARY, action="iterate-do", by="t", date="2026-01-01")
+        before = {p.name for p in d.iterdir()}
+        lock = self._seal().with_suffix(".sealing")
+        lock.unlink()
+        lock.mkdir()
+        got = self._pdca("run", "7")
+        self.assertEqual((got.returncode, {p.name for p in d.iterdir()}), (1, before), got.stderr)
+        self.assertIn("could not be kept", got.stderr)
+        self.assertNotIn("Traceback", got.stderr)
 
     def test_no_command_takes_a_planted_file_in(self) -> None:
         d, seal, _ = self._planted({"patch.diff": FORGED_PATCH})

@@ -989,8 +989,11 @@ def accept(parent: Path, ids: list[str], cfg) -> list[Path]:
         # split exists to abandon.
         from . import driver
         if any((parent / n).exists() for n in driver.DOWNSTREAM_OF_BRIEF):
-            driver._archive_iteration(parent, driver._next_iteration_no(parent),
-                                      include_brief=False)
+            try:
+                driver._archive_iteration(parent, driver._next_iteration_no(parent),
+                                          include_brief=False)
+            except unfinished.Unsettled as exc:  # rolled back below, and told as any refusal
+                raise SplitError(str(exc)) from exc
         # The lineage record next — still BEFORE the breadcrumb and the marker, for the
         # same reason those are ordered as they are: a failure here must not leave the
         # parent terminal with the wrong provenance, or with none. `_merge_parent_lineage`

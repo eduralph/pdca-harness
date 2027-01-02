@@ -29,9 +29,8 @@ beat does (ADR-0026).
 - **Which files.** `patch.diff`, `close-disposition` and `check-gates.json` whole. Of `SUMMARY.md`,
   that the driver put one there, and §9 once it has an outcome.
 - **One writer.** Every write of one of these files goes through one module (`evidence.py`). The
-  digest is of what the driver has in hand, not of what it finds on disk afterwards; a builder's
-  patch is the exception, taken in once Do has judged it. A write changes the digest of its own file
-  alone. It notes the new digest beside the old one before it writes, so a driver killed in between
+  digest is of what the driver has in hand, not of what it finds on disk afterwards; of a
+  builder's patch, what Do copied in. A write changes the digest of its own file alone. It notes the new digest beside the old one before it writes, so a driver killed in between
   holds nothing.
 - **One reader.** The digests are compared where ADR-0026's record is asked, so every command that
   respects the one respects the other.

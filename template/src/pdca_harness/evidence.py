@@ -28,7 +28,8 @@ differs holds the bundle until it is put right, or the operator deletes the seal
 **One release, not two.** While a window is open, or was left open by a driver that died, the
 seal names its record (``window``, the record's token). Should that record then be gone without the
 driver having settled it, the operator deleted it to accept the bundle as it stands, and the seal
-counts for nothing any more. The next window makes a new one.
+counts for nothing any more. The next window makes a new one. Beside the record of another window,
+the seal stands: the driver that replaced a leftover may have died before it noted that here.
 
 The seal lies beside the record of the window, and is as local to one host. Gate rows run as the
 driver's own user, so one that looks for this file can rewrite or remove it. That is not closed
@@ -77,10 +78,11 @@ def _mark_9(text: str) -> list[str]:
 
 
 def _mark_of(name: str, text: str) -> list[str]:
-    """What file ``name`` reads as once it holds ``text``."""
+    """What file ``name`` reads as once ``Path.write_text`` has put ``text`` there, with the line
+    ends of the host."""
     if name == unfinished._SUMMARY:
         return _mark_9(text)
-    return ["file", hashlib.sha256(text.encode("utf-8")).hexdigest()]
+    return ["file", hashlib.sha256(text.replace("\n", os.linesep).encode("utf-8")).hexdigest()]
 
 
 def _mark_at(at: Path, name: str) -> list[str] | None:
@@ -132,7 +134,9 @@ def _in_force(record: Path) -> dict | None:
         if raw is None:
             return None
         seal = _load(raw)
-        if seal["window"] in (None, token := _token(unfinished._read(record))) or token == "?":
+        # Another window's record: one that replaced a leftover, by a driver that has yet to note
+        # it here, or died before it did.
+        if seal["window"] is None or unfinished._read(record) is not None:
             return seal
         if unfinished._read(record.with_suffix(SUFFIX)) == raw:   # not just being settled
             return None
@@ -236,7 +240,7 @@ def begin(at: Path, record: Path, was: bytes | None) -> None:
     with _turn(record, unfinished._PATIENCE):
         raw = unfinished._read(record.with_suffix(SUFFIX))
         seal = None if raw is None else _told(record, raw)
-        if seal is None or seal["window"] not in (None, _token(was)):
+        if seal is None or (seal["window"] is not None and was is None):
             marks = {n: _mark_at(at, n) for n in SEALED}
             seal = {"version": _VERSION, "leads_to": unfinished._leads_to(at),
                     "entries": {n: [mark] for n, mark in marks.items() if mark is not None}}
@@ -332,21 +336,32 @@ def write(d: Path, name: str, text: str) -> None:
         (d / name).write_text(text, encoding="utf-8")
 
 
-def accept(d: Path, name: str) -> None:
-    """Take in file ``name`` of bundle ``d`` as it stands: what a builder made, and the driver has
-    just copied there and judged. Raises :class:`unfinished.Unsettled` where the seal cannot be
-    kept."""
+def accept(d: Path, name: str, sha256: str) -> None:
+    """Take in file ``name`` of bundle ``d``, which a builder made and the driver has just copied
+    there and judged: ``sha256`` is of what it copied, so a change since then is none of it. Raises
+    :class:`unfinished.Unsettled` where the seal cannot be kept."""
     with _sealing(d, name) as sealed:
         if sealed is not None:
             at, record, seal = sealed
             _save(record, {**seal, "entries": {**_without_gone(at, seal["entries"]),
-                                               name: [_mark_at(at, name)]}})
+                                               name: [["file", sha256]]}})
 
 
-def forget_gone(d: Path) -> None:
-    """The driver has moved files of bundle ``d`` away: one that is put back later was not put there
-    by the driver. Where this cannot be noted now, the next window does it (:func:`begin`)."""
-    with contextlib.suppress(unfinished.Unsettled), _sealing(d, "files") as sealed:
+@contextlib.contextmanager
+def archiving(d: Path) -> Iterator[None]:
+    """Around the driver's moving files of bundle ``d`` away, after which the digests of these are
+    dropped: one that is put back later was not put there by the driver. Raises
+    :class:`unfinished.Unsettled` where the seal cannot be kept, as a rule before anything moved."""
+    failed: BaseException | None = None
+    with _sealing(d, "archived files") as sealed:
+        if sealed is not None:
+            _save(*sealed[1:])           # shows that it can be written, while nothing has moved
+        try:
+            yield
+        except BaseException as exc:  # noqa: BLE001 — raised again, as in `writing`
+            failed = exc
         if sealed is not None:
             at, record, seal = sealed
             _save(record, {**seal, "entries": _without_gone(at, seal["entries"])})
+    if failed is not None:
+        raise failed
