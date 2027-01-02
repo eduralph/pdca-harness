@@ -49,7 +49,8 @@ results/issue_selftest/
 .publish-baselines/
 
 # What a bundle held before gate rows, a builder or a sizer ran on it (issues #1294, #1295),
-# one file per bundle, until the driver has compared it ({{ bundle_root }}/.unfinished-beats/).
+# one file per bundle, until the driver has compared it ({{ bundle_root }}/.unfinished-beats/);
+# and the digests of each bundle's evidence (#1289), which stay.
 # Local to one host, never a bundle artifact; keep the pattern in step with
 # `unfinished.RECORD_DIR` (a test asserts it).
 .unfinished-beats/

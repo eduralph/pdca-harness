@@ -2180,12 +2180,18 @@ class TheRecordItself(_Case):
                 self.assertEqual((_tree(d), self._reads(), self._records()),
                                  (before, state.BUILT, []))
 
-    def test_a_live_window_is_no_hold_from_another_shell(self) -> None:
+    def test_the_record_of_a_live_window_is_no_hold_from_another_shell(self) -> None:
+        """Only the digests of the evidence are one, while a forged accept is there (#1289)."""
         d = self._bundle(built=True)
         self._configure(row=self._script(_plants(d, FORGED), waits=True))
         with self._live("gates", "7") as child:
             self._record()
-            self.assertEqual(self._reads(), state.COMPLETE)       # as its files say, as today
+            self.assertEqual(self._reads(), state.HELD)
+            for seal in (self.results / RECORDS).glob("*.seal"):
+                seal.rename(seal.with_suffix(".aside"))
+            self.assertEqual(self._reads(), state.COMPLETE)       # as its files say
+            for aside in (self.results / RECORDS).glob("*.aside"):
+                aside.rename(aside.with_suffix(".seal"))
             self.assertIsNone(child.poll())
         self.assertEqual(child.returncode, 1)
         self.assertEqual((self._reads(), self._records()), (state.BUILT, []), self._stderr())
