@@ -24,6 +24,7 @@ module is listed once, with its line count at `02a45db`.
 | Machine | `driver.py` (535), `flow.py` (5,601) | Advance a bundle one beat (`driver`); run whole batches (`flow`). Two drivers exist for one state machine (`flow.flow` and `flow_ids`). |
 | Effects | `leaves.py` (8,254), `do_safety.py` (1,961), `leaf_confine.py` (1,678), `publisher_confine.py` (554), `checkout_baseline.py` (824), `gates.py` (2,110), `progress.py` (1,355), `worktree.py` (1,595), `publish.py` (1,823), `targets.py` (55), `sources.py` (324), `families.py` (892), `drive_claim.py` (305), `sweep.py` (431), `lane.py` (28), `guard.py` (91) | Invoke model CLIs with heartbeat and memory caps (`leaves`); stage, copy in and put back what a builder touches (`do_safety`); confine the Check leaves (`leaf_confine`) and the publisher (`publisher_confine`); read a target checkout's git configuration and hooks around a publisher session (`checkout_baseline`); run gates and refuse a run that wrote to its bundle; manage worktrees and lane git; resolve a brief's target and open draft PRs; fetch tracker sources; per-bundle claims; which lane a thread drives; the environment that puts the STOP-discipline guard in front of a leaf. |
 | Roles | prompts and stubs inside `leaves.py`; `agents/*.md` in the template | What each leaf is told and what it may see. |
+| Records | `unfinished.py` (1,505 at `ac0a9a0`) | The on-disk record of a beat that could write a bundle and was not judged yet (ADR-0026); `hold` and every command that acts on a bundle ask it. |
 | Policies | `sizing.py` (565), `size_signal.py` (522), `autoiterate.py` (488), `plan_policy.py` (297), `dependency_halt.py` (270), `split.py` (1,340) | Size estimate and signal, auto-iterate eligibility, Plan-exit checks, external-dependency adjudication, splitting. |
 | Orchestration | `waves.py` (657), `integrate.py` (3,371), `integ_tree.py` (57), `merge.py` (1,076), `merged.py` (317), `revert.py` (176), `queue.py` (50), `preflight.py` (55) | Wave levelling; the stack-mode integration line, per-bundle bases, the pre-wave carry and the continued-line refresh; the integration worktree's name and lock; merge mode; merged-prerequisite and revert detection; the order of the sign-off queue; the pre-flight of lane resources. |
 | Act and housekeeping | `act.py` (873), `triage.py` (613), `cleanup.py` (676), `handoff.py` (695), `revalidate.py` (146), `drift.py` (116) | Act index and log; PR-review triage into the ledger; tracker cleanup; interactive-session hand-off and exit contracts. |
@@ -43,6 +44,13 @@ included). An import of `config` is never counted as upward: every layer may rea
 
 `lane.py` and `guard.py` need no move: `lane` imports nothing from the package and `guard` only
 `config`.
+
+`tests/test_import_direction.py` reads the layers from the table at the top of this section, so a
+new module needs a row there. It takes them in this order, lowest first: Records, Roles,
+Effects, Policies, Machine, Orchestration, Act and housekeeping, Entry and config. An import is
+upward when it goes from a module to one in a higher layer. The upward imports and the import
+cycles that exist today are listed in `tests/import_baseline.json`; that list may only shrink
+(#1224).
 
 `leaves.py` grew from 4,706 lines at `d6057eb` to 11,470 at `ff0cedb` (2026-12-11), with the
 builder's staging, the per-family builder sandboxes and the seeded Check-leaf policies. #1059
