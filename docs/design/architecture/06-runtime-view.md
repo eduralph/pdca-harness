@@ -49,8 +49,9 @@ it, and none of the transitions above applies while the hold lasts.
 
 **One Do (`leaves.do_build`).** The builder is never trusted with the bundle.
 
-1. The pre-dispatch guards run: the dependency guard, and with `size_guard` on the sizer,
-   which may leave only `sizing.json` behind (#918).
+1. The pre-dispatch guards run: the dependency guard, with `[plan].architecture` set the check
+   of the brief's `Architecture` field (#1227), and with `size_guard` on the sizer, which may
+   leave only `sizing.json` behind (#918).
 2. Do does not start while a file only Check or sign-off writes is in the bundle. Files that
    survive an iterate on purpose (`commit-msg.txt`, `pr-description.md`, the driver's
    ledgers) do not hold it; the builder still may not change them. It also

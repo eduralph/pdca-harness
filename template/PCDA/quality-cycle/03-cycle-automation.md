@@ -98,7 +98,13 @@ brief or registering a missing row un-holds a bundle on the very next attempt:
   With `size_guard = "warn"`, an oversized brief prints the signal that fired
   and a remedy (`pdca split`) and the beat proceeds regardless.
 
-Both fire **twice**: once with the bundle at PLANNED, before Do dispatches
+A third check exists only when `[plan].architecture` names the target's
+architecture documents (issue #1227), and is **blocking**: the brief's
+`Architecture` field must be there with every part filled, and its `Docs update`
+part must say `none` or name a file. A listed document the target does not have
+is reported and holds nothing.
+
+They fire **twice**: once with the bundle at PLANNED, before Do dispatches
 (the size guard pays for a fresh `[leaves.sizer]` verdict here, since a
 verdict now can still prevent a build), and again with the bundle at BUILT,
 before Check dispatches (the size guard reads the *stored* sizer verdict for

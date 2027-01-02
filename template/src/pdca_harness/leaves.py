@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import act as act_mod
+from . import architecture
 from . import rubric as rubric_mod
 from . import sizing, split
 from . import assemble
@@ -2036,6 +2037,7 @@ def _plan_prompt(cfg: Config, csv: str | None, d: Path) -> str:
         "every backticked External-dependencies token registered in [[doctor.checks]] "
         "with its detect cmd passing. `/handoff` is your self-check; when the session "
         "ends, the driver reports anything still unmet to the human."
+        + architecture.prompt(cfg)
     )
 
 
@@ -2289,6 +2291,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
             "written, verify it with `/handoff issue_<id>` (ids required, one bundle per "
             "invocation). That is your self-check; when the session ends, the driver "
             "re-checks every listed bundle and reports anything unmet to the human."
+            + architecture.prompt(cfg, each="each brief")
         )
     tracker_csv = csv or cfg.tracker_export_csv
     src = f"the tracker export at '{tracker_csv}'" if tracker_csv \
@@ -2306,6 +2309,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
         "— the driver cannot know mid-session choices, so the passing /handoff runs are "
         "how the session names its work; if none passed, the driver tells the human "
         "when the session ends)."
+        + architecture.prompt(cfg, each="each brief")
     )
 
 
@@ -3186,6 +3190,7 @@ def _split_prompt(d: Path, cfg: Config) -> str:
         "exactly as the template writes them: a child body is a full draft brief and may "
         "contain arbitrary headings and fenced code, so nothing that could appear inside a "
         "child can mark its edge."
+        + architecture.prompt(cfg, each="each child's brief")
     )
 
 

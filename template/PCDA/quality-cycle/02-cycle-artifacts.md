@@ -68,6 +68,7 @@ Act — without modification; only the Plan-side artifact differs.
 - **Test requirement.** Where the test ships and that it must fail pre-fix, pass post-fix.
 - **Citations expected.** Do must cite path:line on the target branch for every claim and change.
 - **STOP discipline.** Draft only until Check sign-off. Push and draft-PR-open MAY happen during the cycle (useful for CI feedback); MUST NOT mark ready before sign-off accepts.
+- **Architecture** *(only when `[plan].architecture` names the target's architecture documents)*. The layer or component of each touched module; what the change adds (a module, a dependency across layers); the planned migration step it serves or works against; the architecture documents the same PR must update, by path, or `none` (issue #1227).
 - **Disposition hint, not verdict.** The Plan-time triage guess (POSSIBLY-FIXED → verify first; likely-fix; likely-close). Do/Check may override it with evidence.
 
 ---

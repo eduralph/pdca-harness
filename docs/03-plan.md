@@ -87,6 +87,31 @@ calls the ADRs, proposals and specs "reference foundation, not bundle
 artifacts" — the planner reads them live from the `../wyrd` checkout, so nothing
 is duplicated into `results/`.
 
+### Placing each change in the target's architecture
+
+A `[[plan.source]]` is per issue. To hand the planner the target's architecture
+documents as a **standing** reference, name them once, as paths inside the target
+checkout (issue #1227):
+
+```toml
+[plan]                       # above any [[plan.source]]
+architecture = ["docs/design/architecture/05-building-block-view.md"]
+```
+
+Unset, which is the default, nothing changes. Set, every Plan session and the splitter
+are told to read the documents, and each brief carries one more field:
+
+```markdown
+- **Architecture:**
+  - **Layers:** the layer or component each touched module belongs to
+  - **Adds:** `none`, or each new module and each new dependency across layers
+  - **Migration step:** `none`, or the planned step it serves or works against
+  - **Docs update:** `none`, or the path of each architecture document the PR must update
+```
+
+The driver checks the field before Do ([below](#the-two-guards)). The field is not in
+`templates/brief.md.tpl`: the prompt carries it, and only when the setting is on.
+
 ### A second opinion on the brief — plan-advisory leaves (issue #301)
 
 The reviewer in [step 05](05-check.md) reads the *patch*. A wrong brief is
@@ -442,6 +467,16 @@ the very next attempt, no re-plan required.
   differently on the guard's second firing, at Do's exit — see
   [step 04](04-do.md#the-leaf-and-the-guards-around-it).)
 
+With `[plan].architecture` set there is a third check, also **blocking**: the brief's
+`Architecture` field must be there with all four parts filled. An empty part, one still
+holding its `<…>` placeholder, or a `Docs update` that is neither `none` nor a file path
+holds the bundle; a field quoted in a code fence or an HTML comment does not count.
+Turning the setting on also holds briefs written before it, until the field is added. A
+listed document that is not a file in the target checkout is **reported and holds
+nothing**: the checkout may be on another branch, and with several targets not each one
+has every document. A close brief is not checked, and under `PDCA_LEAVES_MODE=stub`
+(a rehearsal) the setting is off.
+
 #### Where it runs, and why
 
 The check lives inside `driver.advance()` itself, not a hook at the literal end
@@ -472,6 +507,7 @@ is *why* the harness can automate Do and Check at all:
 | **External dependencies** | the [dependency guard](#entry-and-exit-the-guards-around-plan) at Plan exit (blocking, by default) + Check §6 as a backstop, reconciled against registered `[[doctor.checks]]` rows ([step 01](01-render-and-integrate.md)) | A missing build tool or service surfaces mid-cycle instead of preflighted — or worse, Do silently works around it |
 | **Test file** | Do (ship it here), C4 gate (run it) | The C4 red→green proof has nothing to run |
 | **Citations expected** | reviewer + human sign-off (traceability) | An unreviewable "trust me" diff with no `path:line` anchor |
+| **Architecture** (only with [`[plan].architecture`](#placing-each-change-in-the-targets-architecture) set) | the check before Do (blocking), Do (the documents to update) | Each fix is the smallest local change, and the design erodes one reasonable patch at a time |
 | **Prior-art check** | Plan itself and its reviewer; Check's reviewer compares the paths with the patch; sign-off | A duplicate or already-rejected fix reaches Do. Check cannot catch it: it has neither the history nor a `gh` login, so it raises only what this field leaves open |
 | **Disposition hint** | sets expectations for sign-off | — |
 

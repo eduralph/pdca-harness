@@ -469,6 +469,15 @@ issue_url_pattern = ""
 # non-fatal (Plan falls back to the CSV / asking the human). "" / unset → no fetch.
 # notes_cmd = "./engine/scripts/scrape-notes.sh {id}"
 
+# The target's architecture documents (issue #1227), as paths inside the target checkout. Set,
+# the planner reads them and every brief carries an `Architecture` field: the layer of each
+# touched module, what the change adds across layers, the migration step it serves or works
+# against, and the documents the PR must update. A brief that leaves it unfilled is held before
+# Do. A listed document the target does not have is reported and holds nothing. Unset ⇒ no
+# field, no check. Keep [plan] above any [[plan.source]].
+# [plan]
+# architecture = ["docs/architecture/overview.md"]
+
 # Composable Plan-seeding sources (issue #102) — a brief often draws on MORE than the
 # ticket (a linked proposal / ADR / spec, a CSV row). Declare one or more providers as
 # [[plan.source]]; each contributes context into the bundle's `sources/` dir before the
