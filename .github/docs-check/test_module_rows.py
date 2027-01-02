@@ -76,6 +76,12 @@ MUST_FAIL = {
     "component table without its column": (
         repo(chapter(header=HEADER.replace("Modules today (lines)", "Files"))),
         "0 tables with a `Modules today` column"),
+    "component table without its delimiter row": (
+        repo(chapter(header=HEADER.replace("|---|---|---|\n", ""))),
+        "0 tables with a `Modules today` column"),
+    "delimiter row of too few cells": (
+        repo(chapter(header=HEADER.replace("|---|---|---|", "|---|---|"))),
+        "0 tables with a `Modules today` column"),
     "two component tables": (
         repo(chapter(prose=f"\n{HEADER}{ROWS[0]}\n")), "2 tables with a `Modules today` column"),
     "no chapter": (repo(None), f"{CHAPTER}: missing"),
@@ -90,6 +96,8 @@ MUST_PASS = {
         chapter(ROWS + ["| Records | `extra.py` (12 at `abc1234`) | More. |"]), "extra.py"),
     "module in a subpackage": repo(
         chapter(ROWS + ["| Roles | `roles/reviewer.py` (3) | x |"]), "roles/reviewer.py"),
+    "aligned columns, no closing pipe": repo(
+        chapter(header=HEADER.replace("|---|---|---|", "| :--- | --- | ---:"))),
     "a comment before the table": repo("<!-- draft\n| `gone.py` | -->\n" + chapter()),
     "file that is no Python module": repo(chapter(), "data.json"),
 }

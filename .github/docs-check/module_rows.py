@@ -37,6 +37,7 @@ TABLE = "the component table in §5.1 (column `Modules today`)"
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 ENTRY_RE = re.compile(r"(?:^|[,;])\s*`([\w./-]+\.py)`")
 BARE_RE = re.compile(r"`(\w+\.py)`")
+DELIMITER_RE = re.compile(r":?-+:?")
 CELL_RE = re.compile(r"(?<!\\)\|")
 
 
@@ -76,11 +77,16 @@ def visible(text: str) -> list[str]:
 
 
 def cells(line: str) -> list[str]:
-    return [c.strip() for c in CELL_RE.split(line.strip())[1:]]
+    """The cells of a table row that starts with a pipe; the closing pipe is optional."""
+    row = [c.strip() for c in CELL_RE.split(line.strip())[1:]]
+    return row[:-1] if row and not row[-1] else row
 
 
 def component_tables(lines: list[str]) -> list[list[tuple[int, str]]]:
-    """(line, text of the modules column) for the rows of each table that has the column."""
+    """(line, text of the modules column) for the rows of each table that has the column.
+
+    A header without a delimiter row of as many cells below it is no table: it renders as text.
+    """
     tables = []
     rows: list[tuple[int, str]] | None = None
     column = -1
@@ -94,7 +100,8 @@ def component_tables(lines: list[str]) -> list[list[tuple[int, str]]]:
         if not in_table:
             in_table = True
             column = next((i for i, c in enumerate(row) if c.lower().startswith(COLUMN)), -1)
-            if column >= 0:
+            below = cells(lines[n]) if n < len(lines) else []
+            if column >= 0 and len(below) == len(row) and all(map(DELIMITER_RE.fullmatch, below)):
                 rows = []
                 tables.append(rows)
         elif rows is not None and column < len(row):
