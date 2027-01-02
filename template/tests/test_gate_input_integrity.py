@@ -79,7 +79,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from pdca_harness import driver, leaves, state, sweep, worktree
+from pdca_harness import driver, evidence, leaves, state, sweep, worktree
 from pdca_harness.config import Config, LeafConfig
 
 OUT_ENV = "PDCA_DO_OUTPUT"
@@ -242,7 +242,7 @@ class _Lane(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1, f"{raised!r}\n{err}")
         self.assertIsNone(raised, f"{raised!r}\n{err}")
         self.assertEqual(state.state(self.d), state.BUILT, err)
-        (self.d / "patch.diff").write_text(PATCH, encoding="utf-8")
+        evidence.write(self.d, "patch.diff", PATCH)   # as if Do had brought it in (#1289)
         return err
 
     def _gitdir(self, tree: Path | None = None) -> Path:
