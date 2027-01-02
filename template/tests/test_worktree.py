@@ -8,13 +8,19 @@ non-git checkout fall back to in-place → None). The real-git test uses a bare 
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import shutil
 import subprocess as sp
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from pdca_harness import worktree
+from pdca_harness import lane, worktree
 from pdca_harness.config import Config, LeafConfig
 
 
@@ -83,6 +89,120 @@ class WorktreeFallback(unittest.TestCase):
         d2.mkdir(parents=True)
         (d2 / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")  # no target
         self.assertIsNone(worktree.rebuild_for_gate(d2, self.cfg))
+
+
+#: A ``git`` for PATH that stops the FIRST ``worktree add`` where git itself can be caught:
+#: its entry in ``.git/worktrees`` made, the ``commondir`` in it still empty. It goes on once
+#: a second add has run, or after two seconds when none could. Every other call is git's own.
+_HALF_WRITTEN_ADD = """#!/bin/sh
+add=
+for a; do [ "$a" = add ] && add=1; done
+[ -n "$add" ] || exec "$REAL_GIT" "$@"
+if mkdir "$SHIM/first" 2>/dev/null; then
+  half="$PRIMARY/.git/worktrees/half"
+  mkdir -p "$half"; echo "$SHIM/none/.git" > "$half/gitdir"; echo initializing > "$half/locked"
+  : > "$half/commondir"
+  : > "$SHIM/half-written"
+  i=0; while [ $i -lt 20 ] && [ ! -e "$SHIM/second" ]; do sleep 0.1; i=$((i+1)); done
+  rm -rf "$half"
+  exec "$REAL_GIT" "$@"
+fi
+"$REAL_GIT" "$@"; rc=$?
+: > "$SHIM/second"
+exit $rc
+"""
+
+
+@unittest.skipIf(os.name == "nt", "the shim is a shell script")
+class TwoLanesMakeTheirWorktreesAtOnce(unittest.TestCase):
+    """Issue #1218: git reads every worktree's entry while it adds one, and dies on an entry
+    another ``add`` has only half written. Two lanes' adds must not overlap."""
+
+    def setUp(self) -> None:
+        WorktreeRealGit.setUp(self)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(lane.set_current, None)
+
+    _git = lambda self, *a: WorktreeRealGit._git(self, *a)  # noqa: E731
+
+    def test_the_second_lane_waits_for_the_first_ones_entry(self) -> None:
+        shim = self.tmp / "shim"
+        shim.mkdir()
+        (shim / "git").write_text(_HALF_WRITTEN_ADD, encoding="utf-8")
+        (shim / "git").chmod(0o755)
+        d2 = _bundle(self.cfg, "WT2", target="org/repo @ main")
+        got: dict[int, Path | None] = {}
+
+        def do(slot: int, d: Path) -> None:
+            lane.set_current(slot)
+            got[slot] = worktree.ensure(d, self.cfg)
+
+        env = {"PATH": f"{shim}{os.pathsep}{os.environ['PATH']}", "SHIM": str(shim),
+               "REAL_GIT": shutil.which("git"), "PRIMARY": str(self.primary)}
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(err):
+            first = threading.Thread(target=do, args=(0, self.d))
+            second = threading.Thread(target=do, args=(1, d2))
+            first.start()
+            deadline = time.monotonic() + 30
+            while not (shim / "half-written").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            second.start()
+            first.join(60)
+            second.join(60)
+        self.assertTrue((shim / "half-written").exists(), "the first add never ran")
+        for slot in (0, 1):
+            self.assertIsNotNone(got.get(slot), f"lane {slot} got no worktree\n{err.getvalue()}")
+            self.assertEqual((got[slot] / "file.txt").read_text(encoding="utf-8"), "base\n")
+
+    def test_every_change_to_the_list_waits_for_the_lock(self) -> None:
+        for args in (("prune",), ("remove", "--force", str(self.tmp / "no-such")),
+                     ("add", "--detach", str(self.tmp / "made"), "HEAD")):
+            with self.subTest(args=args):
+                done = threading.Event()
+
+                def change() -> None:
+                    worktree._git(self.primary, *worktree._FULL, "worktree", *args)
+                    done.set()
+
+                t = threading.Thread(target=change)
+                with worktree._registry_lock(self.primary):
+                    t.start()
+                    self.assertFalse(done.wait(0.3), "it ran while another held the list")
+                t.join(30)
+                self.assertTrue(done.is_set())
+
+    def test_one_checkout_has_one_lock_however_it_is_named(self) -> None:
+        link = self.tmp / "link"
+        link.symlink_to(self.primary, target_is_directory=True)
+        with worktree._registry_lock(link):
+            pass
+        self.assertEqual([p.name for p in self.tmp.glob("*-registry.lock")],
+                         ["checkout.pdca-wt-registry.lock"])
+
+    def test_no_lock_means_no_add_but_a_removal_still_goes_through_git(self) -> None:
+        gone = self.tmp / "gone"
+        self._git("worktree", "add", "-q", "--detach", str(gone), "HEAD")
+        (self.tmp / "checkout.pdca-wt-registry.lock").mkdir()  # it cannot be opened
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(worktree.ensure(self.d, self.cfg))
+        self.assertIn("-registry.lock", err.getvalue())
+        self.assertFalse((self.tmp / "checkout.pdca-wt").exists())
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                worktree._git(self.primary, "worktree", "remove", "--force", str(gone)), 0)
+        self.assertFalse(gone.exists())
+        self.assertEqual(list((self.primary / ".git" / "worktrees").glob("*")), [])
+
+    def test_a_failed_add_says_what_git_said(self) -> None:
+        wt = self.tmp / "checkout.pdca-wt"
+        wt.mkdir()
+        (wt / "in-the-way").write_text("x", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(worktree.ensure(self.d, self.cfg))
+        self.assertIn("already exists", err.getvalue())
 
 
 class WorktreeRealGit(unittest.TestCase):
