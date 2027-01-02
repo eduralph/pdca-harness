@@ -77,6 +77,11 @@ class TheCheck(Base):
             "the placeholder": architecture.template() + "\n",
             "prose with no parts": "- **Architecture:** it all fits\n",
             "one part still a placeholder": FILLED.replace("serves step 2", "<which step>"),
+            "a placeholder in backticks": FILLED.replace("serves step 2", "`<which step>`"),
+            "a placeholder in bold": FILLED.replace("serves step 2", "**<which step>**"),
+            "docs need an update, a directory named":
+                FILLED.replace(f"`{DOC}`", "`docs/design/`"),
+            "docs need an update, `N/A`": FILLED.replace(f"`{DOC}`", "`N/A`"),
             "one part empty": FILLED.replace(" serves step 2", ""),
             "one part missing": FILLED.replace("  - **Adds:** none\n", ""),
             "docs need an update, no file named":

@@ -36,7 +36,7 @@ _DOCS_UPDATE = "Docs update"
 
 _NONE_RE = re.compile(r"[`*_\s]*none\b", re.IGNORECASE)
 # A file by its extension (two characters or more, so "i.e." names none), or a path in backticks.
-_FILE_RE = re.compile(r"[\w/-]\.[A-Za-z]\w+\b|`[\w.-]*/[\w./-]+`")
+_FILE_RE = re.compile(r"[\w/-]\.[A-Za-z]\w+\b|`(?![nN]/[aA]`)[\w.-]*/[\w./-]*\w`")
 
 
 def _documents(cfg) -> list[str]:
@@ -74,7 +74,8 @@ def _structure(text: str) -> str:
     lines = text.splitlines()
     quoted, left = signoff._blocks(lines)
     shown = "\n".join("" if quoted[i] or i >= left else line for i, line in enumerate(lines))
-    return re.sub(r"<!--.*?-->", "", shown, flags=re.DOTALL)   # one that opens within a line
+    # One that opens within a line. Unclosed there it is plain text, which a reader sees.
+    return re.sub(r"<!--.*?-->", "", shown, flags=re.DOTALL)
 
 
 def value(brief_path: Path) -> str:
@@ -99,7 +100,7 @@ def problems(brief_path: Path, cfg) -> list[str]:
     out = []
     for name, _hint in PARTS:
         said = (brief._block_for(field, name.lower()) or "").strip()
-        if not said or said.startswith("<"):
+        if not said or said.startswith("<") or brief._is_placeholder(said.strip("`*_ ")):
             out.append(f"brief.md field '{LABEL}': its '{name}' part is missing, empty or an "
                        "unfilled placeholder")
         elif (name == _DOCS_UPDATE and not _NONE_RE.match(said)
