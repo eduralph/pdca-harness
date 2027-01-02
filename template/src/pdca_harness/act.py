@@ -578,21 +578,27 @@ def measure_windows(cfg: Config, bundles: list[Path], *, full: bool = False,
     if not cfg.act_measures:
         return []
 
-    def day() -> tuple[str, str]:
+    def day(target: str) -> tuple[str, str]:
         if since:
             return since, "the --since date"
-        last = "" if full else _load_marker_date(cfg)
+        last = "" if full else act_measures.reviewed_before(cfg.process_dir, target)
+        if last is None:
+            last = _load_marker_date(cfg)
         if last:
             return last, "the date of the last review"
         signed = [e.date for e in index(cfg, bundles=bundles) if e.date]
         return min(signed, default=""), "the first sign-off considered"
 
-    return act_measures.measure(
+    windows = act_measures.measure(
         cfg.act_measures, checkout=lambda spec: targets._checkout_path(cfg, spec),
         remote=cfg.base_remote, bundle_root=cfg.bundle_root, day=day,
         last_end=lambda target: ("" if full or since else
                                  act_measures.last_end(cfg.process_dir, target)),
         scope="since" if since else "all" if full else "since the last review")
+    for w in windows if since else []:
+        before = act_measures.reviewed_before(cfg.process_dir, w["target"])
+        w["reviewed_before"] = _load_marker_date(cfg) if before is None else before
+    return windows
 
 
 def record_windows(cfg: Config, date: str, windows: list[dict]) -> None:

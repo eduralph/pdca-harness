@@ -29,7 +29,7 @@ import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date as _date
+from datetime import date as _date, timedelta
 from pathlib import Path
 
 #: Windows already reviewed, oldest first, in ``process/``. The next review starts where the
@@ -79,7 +79,8 @@ def parse(raw: object) -> Measure:
         problem = 'its `worse` must be "higher" or "lower"'
     return Measure(" ".join(name.split()) or "(unnamed measure)",
                    f"{m[1]}@{m[2]}" if m else target or "(no target)",
-                   file, tuple(key), worse, problem)
+                   file, tuple(k if isinstance(k, (str, int)) else str(k) for k in key),
+                   worse, problem)   # a TOML date in `key` must not break the JSON record
 
 
 # ---------------------------------------------------------------------------- reading
@@ -122,7 +123,7 @@ def value_at(repo: Path, commit: str, m: Measure) -> tuple[int | float | None, s
             return None, f"{m.file} has no {' / '.join(map(str, m.key))}"
     if isinstance(v, (list, dict)):
         return len(v), ""
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not -1e300 < v < 1e300:
         return None, f"{' / '.join(map(str, m.key)) or m.file} is not a number"
     return v, ""
 
@@ -142,9 +143,11 @@ def _start_on(repo: Path, end: str, day: str, how: str) -> dict:
     try:   # git reads any text as some date, so only a real one is passed on
         if _date.fromisoformat(day).isoformat() != day:
             raise ValueError(day)
-    except ValueError:
+        eve = _date.fromisoformat(day) - timedelta(days=1)
+    except (ValueError, OverflowError):
         return {"commit": None, "how": "no date to start from"}
-    got = _commits(repo, "rev-list", "-1", "--first-parent", f"--before={day}T00:00:00Z", end)
+    # `--before` includes its own second, so the last one before the day, not its first
+    got = _commits(repo, "rev-list", "-1", "--first-parent", f"--before={eve}T23:59:59Z", end)
     if not got:
         return {"commit": None, "how": f"no commit on the branch before {day} ({how})"}
     return {"commit": got[0], "how": f"the branch before {day}, {how}"}
@@ -154,8 +157,8 @@ def _end(repo: Path, remote: str, branch: str) -> dict:
     """The target branch as it is now. A fetch that fails leaves the last fetched commit, and
     the record says so: the next window starts there, so nothing is skipped."""
     ref = f"refs/remotes/{remote}/{branch}"
-    fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", remote,
-                   f"+refs/heads/{branch}:{ref}")[0] == 0
+    fetched = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+                   "--no-write-fetch-head", remote, f"+refs/heads/{branch}:{ref}")[0] == 0
     commit = _commit(repo, ref)
     if not commit:
         return {"commit": None, "how": f"{remote}/{branch} cannot be read"}
@@ -164,10 +167,10 @@ def _end(repo: Path, remote: str, branch: str) -> dict:
 
 
 def measure(rows: list, *, checkout: Callable[[str], Path], remote: str, bundle_root: Path,
-            last_end: Callable[[str], str], day: Callable[[], tuple[str, str]],
+            last_end: Callable[[str], str], day: Callable[[str], tuple[str, str]],
             scope: str) -> list[dict]:
     """One window per target the ``rows`` name, in their order. ``last_end(target)`` is the
-    commit the last review ended at, or ""; ``day()`` the date to start from without one, and
+    commit the last review ended at, or ""; ``day(target)`` the date to start from without one, and
     what that date is. Never raises for what it cannot read."""
     groups: dict[str, list[Measure]] = {}
     for m in map(parse, rows):
@@ -184,7 +187,7 @@ def measure(rows: list, *, checkout: Callable[[str], Path], remote: str, bundle_
             if end["commit"]:
                 last = last_end(target)
                 start = (_start_at(repo, end["commit"], last) if last else
-                         _start_on(repo, end["commit"], *day()))
+                         _start_on(repo, end["commit"], *day(target)))
         out.append({"target": target, "scope": scope, "start": start, "end": end,
                     "measures": [_judge(m, repo, start, end, bundle_root) for m in measures]})
     return out
@@ -317,6 +320,16 @@ def last_end(process_dir: Path, target: str) -> str:
                 and isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40,64}", commit):
             return commit
     return ""
+
+
+def reviewed_before(process_dir: Path, target: str) -> str | None:
+    """With only ``--since`` reviews of ``target`` recorded: the date of the review before the
+    first of them ("" when there was none). Act's own date of the last review is by then that
+    of a ``--since`` review, which must not move the window. None when none is recorded."""
+    for w in load(process_dir) or []:
+        if w.get("target") == target and w.get("scope") == "since":
+            return str(w.get("reviewed_before") or "")
+    return None
 
 
 def record(process_dir: Path, date: str, windows: list[dict]) -> str:

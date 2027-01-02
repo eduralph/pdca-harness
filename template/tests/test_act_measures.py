@@ -7,6 +7,7 @@ for the commits a test gives it. Each test reads what a review prints, appends o
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -70,8 +71,9 @@ class Measures(unittest.TestCase):
 
     # -- the target repository
     def git(self, *args: str, repo: Path | None = None, date: str = "") -> str:
-        env = {**os.environ, **({"GIT_COMMITTER_DATE": f"{date}T12:00:00Z",
-                                 "GIT_AUTHOR_DATE": f"{date}T12:00:00Z"} if date else {})}
+        at = date if "T" in date else f"{date}T12:00:00Z"
+        env = {**os.environ, **({"GIT_COMMITTER_DATE": at, "GIT_AUTHOR_DATE": at}
+                                if date else {})}
         return subprocess.run(["git", "-C", str(repo or self.work), *args], check=True, env=env,
                               capture_output=True, text=True).stdout.strip()
 
@@ -231,6 +233,33 @@ class Measures(unittest.TestCase):
         self.review("2026-07-15")                                # issue_6 is still to be judged
         self.assertEqual(self.recorded()[2]["start"]["commit"], first_end)
 
+    def test_since_reviews_before_any_other_do_not_move_the_first_window(self):
+        for reviewed in ("2026-07-03", ""):
+            with self.subTest(reviewed=reviewed):
+                shutil.rmtree(self.cfg.root, ignore_errors=True)
+                if reviewed:
+                    self.freeze("1", "2026-07-02")
+                    act.mark_reviewed(self.cfg, date=reviewed)
+                self.freeze("5", "2026-07-05")
+                self.freeze("6", "2026-07-12")
+                self.review("2026-07-13", "--since", "2026-07-10")
+                self.freeze("7", "2026-07-16")
+                self.review("2026-07-17", "--since", "2026-07-15")
+                self.review("2026-07-20")                        # issue_5 is still unreviewed
+                self.assertEqual(self.recorded()[2]["start"]["how"],
+                                 "the branch before 2026-07-03, the date of the last review"
+                                 if reviewed else
+                                 "the branch before 2026-07-05, the first sign-off considered")
+
+    def test_a_commit_at_midnight_belongs_to_the_day_it_opens(self):
+        for when, sha in (("2026-07-04T23:59:59Z", "eve"), ("2026-07-05T00:00:00Z", "day")):
+            self.git("commit", "-q", "--allow-empty", "-m", sha, date=when)
+        self.git("push", "-q", "origin", "main")
+        self.freeze("5", "2026-07-05")
+        self.review("2026-07-10", "--since", "2026-07-05")
+        self.assertEqual(self.recorded()[0]["start"]["commit"],
+                         self.git("rev-parse", "HEAD^"))
+
     def test_a_since_text_that_is_no_date_is_not_measured(self):
         self.merge_pr(5, "2026-07-05", bundle="5", lines=130)
         self.assertIn("from not measured (no date to start from)",
@@ -260,6 +289,7 @@ class Measures(unittest.TestCase):
         f.write_text("my own edit", encoding="utf-8")
         (self.primary / "untracked").write_text("x", encoding="utf-8")
         self.git("checkout", "-q", "-b", "mine", repo=self.primary)
+        self.git("fetch", "-q", "origin", repo=self.primary)     # the human's own FETCH_HEAD
         hook = self.tmp / "hooked"
         fsmonitor = self.tmp / "fsmonitor"
         fsmonitor.write_text(f"#!/bin/sh\ntouch {hook}\n", encoding="utf-8")
@@ -270,7 +300,8 @@ class Measures(unittest.TestCase):
             return (self.git("-c", "core.fsmonitor=", "status", "--porcelain", repo=self.primary),
                     self.git("for-each-ref", "refs/heads", repo=self.primary),
                     self.git("symbolic-ref", "HEAD", repo=self.primary),
-                    self.git("worktree", "list", repo=self.primary), f.read_text())
+                    self.git("worktree", "list", repo=self.primary), f.read_text(),
+                    (self.primary / ".git" / "FETCH_HEAD").read_text())
 
         before = seen()
         self.merge_pr(5, "2026-07-05", bundle="5", lines=130)
@@ -286,6 +317,7 @@ class Measures(unittest.TestCase):
             {**EDGES, "name": "no position", "key": ["upward", 4]},
             {**EDGES, "name": "text", "key": ["upward", 0]},
             {**EDGES, "name": "no direction", "worse": "up"},
+            {**EDGES, "name": "a date as key", "key": datetime.date(2026, 7, 1)},
             {**EDGES, "name": "no target", "target": "org/repo"},
             {**EDGES, "name": "outside", "file": "../secret.json"},
             {**EDGES, "name": "no checkout", "target": "org/other@main"},
@@ -293,7 +325,7 @@ class Measures(unittest.TestCase):
             "not a table"]
         text = self.review("2026-07-10")
         rows = [m for w in self.recorded() for m in w["measures"]]
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 11)
         for m in rows:
             with self.subTest(m["name"]):
                 self.assertEqual((m["start"], m["end"], m["verdict"]),
@@ -313,7 +345,7 @@ class Measures(unittest.TestCase):
     def test_values_and_directions(self):
         m = act_measures.parse({**EDGES, "key": []})
         for text, want in (("41", 41), ("2.5", 2.5), ("[1, 2, 3]", 3), ("{}", 0),
-                           ("true", None), ("NaN", None), ("1e999", None), ('"7"', None),
+                           ("true", None), ("NaN", None), ("1e999", None), ("9" * 400, None), ('"7"', None),
                            ("null", None), ("nope", None), ("[" * 200_000, None)):
             with self.subTest(text[:9]):
                 self.assertEqual(act_measures.value_at(
