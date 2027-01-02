@@ -90,6 +90,10 @@ def _brief(cfg: Config, iid: str, *, difficulty: str | None = None,
 class PlanAdvisory(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
+        # A claude plan leaf is refused while either is set (#1069); "" reads as unset.
+        env = mock.patch.dict(os.environ, {"NODE_OPTIONS": "", "CLAUDE_CODE_RESTRICTED": ""})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
