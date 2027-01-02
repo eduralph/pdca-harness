@@ -24,6 +24,7 @@ module is listed once, with its line count at `02a45db`.
 | Machine | `driver.py` (535), `flow.py` (5,601) | Advance a bundle one beat (`driver`); run whole batches (`flow`). Two drivers exist for one state machine (`flow.flow` and `flow_ids`). |
 | Effects | `leaves.py` (8,254), `do_safety.py` (1,961), `leaf_confine.py` (1,678), `publisher_confine.py` (554), `checkout_baseline.py` (824), `gates.py` (2,110), `progress.py` (1,355), `worktree.py` (1,595), `publish.py` (1,823), `targets.py` (55), `sources.py` (324), `families.py` (892), `drive_claim.py` (305), `sweep.py` (431) | Invoke model CLIs with heartbeat and memory caps (`leaves`); stage, copy in and put back what a builder touches (`do_safety`); confine the Check leaves (`leaf_confine`) and the publisher (`publisher_confine`); read a target checkout's git configuration and hooks around a publisher session (`checkout_baseline`); run gates and refuse a run that wrote to its bundle; manage worktrees and lane git; resolve a brief's target and open draft PRs; fetch tracker sources; per-bundle claims. |
 | Roles | prompts and stubs inside `leaves.py`; `agents/*.md` in the template | What each leaf is told and what it may see. |
+| Records | `unfinished.py` (1,505 at `ac0a9a0`) | The on-disk record of a beat that could write a bundle and was not judged yet (ADR-0026); `hold` and every command that acts on a bundle ask it. |
 | Policies | `sizing.py` (565), `size_signal.py` (522), `autoiterate.py` (488), `plan_policy.py` (297), `dependency_halt.py` (270), `split.py` (1,340) | Size estimate and signal, auto-iterate eligibility, Plan-exit checks, external-dependency adjudication, splitting. |
 | Orchestration | `waves.py` (657), `integrate.py` (3,371), `integ_tree.py` (57), `merge.py` (1,076), `merged.py` (317), `revert.py` (176), `hold.py` (720), `lane.py` (28), `queue.py` (50), `preflight.py` (55) | Wave levelling; the stack-mode integration line, per-bundle bases, the pre-wave carry and the continued-line refresh; the integration worktree's name and lock; merge mode; merged-prerequisite and revert detection; which bundles a run holds; lanes. |
 | Act and housekeeping | `act.py` (873), `triage.py` (613), `cleanup.py` (676), `handoff.py` (695), `revalidate.py` (146), `drift.py` (116) | Act index and log; PR-review triage into the ledger; tracker cleanup; interactive-session hand-off and exit contracts. |
@@ -46,8 +47,8 @@ sign-off, and the rule that a gate run records only what the driver captured (#9
 import cycle, most of them of `publish`, which imports `leaves` when it loads. Calls also run
 against the layers: `state.state` asks `hold` before it reads a file. Steps 2–4 of the
 migration remove the cycles by giving each layer one direction of call; #1224 asks for a
-check that the upward imports can only shrink, and #1223 for one that fails when a module
-has no row in the table above.
+check that the upward imports can only shrink, and `docs-check` fails when a module has
+no row in the table above (`.github/docs-check/module_rows.py`).
 
 ## 5.2 Build-time components
 
