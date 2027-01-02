@@ -250,6 +250,19 @@ class UsageTest(unittest.TestCase):
         torn, row = (self.d / usage.USAGE_LOG).read_text().splitlines()
         self.assertEqual((len(torn), json.loads(row)["measured"]), (20, True))
 
+    def test_stream_flags_the_argv_has_already_are_not_added_again(self):
+        # Codex refuses a second `--json`, and a sizer or publisher may have had one before.
+        for family, own, want in (
+                ("codex", ["codex", "exec", "--json"], []),
+                ("codex", ["codex", "exec"], ["--json"]),
+                ("claude", ["claude", "-p", "--output-format", "json"],
+                 ["--output-format", "stream-json", "--verbose"])):
+            with self.subTest(own=own):
+                leaf = LeafConfig(mode="command", family=family, interactive=False, argv=own)
+                self.assertEqual(
+                    leaves._spawn_argv(None, leaf, leaves.families.resolve(family),
+                                       stream_json=True), own + want)
+
     def test_an_iterate_keeps_it_and_it_is_no_evidence_of_a_cycle(self):
         self.assertEqual(state.evidence_owners(usage.USAGE_LOG), {state.OWNER_DRIVER})
         (self.d / usage.USAGE_LOG).write_text("{}\n")

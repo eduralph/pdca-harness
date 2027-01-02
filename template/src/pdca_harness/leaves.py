@@ -302,7 +302,8 @@ def _spawn_argv_at(cfg: Config | None, leaf: LeafConfig, profile: families.Famil
     argv += _mapped_argv(leaf, profile, argv)
     at = range(len(argv), len(argv) + len(extra_argv or []))
     argv += list(extra_argv or [])
-    if _stream_on(leaf, profile, stream_json):
+    # Not where the leaf's own argv has them: codex refuses a second `--json`.
+    if _stream_on(leaf, profile, stream_json) and not set(profile.stream_argv) <= set(argv):
         argv += list(profile.stream_argv)
     if leaf.interactive and profile.seed_separator:
         # End-of-options separator between the instance's argv and the seed (#396): bare, a
