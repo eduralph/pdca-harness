@@ -158,7 +158,10 @@ def _append(path: Path, text: str) -> None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise OSError(f"{path.name} is not a regular file of its own")
-        fh.write(text.encode("utf-8"))
+        raw = text.encode("utf-8")
+        if fh.write(raw) != len(raw):  # a full disk, say
+            fh.write(b"\n")            # so that the next row has a line of its own
+            raise OSError(f"only part of it could be written to {path.name}")
 
 
 class _Attempt:

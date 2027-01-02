@@ -237,6 +237,19 @@ class UsageTest(unittest.TestCase):
                 log.rmdir() if log.is_dir() else log.unlink()
         self.assertEqual((self.d / "elsewhere").read_text(), "")
 
+    def test_a_row_written_in_part_is_told_and_spoils_no_other(self):
+        class Full(io.FileIO):                  # a disk with room for 20 bytes at a time
+            def write(self, raw):
+                return super().write(raw[:20])
+        said = io.StringIO()
+        with mock.patch.object(usage, "open", lambda fd, mode, buffering: Full(fd, mode),
+                               create=True), contextlib.redirect_stderr(said):
+            self.assertIsNone(self.run_leaf(_leaf([CLAUDE_RESULT])))
+        self.assertIn("only part of it", said.getvalue())
+        self.run_leaf(_leaf([CLAUDE_RESULT]))
+        torn, row = (self.d / usage.USAGE_LOG).read_text().splitlines()
+        self.assertEqual((len(torn), json.loads(row)["measured"]), (20, True))
+
     def test_an_iterate_keeps_it_and_it_is_no_evidence_of_a_cycle(self):
         self.assertEqual(state.evidence_owners(usage.USAGE_LOG), {state.OWNER_DRIVER})
         (self.d / usage.USAGE_LOG).write_text("{}\n")
