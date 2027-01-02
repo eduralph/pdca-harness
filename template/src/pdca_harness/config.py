@@ -67,9 +67,11 @@ def plan_architecture_value(raw) -> list[str]:
 
     Refused rather than read as unset, as ``wave_mode`` is: a setting that is there but not
     understood would switch the Plan-exit check off without a word."""
-    if not isinstance(raw, list) or not all(isinstance(p, str) and p.strip() for p in raw):
-        raise ValueError(f"[plan].architecture {raw!r} is not a list of document paths, e.g. "
-                         '["docs/architecture.md"]')
+    if not isinstance(raw, list) or not all(
+            isinstance(p, str) and p.strip() and not Path(p.strip()).is_absolute()
+            and ".." not in Path(p.strip()).parts for p in raw):
+        raise ValueError(f"[plan].architecture {raw!r} is not a list of document paths inside "
+                         'the target checkout, e.g. ["docs/architecture.md"]')
     return [p.strip() for p in raw]
 
 

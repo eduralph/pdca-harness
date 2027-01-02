@@ -18,7 +18,7 @@ planner is told to name a document it could not read in the field.
 from __future__ import annotations
 
 import re
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import brief, rubric, signoff
 
@@ -35,7 +35,8 @@ PARTS = (
 _DOCS_UPDATE = "Docs update"
 
 _NONE_RE = re.compile(r"[`*_\s]*none\b", re.IGNORECASE)
-_DOC_SUFFIXES = frozenset({".md", ".rst", ".adoc", ".txt", ".html"})
+# A file by its extension (two characters or more, so "i.e." names none), or a path in backticks.
+_FILE_RE = re.compile(r"[\w/-]\.[A-Za-z]\w+\b|`[\w.-]*/[\w./-]+`")
 
 
 def _documents(cfg) -> list[str]:
@@ -72,7 +73,8 @@ def _structure(text: str) -> str:
     Markdown reads it."""
     lines = text.splitlines()
     quoted, left = signoff._blocks(lines)
-    return "\n".join("" if quoted[i] or i >= left else line for i, line in enumerate(lines))
+    shown = "\n".join("" if quoted[i] or i >= left else line for i, line in enumerate(lines))
+    return re.sub(r"<!--.*?-->", "", shown, flags=re.DOTALL)   # one that opens within a line
 
 
 def value(brief_path: Path) -> str:
@@ -82,9 +84,8 @@ def value(brief_path: Path) -> str:
 
 
 def _names_document(said: str, documents: list[str]) -> bool:
-    suffixes = _DOC_SUFFIXES | {PurePosixPath(p).suffix.lower() for p in documents} - {""}
-    return any(token in documents or PurePosixPath(token).suffix.lower() in suffixes
-               for token in (t.rstrip(".") for t in re.findall(r"[\w./-]+", said)))
+    return bool(_FILE_RE.search(said)) or any(
+        token.rstrip(".") in documents for token in re.findall(r"[\w./-]+", said))
 
 
 def problems(brief_path: Path, cfg) -> list[str]:

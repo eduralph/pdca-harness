@@ -100,7 +100,7 @@ ones, and both placed after every bare `[driver]` key:
 
 | Key | Default | What it does |
 |---|---|---|
-| `architecture` | `[]` | The target's architecture documents, a list of paths inside the **target** checkout. Set, the planner reads them and every brief carries an `Architecture` field, without which the bundle is held before Do. A listed document the target does not have is reported and holds nothing; a value that is not a list of paths is refused (exit 2) ([03](03-plan.md#placing-each-change-in-the-targets-architecture)). |
+| `architecture` | `[]` | The target's architecture documents, a list of paths inside the **target** checkout. Set, the planner reads them and every brief carries an `Architecture` field, without which the bundle is held before Do. A listed document the target does not have is reported and holds nothing; a value that is not a list of paths inside the checkout is refused (exit 2) ([03](03-plan.md#placing-each-change-in-the-targets-architecture)). |
 
 ## `[[plan.source]]`
 

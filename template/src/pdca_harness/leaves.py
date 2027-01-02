@@ -7989,7 +7989,7 @@ def _plan_revision_prompt(cfg: Config, bundles: list[Path]) -> str:
         "either revise brief.md in place to address a finding, or append a short "
         "`Plan-review response:` line under the brief stating why the brief stands. "
         "Keep the parsed `- **Label:** value` field shape. One pass, no new bundles.\n"
-        + per_bundle
+        + per_bundle + architecture.prompt(cfg, each="each brief")
     )
 
 

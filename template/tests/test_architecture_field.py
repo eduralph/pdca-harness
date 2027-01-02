@@ -84,6 +84,9 @@ class TheCheck(Base):
             "only in a fence": f"```\n{FILLED}```\n",
             "only in a tilde fence holding backticks": f"~~~\n```\n{FILLED}~~~\n",
             "only in an HTML comment": f"<!--\n{FILLED}-->\n",
+            "a file named only in an inline comment":
+                FILLED.replace(f"`{DOC}`", "yes <!-- see plan.md -->"),
+            "in a comment that opens within a line": f"Example: <!--\n{FILLED}-->\n",
             "in a fence never closed": f"```\n{FILLED}",
         }
         for name, field in cases.items():
@@ -99,7 +102,8 @@ class TheCheck(Base):
 
     def test_docs_update_may_be_none_or_any_document(self) -> None:
         for said in ("none", "`none` — nothing it describes changes", "**None**",
-                     "adds docs/adr/0009-store.md.", "ARCHITECTURE.rst"):
+                     "adds docs/adr/0009-store.md.", "ARCHITECTURE.rst",
+                     "docs/new.mdx", "`docs/ARCHITECTURE`"):
             with self.subTest(said):
                 self.brief(FILLED.replace(f"`{DOC}`", said))
                 self.assertEqual(self.codes(), [])
@@ -121,7 +125,7 @@ class TheCheck(Base):
 class ConfiguredDocuments(Base):
     def test_a_missing_document_is_reported_and_does_not_hold(self) -> None:
         self.brief(FILLED)
-        for path in ("docs/gone.md", "../elsewhere.md", "/etc/hostname", "docs"):
+        for path in ("docs/gone.md", "docs"):
             with self.subTest(path):
                 reasons = plan_policy.evaluate(self.d, self.config([DOC, path]))
                 self.assertEqual([r.code for r in reasons], ["architecture-document"])
@@ -149,6 +153,7 @@ class Unset(Base):
             "plan": lambda c: leaves._plan_prompt(c, None, self.d),
             "batch": lambda c: leaves._plan_batch_prompt(c, None),
             "batch by id": lambda c: leaves._plan_batch_prompt(c, None, ["7"]),
+            "revision": lambda c: leaves._plan_revision_prompt(c, [self.d]),
             "split": lambda c: leaves._split_prompt(self.d, c),
         }.items():
             with self.subTest(name):
@@ -176,7 +181,8 @@ class TheSetting(unittest.TestCase):
         self.assertEqual(self.load("").plan_architecture, [])
 
     def test_a_value_that_is_no_list_of_paths_is_refused(self) -> None:
-        for raw in (f'"{DOC}"', "true", "[1]", '[""]', "{ a = 1 }"):
+        for raw in (f'"{DOC}"', "true", "[1]", '[""]', "{ a = 1 }",
+                    '["/abs/x.md"]', '["../x.md"]'):
             with self.subTest(raw), self.assertRaisesRegex(ValueError, "architecture"):
                 self.load(f"[plan]\narchitecture = {raw}\n")
 
