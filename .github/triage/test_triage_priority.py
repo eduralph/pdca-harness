@@ -626,6 +626,25 @@ class PlanHandoff(unittest.TestCase):
         tp.apply_plan("o/r", p)
         self.assertIn("comment", [c[1] for c in self.calls])
 
+    def test_a_roadmap_label_changed_since_classification_skips_the_plan(self) -> None:
+        # The plan's priority was computed from the old labels (ADR-0027).
+        labelled, bare = issue(labels={"roadmap"}), issue()
+        for then, now in ((bare, labelled), (labelled, bare)):
+            with self.subTest(then=then.labels, now=now.labels):
+                tp.fetch_issue = lambda repo, n, now=now: now
+                tp.apply_plan("o/r", plan(i=then))
+                self.assertEqual(self.calls, [])
+
+    def test_an_unchanged_roadmap_label_is_applied(self) -> None:
+        tp.fetch_issue = lambda repo, n: issue(labels={"roadmap"})
+        tp.apply_plan("o/r", tp.check_plan(asdict(plan(i=issue(labels={"roadmap"}))), CONFIG))
+        self.assertIn("comment", [c[1] for c in self.calls])
+
+    def test_the_floor_labels_are_checked(self) -> None:
+        for bad in ("roadmap", ["bug"], [1], [["roadmap"]], None):
+            with self.subTest(bad=bad), self.assertRaises(tp.InvalidPlan):
+                tp.check_plan({**asdict(plan()), "floor_labels": bad}, CONFIG)
+
     def test_the_count_round_trips_and_is_checked(self) -> None:
         from dataclasses import asdict
         p = plan()

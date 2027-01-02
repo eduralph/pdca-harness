@@ -17,11 +17,11 @@ scopes the token's permissions per job (ADR-0017 sections 4 and 5):
 
 For each issue that has no `priority:*` label, the model returns a JSON verdict (type,
 severity, reach, area, flags, the review priority of a deferred finding). The priority
-is computed HERE from ADR-0017's table and overrides and from the `roadmap` label a
-maintainer sets (ADR-0027), never by the model. The model has no tools. The script never sets a milestone, and withholds any reason that repeats the
-issue's own text, so a log line, hostname or key pasted into a report is not copied into
-the comment. A report that looks like an undisclosed vulnerability is labelled but not
-restated (ADR-0017 section 4).
+is computed HERE, from ADR-0017's table and overrides and the `roadmap` label a maintainer
+sets (ADR-0027), never by the model. The model has no tools. The script never sets a
+milestone, and withholds any reason that repeats the issue's own text, so a log line,
+hostname or key pasted into a report is not copied into the comment. A report that looks
+like an undisclosed vulnerability is labelled but not restated (ADR-0017 section 4).
 
     triage_priority.py classify --issue 42 --out plan.json
     triage_priority.py classify --all --limit 20 --dry-run
@@ -292,6 +292,13 @@ class Plan:
     # The workflow's triage comments on the issue when it was classified. Apply skips the
     # plan once that count has changed: a rerun already applied it, or another run did.
     triage_count: int = 0
+    # The LABEL_FLOORS labels the priority was computed with. Apply skips the plan when a
+    # person has added or removed one since.
+    floor_labels: list[str] = field(default_factory=list)
+
+
+def floor_labels(issue: Issue) -> list[str]:
+    return sorted(issue.labels & set(LABEL_FLOORS))
 
 
 def skip_reason(issue: Issue, retry: bool = False) -> str | None:
@@ -338,7 +345,7 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage: 
         reasons = {k: "Not restated here; see the note below." for k in verdict["reasons"]}
     else:
         reasons = {k: scrub(v, issue_text) for k, v in verdict["reasons"].items()}
-    plan, rows = Plan(number=issue.number), []
+    plan, rows = Plan(number=issue.number, floor_labels=floor_labels(issue)), []
 
     have_type = [t for t in TYPES if t in issue.labels]
     kind = have_type[0] if have_type else verdict["type"]
@@ -416,7 +423,8 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage: 
 
 def unclassified_plan(issue: Issue, why: str, *, model: str, usage: str) -> Plan:
     """When the model declined or ran out of room: flag for a human, guess nothing."""
-    return Plan(number=issue.number, add_labels=["needs-triage"], comment="\n".join([
+    return Plan(number=issue.number, add_labels=["needs-triage"],
+                floor_labels=floor_labels(issue), comment="\n".join([
         MARKER,
         f"**Automated triage** could not classify this issue ({why}). A maintainer will "
         "triage it by hand under ADR-0017.",
@@ -442,6 +450,7 @@ def check_plan(entry: dict, config: dict) -> Plan:
         remove = entry["remove_labels"]
         comment = entry["comment"]
         triage_count = entry.get("triage_count", 0)
+        floors = entry.get("floor_labels", [])
     except (KeyError, TypeError) as e:
         raise InvalidPlan(f"missing field: {e}") from e
     if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
@@ -466,8 +475,11 @@ def check_plan(entry: dict, config: dict) -> Plan:
         raise InvalidPlan("comment is not the bot's own")
     if not isinstance(triage_count, int) or isinstance(triage_count, bool) or triage_count < 0:
         raise InvalidPlan(f"triage count {triage_count!r}")
+    if not isinstance(floors, list) or not all(isinstance(l, str) and l in LABEL_FLOORS for l in floors):
+        raise InvalidPlan(f"floor labels {floors!r}")
     return Plan(number=number, add_labels=list(labels), remove_labels=list(remove),
-                assignee=assignee, comment=comment, triage_count=triage_count)
+                assignee=assignee, comment=comment, triage_count=triage_count,
+                floor_labels=list(floors))
 
 
 def write_plans(path: Path, plans: list[Plan]) -> None:
@@ -596,6 +608,12 @@ def apply_plan(repo: str, plan: Plan) -> None:
     # would repeat the comment and spend one of the issue's retries.
     if fresh.triage_count != plan.triage_count:
         print(f"#{plan.number}: skipped at apply time (triaged since it was classified)")
+        return
+    if floor_labels(fresh) != plan.floor_labels:
+        # Nothing is written, so an edit of the issue or a manual run triages it afresh.
+        print(f"::warning::#{plan.number}: skipped at apply time (its "
+              f"{'/'.join(LABEL_FLOORS)} label changed since it was classified); run the "
+              "workflow for it again")
         return
     if (why := skip_reason(fresh, retry=True)):
         print(f"#{plan.number}: skipped at apply time ({why})")

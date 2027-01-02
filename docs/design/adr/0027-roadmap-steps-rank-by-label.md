@@ -60,6 +60,9 @@ gets at least P1.**
   as in ADR-0017.
 - **What P1 means here.** The milestone still says when the work happens, and the label does
   not move it. Within its milestone, the step ranks with the P1 defects instead of behind them.
+- **When the label changes while the bot is at work,** between its model call and its write, it
+  writes nothing and logs a warning. The issue still has no priority, so an edit or a manual
+  run triages it.
 - **An issue that is already triaged** is not triaged again. Whoever adds the label to it, or
   takes it off, also corrects the `priority:*` label by hand, as ADR-0017 provides for any
   correction.
