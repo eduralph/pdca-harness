@@ -8242,7 +8242,7 @@ def run_act(cfg: Config, date: str) -> None:
         covered = act_mod.frozen_bundles(cfg)
         snap_fps = {d.name: act_mod._fingerprint(d) for d in covered}
         started = time.time()
-        windows = act_mod.measure_windows(cfg, covered)   # [] without [[act.measures]] (#1229)
+        windows = act_mod.measure_windows(cfg)   # [] without [[act.measures]] (#1229)
         if cfg.act.mode == "command":
             # Exit contract (#331): the driver supplies the session-start act-log
             # baseline (an end-of-session check structurally cannot take one), so

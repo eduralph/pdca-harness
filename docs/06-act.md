@@ -232,7 +232,7 @@ nothing is decided in the review.
 - **The window** ends at the target branch as it is now (it is fetched first) and starts at the
   commit where the last recorded review ended. The first review with measures starts at the
   branch as it was before the day of the last review or, if there was none, before the first
-  sign-off it considers. `--since` starts on its date, `--all` before the first sign-off.
+  sign-off of any finished cycle. `--since` starts on its date, `--all` before the first sign-off.
 - **The record** is `process/act-architecture.json`: one window per review and target, with
   both commits and every value. `act log --append` and the automatic review write it; a preview
   does not. Commit it with the act log, since the next window starts from it. A `--since`

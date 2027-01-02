@@ -1542,11 +1542,6 @@ def _act_scope(cfg: Config, args: argparse.Namespace) -> tuple[list, list, bool]
     return [e for e in all_entries if e.bundle in unreviewed], all_entries, False
 
 
-def _act_windows(cfg: Config, args: argparse.Namespace, entries: list, full: bool) -> list[dict]:
-    """The architecture measures over the scope of an act command (#1229)."""
-    return act.measure_windows(cfg, [e.bundle for e in entries], full=full, since=args.since)
-
-
 def _act_index(cfg: Config, args: argparse.Namespace) -> int:
     """Print the read-only Act bundle index (default: unreviewed cycles only, #299)."""
     entries, all_entries, full = _act_scope(cfg, args)
@@ -1555,7 +1550,7 @@ def _act_index(cfg: Config, args: argparse.Namespace) -> int:
               "cycle(s) (--all for the full index)", file=sys.stderr)
     print(act.render_index(entries, act.patterns(all_entries),
                            act.load_ledger(cfg), act.recurrences(cfg, all_entries),
-                           _act_windows(cfg, args, entries, full)))
+                           act.measure_windows(cfg, full=full, since=args.since)))
     return 0
 
 
@@ -1597,13 +1592,13 @@ def _act_log(cfg: Config, args: argparse.Namespace) -> int:
                       "concurrent append) — retry when it finishes", file=sys.stderr)
                 return 1
             # Measured under the lock: the window starts where the LAST review ended (#1229).
-            windows = _act_windows(cfg, args, entries, full)
+            windows = act.measure_windows(cfg, full=full, since=args.since)
             rc = _act_log_append(cfg, args, entries, all_entries,
                                  lambda kept: scaffold(kept, windows), full, started)
             if rc == 0:
                 act.record_windows(cfg, args.date, windows)
             return rc
-    print(scaffold(entries, _act_windows(cfg, args, entries, full)))
+    print(scaffold(entries, act.measure_windows(cfg, full=full, since=args.since)))
     return 0
 
 

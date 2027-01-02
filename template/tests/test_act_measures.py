@@ -249,18 +249,23 @@ class Measures(unittest.TestCase):
                 self.assertEqual(self.recorded()[2]["start"]["how"],
                                  "the branch before 2026-07-03, the date of the last review"
                                  if reviewed else
-                                 "the branch before 2026-07-05, the first sign-off considered")
+                                 "the branch before 2026-07-05, the first sign-off")
 
     def test_a_review_that_could_not_read_the_branch_does_not_move_the_first_window(self):
-        self.freeze("1", "2026-07-02")
-        act.mark_reviewed(self.cfg, date="2026-07-03")
         self.merge_pr(5, "2026-07-05", bundle="5", lines=130)
-        self.cfg.repo_checkouts = {"org/repo": str(self.tmp / "nowhere")}
-        self.review("2026-07-10")
-        self.assertIn("no checkout of org/repo", self.recorded()[0]["end"]["how"])
-        self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
         self.freeze("6", "2026-07-12")
-        self.assertIn("lines of big.py: 100 → 130, ⚠ got worse", self.review("2026-07-13"))
+        for reviewed in ("2026-07-03", ""):
+            with self.subTest(reviewed=reviewed):
+                shutil.rmtree(self.cfg.process_dir, ignore_errors=True)
+                if reviewed:
+                    act.mark_reviewed(self.cfg, [], date=reviewed)
+                self.cfg.repo_checkouts = {"org/repo": str(self.tmp / "nowhere")}
+                self.review("2026-07-10")
+                self.assertIn("no checkout of org/repo", self.recorded()[0]["end"]["how"])
+                self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
+                self.freeze(f"7{reviewed}", "2026-07-14")        # all else is reviewed by now
+                self.assertIn("lines of big.py: 100 → 130, ⚠ got worse",
+                              self.review("2026-07-15"))
 
     def test_a_commit_at_midnight_belongs_to_the_day_it_opens(self):
         for when, sha in (("2026-07-04T23:59:59Z", "eve"), ("2026-07-05T00:00:00Z", "day")):

@@ -568,13 +568,12 @@ def patterns(entries: list[ActEntry]) -> dict[str, list[str]]:
 # start and the end of this review's window. ``act_measures`` reads them; here is where the
 # window comes from.
 # ----------------------------------------------------------------------------
-def measure_windows(cfg: Config, bundles: list[Path], *, full: bool = False,
-                    since: str | None = None) -> list[dict]:
-    """The windows a review of ``bundles`` covers, one per configured target; ``[]`` without
+def measure_windows(cfg: Config, *, full: bool = False, since: str | None = None) -> list[dict]:
+    """The windows a review made now covers, one per configured target; ``[]`` without
     ``[[act.measures]]``. Each ends at the target branch as it is now. It starts where the last
     recorded review ended or, without one, on the day of the last review. ``since`` starts it
-    on that date instead, and a ``full`` review (``--all``) on the first sign-off it considers,
-    which is also what remains when no earlier review is known."""
+    on that date instead, and a ``full`` review (``--all``) on the first sign-off of any frozen
+    cycle, which is also what remains when no earlier review is known."""
     if not cfg.act_measures:
         return []
 
@@ -586,8 +585,8 @@ def measure_windows(cfg: Config, bundles: list[Path], *, full: bool = False,
             last = _load_marker_date(cfg)
         if last:
             return last, "the date of the last review"
-        signed = [e.date for e in index(cfg, bundles=bundles) if e.date]
-        return min(signed, default=""), "the first sign-off considered"
+        signed = [e.date for e in index(cfg) if e.date]
+        return min(signed, default=""), "the first sign-off"
 
     windows = act_measures.measure(
         cfg.act_measures, checkout=lambda spec: targets._checkout_path(cfg, spec),
