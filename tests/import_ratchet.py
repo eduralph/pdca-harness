@@ -135,18 +135,33 @@ def cycles(imports: Graph) -> list[set[str]]:
 
 # -- the layers ---------------------------------------------------------------------------
 
+#: Text up to an HTML comment that opens outside a code span.
+_BEFORE_COMMENT = re.compile(r"(?:(`+)(?!`).*?(?<!`)\1(?!`)|`+|(?!<!--)[^`])*")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
 def _shown(text: str) -> Iterator[str]:
-    """The lines of a Markdown text that are in no HTML comment and no fenced block."""
-    fence = ""
-    for line in re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).split("\n"):
-        mark = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+    """The lines of a Markdown text, without what is in an HTML comment or a fenced block."""
+    fence, comment = "", False
+    for line in text.split("\n"):
+        mark = _FENCE.match(line)
         if fence:
             if mark and mark[1].startswith(fence) and not mark[2].strip():
                 fence = ""
-        elif mark:
+            continue
+        if mark and not comment:
             fence = mark[1]
-        else:
-            yield line
+            continue
+        out = ""
+        while line:
+            if comment:
+                _, end, line = line.partition("-->")
+                comment = not end
+            else:
+                before = _BEFORE_COMMENT.match(line)[0]
+                out, line = out + before, line[len(before):]
+                comment, line = bool(line), line[4:]
+        yield out
 
 
 def read_layers(chapter: str, modules: Iterable[str]) -> tuple[dict[str, str], list[str]]:

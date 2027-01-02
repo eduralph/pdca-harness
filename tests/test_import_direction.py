@@ -261,11 +261,14 @@ class TheTable(unittest.TestCase):
     def test_a_table_that_does_not_show_gives_no_layer(self) -> None:
         table = self.HEAD + "| Records | `state.py` (1) | x |\n"
         for hidden in (f"<!--\n{table}-->\n", f"```\n{table}```\n", f"````md\n```\n{table}````\n",
-                       f"~~~\n```\n{table}~~~\n"):
+                       f"~~~\n```\n{table}~~~\n", f"<!--\n```\n{table}-->\n",
+                       f"```\n<!--\n{table}```\n"):
             with self.subTest(hidden):
                 self.assertIn("was not found", ratchet.read_layers(hidden, ["state"])[1][0])
                 self.assertEqual(ratchet.read_layers(hidden + "\n" + table, ["state"]),
                                  ({"state": "Records"}, []))
+        self.assertIn("was not found", ratchet.read_layers(f"<!--\n{table}", ["state"])[1][0])
+        self.assertEqual(ratchet.read_layers(f"`<!--` opens one.\n\n{table}", ["state"])[1], [])
 
     def test_a_new_module_without_a_row_fails_by_name(self) -> None:
         sources = {**ratchet.read_sources(), "planted_module": "from . import cli\n"}
@@ -279,15 +282,19 @@ class TheCommand(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.file = Path(tmp.name) / "baseline.json"
-        self.real = ratchet.load(ratchet.dump(ratchet.current()[1]))
+        # An upward import of our own, so the test outlives the last one of the package.
+        self.sources = {**ratchet.read_sources(), "brief": "from . import cli\n"}
+        self.real = ratchet.current(self.sources)[1]
 
     def run_it(self, *argv: str) -> tuple[int, str]:
         out = io.StringIO()
-        with mock.patch.object(ratchet, "BASELINE", self.file), contextlib.redirect_stdout(out):
+        with mock.patch.object(ratchet, "BASELINE", self.file), \
+                mock.patch.object(ratchet, "read_sources", return_value=self.sources), \
+                contextlib.redirect_stdout(out):
             return ratchet.main(list(argv)), out.getvalue()
 
     def test_update_lowers_and_only_allow_growth_adds(self) -> None:
-        gone, missing = ("state", "cli"), min(self.real.upward)
+        gone, missing = ("state", "cli"), ("brief", "cli")
         self.file.write_text(ratchet.dump(State(
             self.real.upward - {missing} | {gone}, self.real.cycles)), encoding="utf-8")
         rc, said = self.run_it("--update")
