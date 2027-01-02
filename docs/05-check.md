@@ -1133,6 +1133,14 @@ A claude Check leaf whose policy cannot be put in place is not run at all
 policy another way ([below](#the-codex-leafs-own-policy)). The plan reviewer
 runs no bundle code, so there the deny is defence in depth.
 
+Outside this table the same deny covers only a claude builder
+([04](04-do.md#where-the-builder-writes-and-what-holds-do-back-issue-976)) and
+a claude publisher ([03](03-plan.md#stop-discipline)), each while its sandbox
+is on, and it **never covers the gates**: a C4 or T3 row runs your gate
+command, and the patch's tests with it, on the host as your user and with your
+whole environment, so unless that command confines them, those tests can read
+your credentials.
+
 **The locations denied.** A named minimum, not the whole rule: a credential
 location missing here is a gap in "the re-run holds none of your
 credentials", and the fix is to add it. A `$VAR` entry counts only when the
