@@ -44,9 +44,10 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, NamedTuple
 
 from . import brief
+from . import evidence
 from . import hold
 from . import lane
 from . import rubric as rubric_mod
@@ -884,12 +885,23 @@ def _undo_copy_in(undo: list[_CopiedIn], copied: list[str], made: list[Path]) ->
     return failed
 
 
-def _new_copy(src: Path, where: Path) -> Path:
+class _Hashing(NamedTuple):
+    """A file to copy into, whose bytes go into ``digest`` too."""
+    out: IO[bytes]
+    digest: hashlib._Hash
+
+    def write(self, raw: bytes) -> int:
+        self.digest.update(raw)
+        return self.out.write(raw)
+
+
+def _new_copy(src: Path, where: Path) -> tuple[Path, str]:
     """A copy of ``src`` under a fresh ``.pdca-copy-in-…`` name in directory ``where``, with
     the mode a new file there gets — ``0o666``, or ``0o777`` when ``src`` is executable,
-    less the umask — not ``mkstemp``'s ``0o600``. Neither end follows a symbolic link."""
+    less the umask — not ``mkstemp``'s ``0o600``. Neither end follows a symbolic link. With it, the
+    sha256 of what was copied (#1289)."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    mode = 0o777 if os.lstat(src).st_mode & stat.S_IXUSR else 0o666
+    mode, digest = 0o777 if os.lstat(src).st_mode & stat.S_IXUSR else 0o666, hashlib.sha256()
     for _ in range(100):
         tmp = where / f"{_COPY_IN_PREFIX}{os.urandom(6).hex()}"
         try:
@@ -902,11 +914,11 @@ def _new_copy(src: Path, where: Path) -> Path:
     try:
         with os.fdopen(out_fd, "wb") as out, \
                 os.fdopen(os.open(src, os.O_RDONLY | nofollow), "rb") as inp:
-            shutil.copyfileobj(inp, out)
+            shutil.copyfileobj(inp, _Hashing(out, digest))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    return tmp
+    return tmp, digest.hexdigest()
 
 
 class _NotCopied(Exception):
@@ -914,7 +926,7 @@ class _NotCopied(Exception):
 
 
 def _copy_in(d: Path, staging: Path, owned: list[str],
-             copied: list[str]) -> tuple[list[_CopiedIn], list[Path]]:
+             copied: list[str]) -> tuple[list[_CopiedIn], list[Path], dict[str, str]]:
     """Copy the names of ``owned`` from the output directory ``staging`` (its real path, read
     before launch) into bundle ``d``, in that order, ``patch.diff`` LAST. Fail-closed: each
     source must be a regular file whose real path is its own place under ``staging`` (no
@@ -922,7 +934,7 @@ def _copy_in(d: Path, staging: Path, owned: list[str],
     :func:`_dest_refusal`, or nothing is copied (:class:`_NotCopied`). Each file goes to a
     temporary name, then is renamed into place; a file it replaces is moved aside. A failure
     part-way undoes it all — temporary files, files, then directories — and re-raises.
-    ``copied`` collects the names renamed in."""
+    ``copied`` collects the names renamed in. Last of what it returns: each name's sha256."""
     plan: list[tuple[str, Path, Path]] = []
     for name in owned:
         src, dest = staging / name, d / name
@@ -939,10 +951,12 @@ def _copy_in(d: Path, staging: Path, owned: list[str],
     temps: list[Path] = []
     undo: list[_CopiedIn] = []
     made: list[Path] = []
+    digests: dict[str, str] = {}
     try:
-        for _name, src, dest in plan:
+        for name, src, dest in plan:
             _make_parents(d, dest.parent, made)
-            temps.append(_new_copy(src, dest.parent))
+            tmp, digests[name] = _new_copy(src, dest.parent)
+            temps.append(tmp)
         for (name, _src, dest), tmp in zip(plan, temps):
             backup = None
             if os.path.lexists(dest):
@@ -959,7 +973,7 @@ def _copy_in(d: Path, staging: Path, owned: list[str],
                 tmp.unlink()
         _undo_copy_in(undo, copied, made)
         raise
-    return undo, made
+    return undo, made, digests
 
 
 def _copy_in_left_unsafe(d: Path, before: dict[str, tuple], owned: list[str],
@@ -1055,7 +1069,7 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         return False
     copied: list[str] = []
     try:
-        undo, made = _copy_in(d, staging, owned, copied)
+        undo, made, digests = _copy_in(d, staging, owned, copied)
     except _NotCopied as exc:
         stays = hold.judged()
         raise _refuse(d, f"{exc}; nothing was copied in" + (
@@ -1081,6 +1095,13 @@ def _bring_in(d: Path, staging: Path, before: dict[str, tuple], owned: list[str]
         raise _refuse(d, f"{unsafe}; {undone}. The builder's output stays in "
                          f"{json.dumps(str(staging))}.{stays} Move any Check or sign-off file "
                          f"out of {json.dumps(str(d))}, then re-run.")
+    try:
+        # Before the record goes, so no kill finds neither.
+        evidence.accept(d, "patch.diff", digests["patch.diff"])
+    except unfinished.Unsettled as exc:
+        _undo_copy_in(undo, copied, made)
+        raise _refuse(d, f"{exc} The builder's output stays in {json.dumps(str(staging))}."
+                         f"{hold.judged(copied)}") from None
     stays = hold.judged(copied)   # what copy-in brought is Do's own; nothing else may differ
     for _name, _dest, backup in undo:
         if backup is not None:

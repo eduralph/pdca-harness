@@ -292,7 +292,10 @@ class CodexArgvReading(_Lane):
                      # codex drops the blanks around a key and its value: it reads this one
                      ["-c", " sandbox_mode = workspace-write"],
                      # …and ignores a key it does not read: `-s` confines, alone
-                     ["-s", "workspace-write", "-c", "SANDBOX_MODE=workspace-write"]):
+                     ["-s", "workspace-write", "-c", "SANDBOX_MODE=workspace-write"],
+                     # the user approves, as codex has it by default (#1106)
+                     ["-s", "workspace-write", "--approvals-reviewer", "user",
+                      "-c", 'approvals_reviewer="user"']):
             with self.subTest(argv=rest):
                 rec, err, _d = self._launch(["codex", "exec", *rest])
                 self.assertEqual(self._unconfined_lines(err), [], err)
@@ -300,6 +303,19 @@ class CodexArgvReading(_Lane):
                 self.assertIn("sandbox_workspace_write.exclude_slash_tmp=true", rec["extra"])
                 self.assertFalse(any(p.is_relative_to(_real(self.cfg.bundle_root))
                                      for p in _granted(rec["extra"])), rec["extra"])
+
+    def test_options_before_exec_are_read_as_codex_hands_them_on(self) -> None:
+        # codex hands the options before its subcommand on to it: on codex-cli 0.172.0 and
+        # 0.180.0, `codex -s workspace-write exec` recorded a workspace-write session (#1106).
+        for argv in (["codex", "-s", "workspace-write", "exec"],
+                     ["codex", "--sandbox=read-only", "exec", "--json"],
+                     ["codex", "-c", "sandbox_mode=workspace-write", "exec"]):
+            with self.subTest(argv=argv):
+                _rec, err, _d = self._launch(argv)
+                self.assertEqual(self._unconfined_lines(err), [], err)
+        self._cells([["codex", "-s", "danger-full-access", "exec"],
+                     ["codex", "--approve-for-me", "exec", "-s", "workspace-write"],
+                     ["codex", "--yolo", "exec", "-s", "workspace-write"]])
 
     def test_mixed_channels_order_independent(self) -> None:
         self._cells([
@@ -354,6 +370,17 @@ class CodexArgvReading(_Lane):
             ["--dangerously-bypass-approvals-and-sandbox"],
             ["--yolo"],
             ["--trust"],
+            # the config forms of `--trust`, as codex reads them and as they could be meant
+            ["-c", "projects./srv/a.b.trust_level=trusted"],
+            ["-c", 'projects."/srv/a.b".trust_level="trusted"'],
+            ["-c", 'projects={"/srv/a.b"={trust_level="trusted"}}'],
+            ["--config=projects./srv/x.trust_level=trusted"],
+            ["-c", '"Projects" = {}'],
+            # a model approves what leaves the sandbox
+            ["--approve-for-me"],
+            ["--approvals-reviewer", "auto-review"], ["--approvals-reviewer=auto_review"],
+            ["--approvals-reviewer"],
+            ["-c", "approvals_reviewer=auto_review"], ["-c", 'approvals_reviewer="auto_review"'],
             ["--dangerously-bypass-hook-trust"],
             ["-p", "wide"], ["-pwide"], ["--profile", "wide"], ["--profile=wide"],
             ["-c", "profile=wide"],

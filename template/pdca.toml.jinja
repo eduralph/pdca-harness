@@ -940,6 +940,9 @@ argv = []
 # different-family leaf ⇒ same-vendor fallback + a decorrelation note. Advisory — never
 # gates; off (commented) by default.
 #
+# A claude leaf's argv must be a shape docs 05 lists ("The leaf sandbox"), as a Check leaf's
+# must, or the leaf is NOT run (#1069).
+#
 # `--allowedTools` below deliberately leaves out `Write`, though the plan-reviewer agent has
 # it (issue #526): Write is how it still delivers its review on a host where the sandbox
 # cannot start and every Bash call fails. `acceptEdits` already lets it write in its own
@@ -1057,9 +1060,8 @@ argv = []
 # harness does not confine is NOT RUN without it. With it the leaf runs with everything you can
 # read in reach, and each Check adds an open §6 row that says so and quotes this. One reason for
 # the whole instance, so one written for a key above accepts such a leaf as well. A claude or
-# codex leaf the harness refuses to spawn stays required whatever it says, and so does a claude
-# plan advisory while the flow's environment sets CLAUDE_CODE_RESTRICTED or NODE_OPTIONS (docs
-# 05). A non-string or blank value counts as absent.
+# codex leaf the harness refuses to spawn stays required whatever it says, a claude plan advisory
+# included (docs 05). A non-string or blank value counts as absent.
 #
 # ONE table, ALL its keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
 # makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver

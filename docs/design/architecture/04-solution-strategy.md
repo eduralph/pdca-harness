@@ -19,7 +19,8 @@ every gate and the accept guard; leaves only produce files. Each bundle file has
 beat, and the driver checks that around the builder, the sizer, the gate rows and the sign-off
 session (there for §9): what another beat owns must be unchanged after they ran. It writes on disk
 beforehand that it owes that check, so a driver that dies before it was made leaves the bundle
-held if anything changed, for every command (ADR-0026). What that does not cover is in
+held if anything changed, for every command (ADR-0026). Digests of the files that decide the
+state, kept beside the bundle, do the same for what is written after that check (ADR-0027). What that does not cover is in
 [§8.1](08-crosscutting-concepts.md#81-the-bundle). Batches of
 bundles run in waves (ordered by declared `Depends on` / `Conflicts with` edges) across
 parallel lanes, each in its own git worktree. Accepted bundles are published as draft PRs,

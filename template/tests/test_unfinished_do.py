@@ -163,12 +163,16 @@ class _DoCase(_Case):
 
     def _in_use(self) -> str:
         """As in any instance in use, a beat on another bundle has ended here: the records'
-        directory is there, with the lock file which that left. The name of that file."""
+        directory is there, with the lock file which that left. The name of that file. Without the
+        digests of that bundle's evidence (#1289), which only an older harness does not leave: a
+        change to those is another bundle's business, not only the directory's."""
         self._bundle("9", built=True, target="")
         self._configure(row=self._script())
         got = self._pdca("gates", "9")
         self.assertEqual((got.returncode, self._records()), (0, []), got.stderr)
         self._clear()
+        for seal in (self.results / RECORDS).glob("*.seal*"):
+            seal.unlink()
         left, = (self.results / RECORDS).iterdir()
         return left.name
 
@@ -905,6 +909,20 @@ class OnlyTheirDirectory(_DoCase):
             self.assertEqual(self._reads(), state.PLANNED)
         self._record().unlink()                          # as that line says
         self._builds()
+
+    def test_the_digests_of_another_bundle_are_that_bundle_s(self) -> None:
+        """Without them that bundle reads as its files say, so taking them away is named (#1289)."""
+        self._bundle("9", built=True, target="")
+        self._configure(row=self._script())
+        self.assertEqual(self._pdca("gates", "9").returncode, 0)
+        self._clear()
+        d = self._bundle()
+        at = shlex.quote(str(self.results / RECORDS))
+        self._configure(builder=self._script(f"{BUILDS}rm {at}/issue_9-*.seal"))
+        line = self._refused_do()
+        self.assertIn("issue_9", line)
+        self.assertNotIn("itself changed", self.said)
+        self.assertFalse((d / "patch.diff").exists())
 
     def test_no_retry_is_started_in_it(self) -> None:
         self._in_use()

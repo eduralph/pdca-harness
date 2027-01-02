@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, doctor, signoff, size_signal, state
+from . import brief, doctor, evidence, signoff, size_signal, state
 from .config import Config
 from .gates import PENDING, canonical_elements, pending_item
 from .leaf_confine import _quoted
@@ -795,7 +795,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
             "",
         ]
     )
-    (d / "SUMMARY.md").write_text(out, encoding="utf-8")
+    evidence.write(d, "SUMMARY.md", out)
 
 
 def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:

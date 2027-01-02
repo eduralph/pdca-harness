@@ -33,7 +33,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import state, unfinished
+from . import evidence, state, unfinished
 
 PROPOSAL = "split-proposal.md"
 
@@ -989,8 +989,11 @@ def accept(parent: Path, ids: list[str], cfg) -> list[Path]:
         # split exists to abandon.
         from . import driver
         if any((parent / n).exists() for n in driver.DOWNSTREAM_OF_BRIEF):
-            driver._archive_iteration(parent, driver._next_iteration_no(parent),
-                                      include_brief=False)
+            try:
+                driver._archive_iteration(parent, driver._next_iteration_no(parent),
+                                          include_brief=False)
+            except unfinished.Unsettled as exc:  # rolled back below, and told as any refusal
+                raise SplitError(str(exc)) from exc
         # The lineage record next — still BEFORE the breadcrumb and the marker, for the
         # same reason those are ordered as they are: a failure here must not leave the
         # parent terminal with the wrong provenance, or with none. `_merge_parent_lineage`
@@ -1018,7 +1021,10 @@ def accept(parent: Path, ids: list[str], cfg) -> list[Path]:
         # the marker, so the parent can only turn terminal with a brief already beside it.
         if new_brief is not None:
             (parent / "brief.md").write_text(new_brief, encoding="utf-8")
-        (parent / state.CLOSE_MARKER).write_text("split\n", encoding="utf-8")
+        try:
+            evidence.write(parent, state.CLOSE_MARKER, "split\n")
+        except unfinished.Unsettled as exc:      # rolled back below, and told as any refusal
+            raise SplitError(str(exc)) from exc
     except Exception:
         _rollback(created)
         # The parent's record back to the bytes this accept found (or gone, if it found
