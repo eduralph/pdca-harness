@@ -220,8 +220,9 @@ def _temp_space(cfg: Config) -> tuple[str, str] | None:
     floor_gb, floor_inodes = cfg.doctor_min_free_tmp_gb, cfg.doctor_min_free_tmp_inodes
     if floor_gb <= 0 and floor_inodes <= 0:
         return None
-    where = _temp_dir()
+    where = "the temp directory"   # until it is known: Windows can have no usable one
     try:
+        where = _temp_dir()
         if hasattr(os, "statvfs"):
             st = os.statvfs(where)
             gb = st.f_bavail * st.f_frsize / (1024 ** 3)
@@ -235,6 +236,9 @@ def _temp_space(cfg: Config) -> tuple[str, str] | None:
     at = f"{where}{' (tmpfs)' if _on_tmpfs(where) else ''}; {env}"
     if not os.path.isdir(where) or not os.access(where, os.W_OK | os.X_OK):
         return WARN, f"not a directory this user can write: {at}"
+    if not where.is_absolute():
+        return WARN, ("TMPDIR is relative, so each gate and leaf reads it from its own "
+                      f"directory; set an absolute path: {at}")
     low = []
     if gb < floor_gb:
         low.append(f"{gb:.1f} GiB free < {floor_gb:g} GiB threshold")

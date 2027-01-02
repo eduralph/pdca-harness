@@ -124,6 +124,17 @@ class TheRowMeasuresWhereTempFilesGo(_Case):
         self.assertEqual(status, doctor.WARN)
         self.assertIn("not a directory this user can write", hint)
 
+    def test_a_relative_tmpdir_warns_even_where_it_exists(self) -> None:
+        os.environ["TMPDIR"] = "."
+        status, hint = self.space(_stat())
+        self.assertEqual(status, doctor.WARN)
+        self.assertIn("set an absolute path", hint)
+
+    def test_no_usable_temp_directory_at_all_is_a_row_not_a_crash(self) -> None:
+        with mock.patch.object(doctor, "_temp_dir", side_effect=FileNotFoundError("none")):
+            status, hint = doctor._temp_space(self.cfg())
+        self.assertEqual((status, hint), (doctor.WARN, "could not stat the temp directory: none"))
+
     def test_tmpfs_is_read_from_the_nearest_mount(self) -> None:
         mounts = self.tmp / "mounts"
         spaced = str(self.temp / "a b")
