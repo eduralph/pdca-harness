@@ -595,7 +595,7 @@ def measure_windows(cfg: Config, bundles: list[Path], *, full: bool = False,
         last_end=lambda target: ("" if full or since else
                                  act_measures.last_end(cfg.process_dir, target)),
         scope="since" if since else "all" if full else "since the last review")
-    for w in windows if since else []:
+    for w in windows:
         before = act_measures.reviewed_before(cfg.process_dir, w["target"])
         w["reviewed_before"] = _load_marker_date(cfg) if before is None else before
     return windows

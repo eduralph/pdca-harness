@@ -251,6 +251,17 @@ class Measures(unittest.TestCase):
                                  if reviewed else
                                  "the branch before 2026-07-05, the first sign-off considered")
 
+    def test_a_review_that_could_not_read_the_branch_does_not_move_the_first_window(self):
+        self.freeze("1", "2026-07-02")
+        act.mark_reviewed(self.cfg, date="2026-07-03")
+        self.merge_pr(5, "2026-07-05", bundle="5", lines=130)
+        self.cfg.repo_checkouts = {"org/repo": str(self.tmp / "nowhere")}
+        self.review("2026-07-10")
+        self.assertIn("no checkout of org/repo", self.recorded()[0]["end"]["how"])
+        self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
+        self.freeze("6", "2026-07-12")
+        self.assertIn("lines of big.py: 100 → 130, ⚠ got worse", self.review("2026-07-13"))
+
     def test_a_commit_at_midnight_belongs_to_the_day_it_opens(self):
         for when, sha in (("2026-07-04T23:59:59Z", "eve"), ("2026-07-05T00:00:00Z", "day")):
             self.git("commit", "-q", "--allow-empty", "-m", sha, date=when)

@@ -323,11 +323,12 @@ def last_end(process_dir: Path, target: str) -> str:
 
 
 def reviewed_before(process_dir: Path, target: str) -> str | None:
-    """With only ``--since`` reviews of ``target`` recorded: the date of the review before the
-    first of them ("" when there was none). Act's own date of the last review is by then that
-    of a ``--since`` review, which must not move the window. None when none is recorded."""
+    """The date of the review before the first one that recorded ``target`` ("" when there was
+    none), or None when no review has. It is what the window starts from while
+    :func:`last_end` has nothing: every review so far was a ``--since`` one or could not read
+    the branch, and Act's own date of the last review is then the date of one of those."""
     for w in load(process_dir) or []:
-        if w.get("target") == target and w.get("scope") == "since":
+        if w.get("target") == target:
             return str(w.get("reviewed_before") or "")
     return None
 
