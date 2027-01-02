@@ -35,8 +35,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from pdca_harness import (assemble, autoiterate, cli, driver, flow, gates, leaves, signoff,
-                          size_signal, state)
+from pdca_harness import (assemble, autoiterate, cli, driver, evidence, flow, gates, leaves,
+                          signoff, size_signal, state, unfinished)
 from pdca_harness.config import Config, LeafConfig
 
 _GATE = {"id": "C4", "tier": "C4", "label": "verify", "scope": "bundle", "gating": True}
@@ -477,11 +477,15 @@ class HaltsForTheHuman(_Base):
         self._assert_halted(d)
 
     def test_truncated_gates_json_declines_instead_of_crashing(self) -> None:
-        # An over-reaching leaf can truncate a bundle's downstream. The file still exists, so
-        # the bundle still reads AWAITING_SIGNOFF — but it no longer parses. The single-issue
-        # flow has no `_isolate` around auto-iterate, so this must degrade, not raise.
+        # A leaf that truncates it holds the bundle (#1289). Where the bundle has no digests, or
+        # its operator accepted it as it stands, it still reads AWAITING_SIGNOFF with a file that
+        # no longer parses. The single-issue flow has no `_isolate` around auto-iterate, so this
+        # must degrade, not raise.
         d = self._bundle("CORRUPT", gate=_FAIL)
         (d / "check-gates.json").write_text('{"rows": [', encoding="utf-8")
+        self.assertEqual(state.state(d), state.HELD)
+        for seal in (d.parent / unfinished.RECORD_DIR).glob(f"*{evidence.SUFFIX}"):
+            seal.unlink()
         self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
         buf = io.StringIO()
         with redirect_stderr(buf), redirect_stdout(io.StringIO()):
@@ -2361,7 +2365,7 @@ class PlanAdvisoryTickSurvivesIterateDo(_Base):
 
     def _rebuild(self, d: Path, *, advisory: str | None = None) -> None:
         """A fresh Do + Check round on whatever brief and plan advisory the bundle holds."""
-        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
+        evidence.write(d, "patch.diff", "--- a\n+++ b\n")   # as Do brings it in (#1289)
         gates.run_gates(d, self.cfg)
         (d / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")  # after (#909)
         if advisory is not None:

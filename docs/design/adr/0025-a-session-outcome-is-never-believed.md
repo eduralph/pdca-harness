@@ -86,7 +86,5 @@ can neither write nor move a file in, where a later run read the outcome from di
 record written before the session holds the bundle.
 
 These stay open (#854): an open §6 row that the session moved out of C6's sight, if the driver was
-killed before it could open that again, as the record of a run that died covers §9 alone; a process
-the session leaves running, which writes §9 after the driver has put it back, or after a later
-command has settled the record (#1289); a bundle the session was not opened for; and who really
-approved a tick or a decision the session wrote.
+killed before it could open that again, as the record of a run that died covers §9 alone; a bundle the session was not opened for; and who really approved a tick or a decision the session wrote. A process the session leaves running,
+which writes an outcome into §9 after the driver has put it back, is covered by ADR-0027 (#1289).

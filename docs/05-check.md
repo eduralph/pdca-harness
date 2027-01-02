@@ -719,17 +719,17 @@ covers
 
 What this rule does not close is stated here, not built:
 
-1. A process a row started that writes after the driver's last comparison
-   (#1289). A driver that lives ends what is left of a row's processes when the
-   row ends, so only one that moved to a session of its own gets away. A driver
-   that is killed (SIGKILL, OOM) ends nothing: any plain row runs on. What it
-   writes is seen until a re-run has made its own comparison, and not after
-   that. So make sure the old process has ended
+1. A process a row started that writes, after the driver's last comparison, a file
+   that [the digests](#evidence-written-after-the-last-comparison) do not cover: a
+   box in §6, `brief.md`, a review. A driver that lives ends what is left of a
+   row's processes when the row ends, so only one that moved to a session of its
+   own gets away. A driver that is killed (SIGKILL, OOM) ends nothing: any plain
+   row runs on. So make sure the old process has ended
    [before you re-run](#an-unfinished-gate-run-holds-the-bundle).
 2. A row writing outside the bundle, another bundle included
    (`$PDCA_BUNDLE/../<id>/…`): that needs gate confinement.
-3. A row that looks for the record of its own gate run and rewrites or removes
-   it: rows run as the driver's own user. A driver that lives writes it again if
+3. A row that looks for the record of its own gate run, or for the digests, and
+   rewrites or removes them: rows run as the driver's own user. A driver that lives writes it again if
    it has to hold the bundle, or says that it could not; one that was killed
    cannot.
 
@@ -772,8 +772,9 @@ command compares the bundle with it:
 **After a killed driver, first make sure that the row it had started has ended.**
 It is not killed with the driver, and can still write to the bundle. Look for its
 command in the process list (`ps -ef`), and stop it or let it finish before you
-re-run or release the bundle. Once a re-run has made its own comparison, nothing
-sees what the old row still writes (#1289).
+re-run or release the bundle. Once a re-run has made its own comparison, only
+[the digests](#evidence-written-after-the-last-comparison) show what the old row still
+writes, and they do not cover every file.
 
 Release a held bundle in one of two ways, then re-run:
 
@@ -840,21 +841,82 @@ record.
 
 A session is not killed with its driver either, so end the old one before you release
 the bundle or re-run. The next session's record takes the place of any that an
-unfinished beat left. It covers §9 alone, so what a dead run's row plants outside §9
-while that session is open is not seen (#1289). A bundle whose record cannot be
+unfinished beat left. It covers §9 alone, so of what a dead run's row plants outside §9 while that session
+is open, only what [the digests](#evidence-written-after-the-last-comparison) cover is
+seen. A bundle whose record cannot be
 written is left out of the session: a line says so, the run goes on with the others
 and exits 1. A session treats a bundle and a link to it as one: if the run cannot write
 or remove the record of one, or put its §9 back, it goes on with neither.
 
 The record belongs to one host, as a drive claim does: a clone has none. It is
 found by the bundle's path under the bundle root, so renaming the instance
-directory, or mounting it elsewhere, releases nothing. A live run's bundle reads
-as usual from another shell: the run holds a lock that the OS drops when it dies.
+directory, or mounting it elsewhere, releases nothing. The record of
+a live run holds nothing for another shell: the run holds a lock that the OS drops when it
+dies. Only [the digests](#evidence-written-after-the-last-comparison) are compared then too.
 Commands that remove or rewrite a leftover record take turns by a lock of their own,
 which holds nothing; one that has waited five seconds for its turn stops and says so.
 The empty `.lock` and `.settling` files beside a record are never deleted. A held
 bundle you move away by hand, to `completed/` too, leaves its record behind and is
 released, as by deleting the record.
+
+#### Evidence written after the last comparison
+
+A process can outlive every comparison: a gate row's that moved to a session of its
+own, one that a sign-off session left behind, or any row whose driver was killed, once
+a re-run has gone on. So the driver also keeps a digest of the evidence it wrote or
+took in (issue #1289, ADR-0027), in
+`<bundle root>/.unfinished-beats/<bundle>-….seal`, beside the records above. It covers
+the files that decide the bundle's state, and the patch that `publish` pushes:
+
+| File | What is compared |
+|---|---|
+| `patch.diff`, `close-disposition`, `check-gates.json` | the whole file |
+| `SUMMARY.md` | that the driver put one there, and §9 once it has an outcome |
+
+Each command compares them as it reads the bundle's state, and `publish` and merge mode
+once more right before they push or merge. If one of these files appeared, or reads
+otherwise than the driver left it, the bundle reads `HELD`, and the line names the file:
+`issue_7 is held — something wrote to it after the driver last compared it, …`.
+To release it, first make sure that nothing an earlier beat started is still running.
+Then **put the file right** (take out what appeared, restore what changed, or move
+`SUMMARY.md` away so that the bundle reassembles), or **delete the `.seal` file** the
+line names, which accepts the bundle as it stands, a forged accept included. Nothing
+else takes in a file that differs: no command does it by itself.
+
+What you do yourself needs no extra step:
+
+- ticks and notes in §6, and anything else in `SUMMARY.md` outside §9. In §9 too, as
+  long as it has no outcome. Record the outcome with `pdca signoff`: one written by hand
+  reads the same as a forged one, and holds the bundle;
+- a changed `brief.md`, commit message, PR body or `publish.json`;
+- a file you take away: the bundle goes back to the beat that makes it.
+
+A driver killed in the moment it archives an attempt for an iterate can leave the bundle held
+with nothing wrong in it. Delete the `.seal` file, as above.
+
+A `patch.diff` you edit by hand does hold the bundle. Delete the `.seal` file if you
+mean it.
+
+**A bundle without digests reads as its files say.** That is one an older harness made,
+or one you cloned. It gets them when the driver next starts a gate row, a builder, a
+sizer or a sign-off session on it, from what is there then. The digests belong to one
+host, like the records. So if you pull a bundle that changed on another host over one
+that has digests here, it is held: delete its `.seal` file once you have looked at it.
+
+**What the digests do not cover:**
+
+- **A process that edits the digests too.** Gate rows run as the driver's own user, so
+  one that looks for the `.seal` file can change or delete it, and plant an accept that
+  is then believed. This is a known limit, not closed: it needs confined gate rows. The
+  digests stop a stray or a simple late write, not a row that knows the harness.
+- **A tick in §6, or a `signoff-decision`**: neither shows who wrote it (#1332). A late
+  process can also change or hide a §6 row.
+- **The files that inform you but decide no state**: the reviews, `build-notes.md`,
+  `gate-logs/`, `check-gates.md`, the commit message and the PR body. And
+  `publish.json` and `stack-base`, which name the PR and the base: merge mode merges the
+  PR that `publish.json` names, and `revert` closes it.
+- **Another bundle** than the one the process was started for, where that one has no
+  digests (#1331).
 
 #### What commands do with a held bundle
 
@@ -1538,7 +1600,8 @@ and a Check that starts afresh removes what an earlier one left before its
 first gate runs. A leaf whose earlier record cannot be removed is not run. The
 record is a file in the bundle, so an unconfined leaf can write to it. Check
 writes the leaf's entry again when the leaf is done, but nothing guards the
-file after that (#1289).
+file after that: the [digests](#evidence-written-after-the-last-comparison) do not cover
+it.
 
 When a piece of such a leaf's `argv` names Claude Code (a word whose last part
 is `claude`, or one holding `@anthropic-ai/claude-code`), a stderr warning says

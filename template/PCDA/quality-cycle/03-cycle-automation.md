@@ -202,7 +202,9 @@ Two more processes can write a bundle later on, and the driver compares it aroun
 
 **A driver can die before it has compared.** So before it starts any of the four, it writes a small record beside the bundle that a comparison is owed, and removes it once that is made and clean. If a record is left and the bundle differs from it, the bundle reads `HELD`. No command then takes its files for evidence, does anything on the host for it, or changes it. A human releases it, by putting the files right or by deleting the record. If nothing differs, a re-run goes on as after any crash.
 
-What this does not cover: files have no provenance of their own. So these stay open: what a process writes after the driver's last comparison, a write into another bundle, a gate row that edits the record itself, and who really approved a tick or a decision that a session wrote.
+**A process can outlive every comparison.** So the driver also keeps, outside the bundle, a digest of the evidence that decides the state and that it wrote or took in itself: the patch, the close marker, the gate result, and §9 once it has an outcome. If one of them appears or changes later, the bundle reads `HELD` too. A human's ticks, notes and brief are not covered, and need no extra step.
+
+What this does not cover: a gate row that edits the record or the digests themselves, since rows run as the driver's own user; a late write to a file that decides no state; a write into another bundle; and who really approved a tick or a decision that a session wrote.
 
 ## Where it runs: local driver + CI re-confirmation
 
