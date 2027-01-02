@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import act as act_mod
+from . import architecture
 from . import rubric as rubric_mod
 from . import sizing, split
 from . import assemble
@@ -2070,6 +2071,7 @@ def _plan_prompt(cfg: Config, csv: str | None, d: Path) -> str:
         "every backticked External-dependencies token registered in [[doctor.checks]] "
         "with its detect cmd passing. `/handoff` is your self-check; when the session "
         "ends, the driver reports anything still unmet to the human."
+        + architecture.prompt(cfg)
     )
 
 
@@ -2323,6 +2325,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
             "written, verify it with `/handoff issue_<id>` (ids required, one bundle per "
             "invocation). That is your self-check; when the session ends, the driver "
             "re-checks every listed bundle and reports anything unmet to the human."
+            + architecture.prompt(cfg, each="each brief")
         )
     tracker_csv = csv or cfg.tracker_export_csv
     src = f"the tracker export at '{tracker_csv}'" if tracker_csv \
@@ -2340,6 +2343,7 @@ def _plan_batch_prompt(cfg: Config, csv: str | None, ids: list[str] | None = Non
         "— the driver cannot know mid-session choices, so the passing /handoff runs are "
         "how the session names its work; if none passed, the driver tells the human "
         "when the session ends)."
+        + architecture.prompt(cfg, each="each brief")
     )
 
 
@@ -3225,6 +3229,7 @@ def _split_prompt(d: Path, cfg: Config) -> str:
         "exactly as the template writes them: a child body is a full draft brief and may "
         "contain arbitrary headings and fenced code, so nothing that could appear inside a "
         "child can mark its edge."
+        + architecture.prompt(cfg, each="each child's brief")
     )
 
 
@@ -6298,6 +6303,14 @@ _REVIEW_PROMPT = (
 )
 
 
+def _reviewer_prompt(d: Path, cfg: Config) -> str:
+    """The whole prompt of bundle ``d``'s reviewer. The closing instruction goes AFTER the
+    project rubric (#541), so it is the last thing the reviewer reads, rubric or not."""
+    return (_REVIEW_PROMPT + architecture.for_reviewer(d / "brief.md")
+            + rubric_mod.for_reviewer(d, cfg)
+            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"))
+
+
 def _reviewer_target(d: Path, cfg: Config) -> Path | None:
     """The local target checkout the reviewer grounds its citations on, or None (#75/#120).
 
@@ -6712,11 +6725,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> bool:
             failed_reason="reviewer leaf failed",
             empty_reason=empty, explain=_sandbox_account(bash, empty),
         ).run(
-            # The closing instruction goes AFTER the project rubric (#541), so it is the
-            # last thing the reviewer reads, rubric or not.
-            reviewer, sandbox,
-            _REVIEW_PROMPT + rubric_mod.for_reviewer(d, cfg)
-            + _COMPLETION_INSTRUCTION.format(artifact="check-review.md"),
+            reviewer, sandbox, _reviewer_prompt(d, cfg),
             error_log=error_log,
             label=f"Check review {d.name}",
             status=lambda: progress.bundle_activity(sandbox, ("check-review.md",)),
@@ -6904,6 +6913,8 @@ def _stub_review(d: Path, cfg: Config) -> None:
     for elem, label, _kind, _oracle in gates.canonical_elements():
         verdict = "NEEDS-HUMAN" if elem == "V" else "PASS"
         rows.append(f"| {label} | {verdict} | {_STUB_BASIS.get(elem, '')} |")
+    if architecture.for_reviewer(d / "brief.md"):
+        rows.append(f"| {architecture.LABEL} | PASS | stub: not compared |")
     (d / "check-review.md").write_text(
         "# Cross-vendor reviewer (advisory, artifact-only)\n\n"
         f"Reviewer family: {cfg.reviewer.family or 'stub'}. "
@@ -8047,7 +8058,7 @@ def _plan_revision_prompt(cfg: Config, bundles: list[Path]) -> str:
         "either revise brief.md in place to address a finding, or append a short "
         "`Plan-review response:` line under the brief stating why the brief stands. "
         "Keep the parsed `- **Label:** value` field shape. One pass, no new bundles.\n"
-        + per_bundle
+        + per_bundle + architecture.prompt(cfg, each="each brief")
     )
 
 
