@@ -86,6 +86,20 @@ recognise — an unmarked message, another family's stream, an unparseable line 
 than guess; re-running the greps above is how a maintainer checks whether the two shapes
 it does know are still emitted.
 
+### Codex (issue #1126)
+
+**Observed** with codex-cli 0.180.0 `exec --json`, pointed at a local stub of the Responses
+API; each run exited 1 and named the cause nowhere on stderr. No fixture file: the tests
+build these records inline.
+
+* a 400, and a `response.failed` event, both with code `cyber_policy`:
+  `{"type":"error","message":"<the provider's text>"}`, then
+  `{"type":"turn.failed","error":{"message":"<the same text>"}}`. The provider's `code` is on
+  neither event, so only the prose reaches the log;
+* a 500, with two stream retries allowed: `{"type":"error","message":"Reconnecting... 1/2
+  (…)"}`, the same with `2/2`, then the `error` and `turn.failed` pair. So an `error` alone
+  does not mean the turn failed.
+
 ## Classifying the report (issue #539)
 
 The claims `progress._reports_transient_cause`, `progress._is_main_session_work` and

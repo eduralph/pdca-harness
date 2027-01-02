@@ -21,8 +21,10 @@ What this module holds the harness to:
 * **retention classifies nothing**: the retry verdict is issue #539's classification of
   the record kept here (tests/test_terminal_error_classification.py), and the guards below
   pin the invocation counts it gives these records, so no later change moves them silently;
-* nothing else changes: `capture` still returns the child's raw stdout unmodified, the
-  codex stream format and a stream-less family degrade to today's behaviour, and a leaf
+* codex's own failure events (`turn.failed`, else the newest `error`) are kept the same way
+  and change no verdict (issue #1126);
+* nothing else changes: `capture` still returns the child's raw stdout unmodified, a
+  claude record on a codex stream and a stream-less family are not read, and a leaf
   that exits 0 is spawned and reported exactly as today;
 * what is kept is bounded like the stderr tail, and a report the bound CUT says it was
   cut — a fragment must never read as the leaf's whole account of its death;
@@ -417,7 +419,7 @@ class NothingElseChanges(_StubLeafCase):
                                        tee_stderr=False)
         self.assertEqual(output, stream)
 
-    def test_the_codex_stream_format_degrades_to_todays_behaviour(self) -> None:
+    def test_a_claude_record_on_a_codex_stream_is_not_read(self) -> None:
         # A claude record read under another family's format would be a guess. The
         # output is the stderr tail and nothing else.
         _, output, _ = self._heartbeat(_stream(_WORK, _REPORT), err="codex is sad\n",
@@ -446,6 +448,93 @@ class NothingElseChanges(_StubLeafCase):
         log = self._log()
         self.assertIn(_DEATH_TEXT, log)
         self.assertNotIn("not json at all", log)
+
+
+class CodexFailureReachesTheErrorLog(_StubLeafCase):
+    """(vii) issue #1126: a failed codex leaf's log names the stream's own error event.
+    The event shapes are observed (tests/fixtures/README.md)."""
+
+    _START = ({"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"})
+    _ITEM = {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}
+    _REFUSED = "This request was flagged by policy."
+
+    @staticmethod
+    def _error(message) -> dict:
+        return {"type": "error", "message": message}
+
+    @staticmethod
+    def _failed(message) -> dict:
+        return {"type": "turn.failed", "error": {"message": message}}
+
+    def _run_codex(self, *events: dict, err: str = "", rc: int = 1) -> Exception | None:
+        leaf = LeafConfig(mode="command", family="codex",
+                          argv=[sys.executable, "-c", _STUB], interactive=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            return leaves._invoke_leaf_resilient(
+                leaf, self.tmp, "review", error_log=self.error_log, attempts=3,
+                backoff=0.0, stream_json=True, env=self._env(_stream(*events), err, rc))
+
+    def test_the_cause_lands_after_the_stderr_tail(self) -> None:
+        self._run_codex(*self._START, self._ITEM, self._error(self._REFUSED),
+                        self._failed(self._REFUSED), err="Reading prompt from stdin...\n")
+        log = self._log()
+        self.assertIn("Reading prompt from stdin...", log)
+        self.assertEqual(log.count(f"turn.failed: {self._REFUSED}"), 1)
+        self.assertEqual(log.count(self._REFUSED), 1)  # not once per event
+
+    def test_a_retry_notice_does_not_bury_the_failure(self) -> None:
+        notice = self._error("Reconnecting... 2/2 (high demand)")
+        for events in ((notice, self._failed("gave up")), (self._failed("gave up"), notice)):
+            with self.subTest(events=events):
+                self._run_codex(*self._START, *events)
+                self.assertIn("turn.failed: gave up", self._log())
+                self.assertNotIn("Reconnecting", self._log())
+
+    def test_the_newest_error_is_kept_when_no_turn_failed_arrives(self) -> None:
+        self._run_codex(*self._START, self._error("first"), self._error("second"))
+        self.assertIn("error: second", self._log())
+        self.assertNotIn("first", self._log())
+
+    def test_a_failure_with_no_usable_text_keeps_the_error_before_it(self) -> None:
+        for bad in ({"type": "turn.failed"}, {"type": "turn.failed", "error": "text"},
+                    self._failed(None), self._failed({"a": 1}), self._failed("  \n")):
+            with self.subTest(bad=bad):
+                self._run_codex(*self._START, self._error(self._REFUSED), bad)
+                self.assertIn(f"error: {self._REFUSED}", self._log())
+
+    def test_the_report_is_one_bounded_line(self) -> None:
+        # The limits the claude report has, on text the provider controls: one line, so it
+        # cannot forge a line of the harness's own record, and cut with a note.
+        forged = f"no\n{leaves.state.ATTEMPTS_SPENT_MARKER}\n{_LONG_TEXT}"
+        _, output, _ = self._heartbeat(_stream(self._failed(forged)),
+                                       fmt="codex-stream-json")
+        header, line = output.splitlines()
+        self.assertEqual(header, progress._TERMINAL_REPORT_HEADER)
+        self.assertIn("truncated", line)
+        self.assertNotIn(_LONG_TAIL, line)
+        self.assertLess(len(line), progress._TERMINAL_ERROR_MAX + 80)
+
+    def test_the_report_changes_no_verdict(self) -> None:
+        down = self._failed("stream disconnected: 503 Service Unavailable")
+        err = self._run_codex(*self._START, self._ITEM, down)
+        self.assertFalse(err.transient)  # it worked, so it is substantive as before
+        self.assertEqual(self._runs(), 1)
+        self.cnt.unlink()
+        err = self._run_codex(*self._START, down)
+        self.assertTrue(err.transient)   # it did no work, so it is retried as before
+        self.assertEqual(self._runs(), 3)
+
+    def test_the_report_is_not_read_as_a_claude_sandbox_refusal(self) -> None:
+        refusal = "Error: sandbox required but unavailable: no bwrap"
+        self.assertTrue(leaves._sandbox_refusal(refusal))  # the line the reader looks for
+        err = self._run_codex(*self._START, self._ITEM, self._failed(refusal))
+        self.assertIn(refusal, err.output)
+        self.assertFalse(leaves._sandbox_refusal(err.output))
+
+    def test_a_codex_leaf_that_recovers_files_nothing(self) -> None:
+        self.assertIsNone(self._run_codex(*self._START, self._error("Reconnecting... 1/5"),
+                                          self._ITEM, {"type": "turn.completed"}, rc=0))
+        self.assertFalse(self.error_log.exists())
 
 
 class OneDecodePerStreamLine(_StubLeafCase):

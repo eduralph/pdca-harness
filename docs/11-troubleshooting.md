@@ -380,6 +380,13 @@ loads project settings only, the policy the harness seeds, exemption or not
 settings (`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) is not seen. Move it into
 the environment. The error is in the bundle's `*.error.log`.
 
+**A claude or codex leaf failed and you want the cause.** Open its `*.error.log`
+in the bundle. Each attempt holds the end of the CLI's stderr and, under
+`----- leaf stream report -----`, the last failure the CLI reported on its event
+stream, cut at 500 characters. For codex that is its `turn.failed` event, or its
+last `error` event when there was none. Codex passes on the provider's message
+but can drop its error code. The text is not redacted: read it before you share it.
+
 **§6 says a claude (or no-family) Check leaf did not run, and its error log
 says "not spawned".** The harness did not start it. The log names why: a word
 of its `argv` outside the shapes the harness can confine, with its position
