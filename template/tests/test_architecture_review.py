@@ -56,9 +56,21 @@ class TheRowIsAskedFor(unittest.TestCase):
         for name, field in {"absent": "", "empty": "- **Architecture:**\n",
                             "a placeholder": "- **Architecture:** <the layers>\n",
                             "the template": architecture.template() + "\n",
+                            "every part empty": "- **Architecture:**\n" + "".join(
+                                f"  - **{name}:**\n" for name, _hint in architecture.PARTS),
                             "quoted": f"```\n{FIELD}```\n"}.items():
             with self.subTest(name):
                 self.assertEqual(self.prompt(field), was)
+
+    def test_a_field_in_prose_is_compared_too(self) -> None:
+        self.assertIn("One more row", self.prompt("- **Architecture:** all in Records\n"))
+
+    def test_the_offline_stub_writes_the_same_table(self) -> None:
+        for field, rows in ((FIELD, 1), ("", 0)):
+            self.prompt(field)
+            leaves._stub_review(self.d, self.cfg)
+            review = (self.d / "check-review.md").read_text(encoding="utf-8")
+            self.assertEqual(review.count("\n| Architecture | PASS |"), rows)
 
     def test_no_brief_asks_for_no_row(self) -> None:
         self.assertEqual(architecture.for_reviewer(self.d / "brief.md"), "")

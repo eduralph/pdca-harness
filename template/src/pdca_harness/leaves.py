@@ -6860,6 +6860,8 @@ def _stub_review(d: Path, cfg: Config) -> None:
     for elem, label, _kind, _oracle in gates.canonical_elements():
         verdict = "NEEDS-HUMAN" if elem == "V" else "PASS"
         rows.append(f"| {label} | {verdict} | {_STUB_BASIS.get(elem, '')} |")
+    if architecture.for_reviewer(d / "brief.md"):
+        rows.append(f"| {architecture.LABEL} | PASS | stub: not compared |")
     (d / "check-review.md").write_text(
         "# Cross-vendor reviewer (advisory, artifact-only)\n\n"
         f"Reviewer family: {cfg.reviewer.family or 'stub'}. "

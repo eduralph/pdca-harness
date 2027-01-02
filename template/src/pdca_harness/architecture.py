@@ -100,8 +100,8 @@ def for_reviewer(brief_path: Path) -> str:
     when the setting changed after Plan. The row's Item is no 5/5/1 label, so
     :mod:`assemble` reads a NEEDS-HUMAN on it as the human's, which no rebuild answers."""
     field = value(brief_path) if brief_path.exists() else ""
-    parts = [(brief._block_for(field, name.lower()) or "").strip() for name, _hint in PARTS]
-    declared = [p for p in parts if p] or [field]
+    parts = [brief._block_for(field, name.lower()) for name, _hint in PARTS]
+    declared = [p.strip() for p in parts if p is not None] or [field]   # or prose, no parts
     if all(_unfilled(p) for p in declared):
         return ""
     return (
