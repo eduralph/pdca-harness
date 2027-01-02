@@ -20,7 +20,7 @@ module is listed once, with its line count at `02a45db`.
 
 | Target layer | Modules today (lines) | Responsibility |
 |---|---|---|
-| Records | `state.py` (562), `brief.py` (382), `signoff.py` (631), `assemble.py` (1,297), `rubric.py` (282), `record.py` (229), `hold.py` (720), `usage.py` (196) | Read state from files; say which bundles a run or an unfinished beat holds; say which beat owns which bundle file (`state.EVIDENCE_OWNERS`); parse briefs and §6/§9; assemble `SUMMARY.md`; commit finished bundles; append each leaf attempt's token usage to the bundle's `usage.jsonl`. |
+| Records | `state.py` (562), `brief.py` (382), `signoff.py` (631), `assemble.py` (1,297), `rubric.py` (282), `record.py` (229), `hold.py` (720), `unfinished.py` (1,505 at `ac0a9a0`), `evidence.py` (381 at `b522260`), `usage.py` (196 when added) | Read state from files; say which bundles a run or an unfinished beat holds, from the record of a beat that could write a bundle and was not judged yet (`unfinished`, ADR-0026) and the digests of a bundle's evidence (`evidence`, ADR-0027); say which beat owns which bundle file (`state.EVIDENCE_OWNERS`); parse briefs and §6/§9; assemble `SUMMARY.md`; commit finished bundles; append each leaf attempt's token usage to the bundle's `usage.jsonl`. |
 | Machine | `driver.py` (535), `flow.py` (5,601) | Advance a bundle one beat (`driver`); run whole batches (`flow`). Two drivers exist for one state machine (`flow.flow` and `flow_ids`). |
 | Effects | `leaves.py` (8,254), `do_safety.py` (1,961), `leaf_confine.py` (1,678), `publisher_confine.py` (554), `checkout_baseline.py` (824), `gates.py` (2,110), `progress.py` (1,355), `worktree.py` (1,595), `publish.py` (1,823), `targets.py` (55), `sources.py` (324), `families.py` (892), `drive_claim.py` (305), `sweep.py` (431), `lane.py` (28), `guard.py` (91) | Invoke model CLIs with heartbeat and memory caps (`leaves`); stage, copy in and put back what a builder touches (`do_safety`); confine the Check leaves (`leaf_confine`) and the publisher (`publisher_confine`); read a target checkout's git configuration and hooks around a publisher session (`checkout_baseline`); run gates and refuse a run that wrote to its bundle; manage worktrees and lane git; resolve a brief's target and open draft PRs; fetch tracker sources; per-bundle claims; which lane a thread drives; the environment that puts the STOP-discipline guard in front of a leaf. |
 | Roles | prompts and stubs inside `leaves.py`; `agents/*.md` in the template | What each leaf is told and what it may see. |
@@ -61,8 +61,8 @@ sign-off, and the rule that a gate run records only what the driver captured (#9
 import cycle, most of them of `publish`, which imports `leaves` when it loads. Calls also run
 against the layers: `rubric` (Records) calls `publish` and `worktree` (Effects). Steps 2–4 of the
 migration remove the cycles by giving each layer one direction of call; #1224 asks for a
-check that the upward imports can only shrink, and #1223 for one that fails when a module
-has no row in the table above.
+check that the upward imports can only shrink, and `docs-check` fails when a module has
+no row in the table above (`.github/docs-check/module_rows.py`).
 
 ## 5.2 Build-time components
 
