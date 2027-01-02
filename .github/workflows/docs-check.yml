@@ -10,9 +10,10 @@ name: docs-check
 # a required status check (a path-filtered workflow would never report on PRs
 # that don't touch docs/, blocking their merge).
 #
-# It also runs the two checkers in .github/docs-check/ (shared with eduralph/project-template):
-# docs_links.py (every relative link points at a tracked file) and adr_index.py
-# (docs/design/adr/README.md matches the ADRs' frontmatter).
+# It also runs the checkers in .github/docs-check/. Two are shared with
+# eduralph/project-template: docs_links.py (every relative link points at a tracked file)
+# and adr_index.py (docs/design/adr/README.md matches the ADRs' frontmatter). module_rows.py
+# is this repository's own: every module of the package has a row in architecture §5.
 
 on:
   pull_request:
@@ -73,6 +74,19 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           CHECKER: .github/docs-check/adr_index.py
+        run: |
+          set -euo pipefail
+          if git cat-file -e "$BASE:$CHECKER" 2>/dev/null; then
+            echo "Running $CHECKER from the base commit $BASE"
+            git show "$BASE:$CHECKER" | python3 -I -
+          else
+            echo "$CHECKER is not on the base; running the PR's copy"
+            python3 -I "$CHECKER"
+          fi
+      - name: Every module has a row in architecture §5
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          CHECKER: .github/docs-check/module_rows.py
         run: |
           set -euo pipefail
           if git cat-file -e "$BASE:$CHECKER" 2>/dev/null; then
