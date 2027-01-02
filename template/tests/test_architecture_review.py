@@ -63,7 +63,10 @@ class TheRowIsAskedFor(unittest.TestCase):
                 self.assertEqual(self.prompt(field), was)
 
     def test_a_field_in_prose_is_compared_too(self) -> None:
-        self.assertIn("One more row", self.prompt("- **Architecture:** all in Records\n"))
+        for rest in ("", "  - **Adds:** <none or dependencies>\n"):
+            with self.subTest(rest):
+                self.assertIn("One more row",
+                              self.prompt("- **Architecture:** all in Records\n" + rest))
 
     def test_the_offline_stub_writes_the_same_table(self) -> None:
         for field, rows in ((FIELD, 1), ("", 0)):
@@ -98,6 +101,11 @@ class AMismatchIsTheHumans(unittest.TestCase):
         items = self.items("NEEDS-HUMAN", c4="NEEDS-HUMAN")
         self.assertTrue(autoiterate.eligible(items))     # for C4, not for this row
         self.assertEqual(autoiterate.deferrable(items), [f"Architecture — {MISMATCH}"])
+
+    def test_the_rows_label_does_not_make_two_findings_one(self) -> None:
+        # An edited tick retires the deferred finding it matches, and no other (#409).
+        self.assertFalse(autoiterate._same_finding("Architecture — missing docs/api.md:1",
+                                                   "Architecture — missing tests/db.py:9"))
 
     def test_a_match_raises_nothing(self) -> None:
         self.assertEqual([i.kind for i in self.items("PASS")], [assemble.STANDING])

@@ -101,7 +101,9 @@ def for_reviewer(brief_path: Path) -> str:
     :mod:`assemble` reads a NEEDS-HUMAN on it as the human's, which no rebuild answers."""
     field = value(brief_path) if brief_path.exists() else ""
     parts = [brief._block_for(field, name.lower()) for name, _hint in PARTS]
-    declared = [p.strip() for p in parts if p is not None] or [field]   # or prose, no parts
+    declared = [p.strip() for p in parts if p is not None]
+    if not declared or not field.startswith("-"):
+        declared.append(field)      # prose, in place of the parts or in front of them
     if all(_unfilled(p) for p in declared):
         return ""
     return (

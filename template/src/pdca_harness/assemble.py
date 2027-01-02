@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import brief, doctor, signoff, size_signal, state
+from . import architecture, brief, doctor, signoff, size_signal, state
 from .config import Config
 from .gates import PENDING, canonical_elements, pending_item
 from .leaf_confine import _quoted
@@ -246,13 +246,13 @@ def _is_advisory_unavailable(text: str, leaf: str) -> bool:
 
 
 # Every label this module renders IN FRONT of a finding, as `<label> — <text>`: a verdict-table
-# row's canonical 5/5/1 Item cell (`_needs_human`) and a placeholder's leaf-status label
+# row's canonical 5/5/1 Item cell (`_needs_human`), the `Architecture` row's (#1228) and a placeholder's leaf-status label
 # (`_items_from_artifact`). A label says where a finding came from — its element, or why its
 # leaf returned no verdict — not what the finding says, so two §6 rows that share one are not
 # thereby the same finding. `autoiterate._same_finding` compares rows past the labels they
 # share (#409).
 FINDING_LABELS = (tuple(label for _e, label, _kind, _oracle in canonical_elements())
-                  + tuple(_LEAF_STATUS_LABEL.values()))
+                  + (architecture.LABEL,) + tuple(_LEAF_STATUS_LABEL.values()))
 
 
 def leaf_status(artifact_text: str) -> str:
