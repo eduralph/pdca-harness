@@ -47,6 +47,7 @@ upstreams the ones proven there since its v0.59.0 render, and step 5 adds `pdca_
 | Workflow rules (pinned actions, no persisted credentials, least permissions) | `python3 -m unittest tests.test_workflows` | `render-check.yml` |
 | Docs lint, site link check, relative links and the ADR index | `lint_docs.py`, `render_site.py --check`, `.github/docs-check/` | `.github/workflows/docs-check.yml` |
 | Frozen design documents are not edited | — | `.github/workflows/docs-immutability.yml` |
+| The countable exit gates of the migration ([§9.4](09-build-order-and-roadmap.md#94-the-migration)), against a baseline that may only get better | `python3 -m unittest tests.test_exit_gates` | `render-check.yml` |
 | PR has a linked issue | — | `.github/workflows/require-linked-issue.yml` |
 | Every commit is signed off | — | `.github/workflows/dco.yml` |
 | Stack mode on real GitHub | `python3 tools/live/stack_mode_live.py …` | By hand, on the private sandbox repository; never in CI |

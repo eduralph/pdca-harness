@@ -113,6 +113,12 @@ flowchart LR
 | 5 Policies + outcomes | #714 | 0.67 | 0013, 0014 | wyrd's local patches expressible as `pdca_ext/` policies; `pdca flow` exits non-zero on a held or failed bundle. |
 | 6 Orchestration strategies | #715 | 0.70 | 0015 | Every open stack-mode issue closed by an invariant or reproduced by a generated case. |
 
+Where the countable part of each gate stands today is in `tests/exit_gate_baseline.json`: the
+uses of the four parsers (step 1) and of `subprocess` (step 2), the lines of `leaves.py`
+(step 3) and of `_drive_and_act`, whether `flow.flow` exists (step 4), and the calls of
+`_isolate` (step 5). `tests/test_exit_gates.py` fails when one gets worse, and holds a step
+whose counts are met to its gate (#1226). Step 6 has nothing to count.
+
 No step has opened; ADRs 0009–0015 are still planned. Steps 1 and 2 are on the current
 milestone, and neither has its ADR yet, nor step 1 its bundle-format spec.
 

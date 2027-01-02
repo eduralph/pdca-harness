@@ -59,6 +59,11 @@ jobs:
       - name: Workflows pin their actions and keep no credentials
         run: python -m unittest tests.test_workflows -v
 
+      # Reads the driver's source only (no copier). On a failure it prints the command that
+      # updates the baseline.
+      - name: The migration's exit gates only get nearer
+        run: python -m unittest tests.test_exit_gates -v
+
       # Reads the guard files only (no copier), so plain unittest reports it truthfully.
       - name: Template ships the same secret guard as the repo
         run: python -m unittest tests.test_secret_guard_sync -v
