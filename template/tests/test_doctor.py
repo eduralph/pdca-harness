@@ -796,11 +796,9 @@ class SandboxDeps(unittest.TestCase):
         self.assertEqual(rc, 0)
 
     def test_posture_a_claude_plan_advisory_in_a_refused_environment_is_required(self) -> None:
-        # The plan runner spawns its leaf in the flow's environment and, unlike a Check leaf,
-        # refuses no variable there. `CLAUDE_CODE_RESTRICTED` stops Claude Code loading the
-        # seeded project settings, so that leaf would run with no sandbox at all, and
-        # `NODE_OPTIONS` is the other variable a Check leaf is refused for. Neither row is OK
-        # and, as for the refused Check leaf, a recorded reason does not soften it.
+        # The plan runner refuses its leaf for the variables a Check leaf is refused for (#1069):
+        # under either the seeded policy may not hold. Neither row is OK and, as for the refused
+        # Check leaf, a recorded reason does not soften it.
         plan = ('[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
                 'family = "claude"\nargv = ["claude", "-p"]\n')
         for extra in ("", "[leaves.sandbox]\n" + self._WITH_REASON):

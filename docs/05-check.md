@@ -1422,6 +1422,16 @@ flow's `PATH`, and the flow's environment, except two variables that refuse
 the leaf: a non-empty `CLAUDE_CODE_RESTRICTED`, and any non-empty
 `NODE_OPTIONS`. The error log names the variable, never its value.
 
+**A claude plan reviewer is held to the same rules** (issue #1069): a
+`[[leaves.plan_advisory]]` leaf with `family = "claude"`, or with a family
+of your own whose table sets `settings_scope_argv`, runs only in one of the
+shapes above, on the built-in profile, with no `model`, `effort` or `agent`
+that starts with `-`, and in an environment that sets neither variable.
+Otherwise it is not run: `plan-advisory-<id>.error.log` says why, and its
+artifact is a `startup-empty` placeholder. A plan reviewer of any other
+family, or with none, is seeded no policy, so none of this reads it; `pdca
+doctor` reports that it is not confined.
+
 **When a leaf is not run.** The settled `check-review.error.log` (or
 `check-advisory-<id>.error.log`) says why, and the placeholder files it as
 `startup-empty`, like a missing binary: §6 shows "leaf did not run".
@@ -1948,11 +1958,8 @@ The row is then a `WARN` quoting your reason, and `pdca doctor --strict` still
 fails on it: a recorded reason accepts a weaker sandbox, it does not make it
 OK. A non-string or blank `posture_reason` counts as absent, with a `config:`
 line on stderr. A claude or codex leaf the harness will not spawn stays
-`MISSING` whatever the reason says. So does a claude plan reviewer while the
-flow's environment sets `CLAUDE_CODE_RESTRICTED` or `NODE_OPTIONS`, the two
-variables that refuse a Check leaf ([the trust boundary](#the-leaf-sandbox)):
-the plan runner still spawns it, and its seed does not hold there. Unset the
-variable for the flow.
+`MISSING` whatever the reason says, a claude plan reviewer
+([the same rules](#the-leaf-sandbox)) included.
 
 Both are moot against a **root-owned** daemon, mind: anything that can talk to
 that socket can start a container with `-v /:/host`, so the filesystem
