@@ -1,5 +1,5 @@
 {
-  "_comment": "Labels for issue priority triage (ADR-0017). The triage workflow creates any that are missing; it never edits or deletes an existing label. Descriptions stay within GitHub's 100-character limit. Owners map an area to the GitHub login assigned when an issue has no assignee; \"*\" is the fallback.",
+  "_comment": "Labels for issue priority triage (ADR-0017). The triage workflow creates any that are missing; it never edits or deletes an existing label. Labels under maintainer are set by a person; the workflow creates them but never adds them to an issue (ADR-0027). Descriptions stay within GitHub's 100-character limit. Owners map an area to the GitHub login assigned when an issue has no assignee; \"*\" is the fallback.",
   "severity": {
     "sev:critical": {"color": "B60205", "description": "A model writes the decision, unevidenced sign-off, gate reports a pass it did not run (ADR-0017)"},
     "sev:major": {"color": "D93F0B", "description": "Bundle state misread, guard or decorrelation off, update breaks an instance, driver crash"},
@@ -36,6 +36,9 @@
   },
   "other": {
     "needs-triage": {"color": "EDEDED", "description": "Severity or reach could not be placed; see the triage comment (ADR-0017)"}
+  },
+  "maintainer": {
+    "roadmap": {"color": "0E8A16", "description": "A roadmap step other planned work waits for: at least P1. Set by a maintainer only (ADR-0027)"}
   },
   "owners": {
     "*": "eduralph"

@@ -1,6 +1,7 @@
 name: Issue priority
 
-# Issue priority triage under ADR-0017 (rules in sections 1-4, this workflow in 5). Not
+# Issue priority triage under ADR-0017 (rules in sections 1-4, this workflow in 5) and
+# ADR-0027 (the `roadmap` label, which a maintainer sets and this workflow only reads). Not
 # to be confused with the harness's review-finding triage (template/src/pdca_harness/
 # triage.py), which this file has nothing to do with. When an issue has no `priority:*`
 # label, .github/triage/triage_priority.py asks Claude once to classify it, then sets

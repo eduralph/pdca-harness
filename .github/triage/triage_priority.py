@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated issue priority triage (ADR-0017 sections 4 and 5).
+"""Automated issue priority triage (ADR-0017 sections 4 and 5, ADR-0027).
 
 Repository CI tooling, not part of the rendered driver: ADR-0008's stdlib-only rule binds
 template/src/pdca_harness/, so this script may use the hash-pinned Anthropic SDK. It is
@@ -17,8 +17,8 @@ scopes the token's permissions per job (ADR-0017 sections 4 and 5):
 
 For each issue that has no `priority:*` label, the model returns a JSON verdict (type,
 severity, reach, area, flags, the review priority of a deferred finding). The priority
-is computed HERE from ADR-0017's table and overrides, never by the model. The model has
-no tools. The script never sets a milestone, and withholds any reason that repeats the
+is computed HERE from ADR-0017's table and overrides and from the `roadmap` label a
+maintainer sets (ADR-0027), never by the model. The model has no tools. The script never sets a milestone, and withholds any reason that repeats the
 issue's own text, so a log line, hostname or key pasted into a report is not copied into
 the comment. A report that looks like an undisclosed vulnerability is labelled but not
 restated (ADR-0017 section 4).
@@ -82,9 +82,15 @@ FLOORS = {
     "security": (1, "security bug"),
     "decision_integrity": (1, "decision-integrity bug"),
 }
-# No label raises the priority: the repository has no `release-gating` label (ADR-0017
-# section 3). If one is introduced, the ADR says it should mean at least P1.
-LABEL_FLOORS: dict[str, tuple[int, str]] = {}
+# ADR-0027: the one label that raises the priority. A person sets it; the model is never
+# told that an issue has it, and the bot may not add it (the `maintainer` group below).
+LABEL_FLOORS: dict[str, tuple[int, str]] = {
+    "roadmap": (1, "roadmap step under ADR-0027"),
+}
+# The label groups in labels.json. The workflow creates what is missing in all of them, and
+# adds to an issue only labels of the first five.
+BOT_GROUPS = ("severity", "reach", "area", "priority", "other")
+LABEL_GROUPS = (*BOT_GROUPS, "maintainer")
 
 
 def load_config(path: Path = HERE / "labels.json") -> dict:
@@ -98,7 +104,7 @@ def area_names(config: dict) -> list[str]:
 def allowed_labels(config: dict) -> set[str]:
     """Every label the bot may add: the types plus the configured groups."""
     names = set(TYPES)
-    for group in ("severity", "reach", "area", "priority", "other"):
+    for group in BOT_GROUPS:
         names |= set(config[group])
     return names
 
@@ -187,7 +193,7 @@ def validate(verdict: dict, areas: list[str]) -> dict:
 
 def compute_priority(severity: str, reach: str, flags: dict[str, bool], review_priority: str,
                      existing_labels: set[str]) -> tuple[int, int, list[str]]:
-    """ADR-0017 sections 2 and 3. Returns (priority, table_priority, notes).
+    """ADR-0017 sections 2 and 3, and ADR-0027. Returns (priority, table_priority, notes).
 
     Order where the rules disagree (ADR-0017 does not say): the table, then a deferred
     review finding keeps the review's priority, then the floors."""
@@ -372,7 +378,10 @@ def build_plan(issue: Issue, verdict: dict, config: dict, *, model: str, usage: 
         rows.append(_row(f"reach:{verdict['reach']}", reasons["reach"]))
         why = f"{verdict['severity']} × {verdict['reach']} is P{base} in the ADR-0017 table."
         if notes:
-            why += " Then: " + "; ".join(notes) + f". {reasons['overrides']}"
+            why += " Then: " + "; ".join(notes) + "."
+            # The model explains only what it set itself, not the `roadmap` label.
+            if any(verdict["flags"].values()) or verdict["review_priority"] != "none":
+                why += f" {reasons['overrides']}"
         rows.append(_row(f"priority:P{prio}", why))
 
     if not issue.assignees:
@@ -570,7 +579,7 @@ def open_untriaged(repo: str, limit: int) -> list[int]:
 def ensure_labels(repo: str, config: dict) -> None:
     existing = {l["name"] for l in json.loads(gh("label", "list", "-R", repo, "--limit", "500",
                                                  "--json", "name"))}
-    for group in ("severity", "reach", "area", "priority", "other"):
+    for group in LABEL_GROUPS:
         for name, spec in config[group].items():
             if name not in existing:
                 gh("label", "create", name, "-R", repo, "--color", spec["color"],
