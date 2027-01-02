@@ -231,8 +231,11 @@ def same_vendor(reviewer: str, builder: str) -> bool | None:
 
 # ----------------------------------------------------------------------------
 # The codex Do builder's confinement, read from the argv it is launched with (#1031). Every
-# option below is from `codex exec --help` of codex-cli 0.172.0; `--yolo` is the one hidden
-# alias found by probing (`codex exec <alias> --help`), and clap infers no long-option prefix.
+# option below is from `codex exec --help` of codex-cli 0.172.0, but `--approvals-reviewer`, of
+# 0.180.0 (#1106); `--yolo` is the one hidden alias found by probing (`codex exec <alias>
+# --help`), and clap infers no long-option prefix. Options before `exec` count as those after
+# it: both versions hand a sandbox mode there on to `exec`, where a mode after it wins, and keep
+# a `--yolo` or `--approve-for-me` there in force (seen in the sessions they recorded).
 # ----------------------------------------------------------------------------
 #: Short option → its long name. A short option of these takes a value but ``-h`` / ``-V``.
 _CODEX_SHORT = {"c": "--config", "i": "--image", "m": "--model", "p": "--profile",
@@ -243,7 +246,7 @@ _CODEX_VALUED = frozenset({
     "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--image",
     "--model", "--local-provider", "--profile", "--sandbox", "--cd", "--add-dir",
     "--thread-source", "--cyber-access-program", "--output-schema", "--color",
-    "--output-last-message"})
+    "--output-last-message", "--approvals-reviewer"})
 #: The sandbox modes that confine: every other value (``danger-full-access``) does not.
 _CODEX_CONFINED_MODES = frozenset({"workspace-write", "read-only"})
 #: Options that switch codex's sandbox off or widen what it may do, each with why.
@@ -253,6 +256,7 @@ _CODEX_OFF = {
               "--dangerously-bypass-approvals-and-sandbox)",
     "--trust": "saves trust for the project, MCP commands outside the sandbox included",
     "--dangerously-bypass-hook-trust": "runs hooks without persisted hook trust",
+    "--approve-for-me": "has a model approve commands that ask to leave the sandbox",
     "--profile": "layers a config file of its own, which can set any sandbox",
     "--output-last-message": "writes a file wherever it names, outside the sandbox",
     "--remote": "runs commands under another server's policy",
@@ -263,6 +267,9 @@ CODEX_DIR_OPTIONS = ("--add-dir", "--cd")
 #: The temp-root keys a confined argv sets ``true`` (:attr:`FamilyProfile.temp_roots_off_argv`).
 _CODEX_TEMP_KEYS = ("sandbox_workspace_write.exclude_slash_tmp",
                     "sandbox_workspace_write.exclude_tmpdir_env_var")
+#: The config table `--trust` writes to. codex loads a trusted project's own `.codex/config.toml`,
+#: whose MCP commands run outside the sandbox. Any key in it counts, whatever it sets.
+_CODEX_TRUST_TABLE = "projects"
 #: A config key under the sandbox that leaves what it may write as it is.
 _CODEX_SANDBOX_OK = frozenset({"sandbox_workspace_write.network_access"})
 #: What marks any other config key as one that can switch the sandbox off or widen it.
@@ -387,9 +394,11 @@ def codex_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
     ``profile`` key; and no ``--`` with words after it, which would then be no options (one that
     ends the argv, an interactive seed's separator, cuts nothing off). So a key codex ignores is
     never taken for confinement, and one that could be meant as a sandbox key still counts
-    against it. A directory granted by :data:`CODEX_DIR_OPTIONS` is the caller's to judge
-    (:func:`codex_dirs`). Read from argv alone: what codex's config file says (its
-    ``writable_roots``) is not seen."""
+    against it. Nor is it confined when a model answers the approvals that let a command leave the
+    sandbox (``--approvals-reviewer`` / ``approvals_reviewer`` other than ``user``), or when it
+    sets a key in :data:`_CODEX_TRUST_TABLE` (#1106). A directory granted by
+    :data:`CODEX_DIR_OPTIONS` is the caller's to judge (:func:`codex_dirs`). Read from argv alone:
+    what codex's config file says (its ``writable_roots``) is not seen."""
     why: list[str] = []
     modes: list[str] = []           # every sandbox-mode signal, however its key is spelled
     read: list[str] = []            # …of them, those codex reads
@@ -404,6 +413,10 @@ def codex_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
         elif name == "--sandbox":
             modes.append(value or "")
             read.append(value or "")
+        elif name == "--approvals-reviewer":
+            if value != "user":
+                why.append(f"carries `{name}` with a reviewer other than `user`: it "
+                           f"{_CODEX_OFF['--approve-for-me']}")
         elif name in _CODEX_OFF:
             why.append(f"carries `{name}`: it {_CODEX_OFF[name]}")
         elif name == "--config":
@@ -422,6 +435,13 @@ def codex_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
                     ignored.append(exact)
                 elif raw == "true":
                     kept[folded] = True
+            elif folded == "approvals_reviewer":
+                if val != "user":
+                    why.append(f"overrides `{key}` with a reviewer other than `user`: it "
+                               f"{_CODEX_OFF['--approve-for-me']}")
+            elif folded.split(".")[0] == _CODEX_TRUST_TABLE:
+                why.append(f"overrides `{_CODEX_TRUST_TABLE}`, which can trust a project as "
+                           "`--trust` does, MCP commands outside the sandbox included")
             elif folded == "profile":
                 why.append(f"overrides `{key}`, which picks a config profile that can set any "
                            "sandbox")
@@ -491,9 +511,10 @@ class CodexCheckArgv(NamedTuple):
 def _codex_sets_policy(key: str) -> bool:
     """Whether a config key (or a feature's name) can replace a part of a Check leaf's policy:
     one on the sandbox, permissions, approvals, the commands' environment or their login shell,
-    or one that picks a config profile, which can hold any of them."""
+    one that picks a config profile, which can hold any of them, or one that can trust a project
+    (:data:`_CODEX_TRUST_TABLE`, #1106), whose own config then loads beside the policy."""
     folded = key.casefold()
-    return (folded.split(".")[0] in ("profile", "profiles")
+    return (folded.split(".")[0] in ("profile", "profiles", _CODEX_TRUST_TABLE)
             or any(word in folded for word in _CODEX_POLICY_WORDS))
 
 
