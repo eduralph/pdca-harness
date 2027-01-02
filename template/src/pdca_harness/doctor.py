@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -178,6 +179,108 @@ def _quota_free_gb(where: Path, *, runner=subprocess.run) -> float | None:
             if best is None or len(mnt) > best[0]:
                 best = (len(mnt), headroom)
     return best[1] if best else None
+
+
+def _temp_dir() -> Path:
+    """Where a run started from here puts its temporary files: ``$TMPDIR``, else ``/tmp``
+    (#1261).
+
+    Not ``tempfile.gettempdir()``: that tries each candidate by writing a file there, so with
+    ``/tmp`` full it answers ``/var/tmp``, and doctor would call the full one fine. ``mktemp``
+    in a gate and a leaf's CLI don't move on like that."""
+    named = os.environ.get("TMPDIR")
+    return Path(named or ("/tmp" if os.name == "posix" else tempfile.gettempdir()))
+
+
+def _on_tmpfs(where: Path, *, mounts: Path = Path("/proc/self/mounts")) -> bool:
+    """Is ``where`` on a tmpfs? The mount with the longest path above it decides, the last one
+    when two share a path. False where there is no ``/proc`` to say so."""
+    try:
+        target = os.path.realpath(where)
+        lines = mounts.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return False
+    best, kind = -1, ""
+    for line in lines:
+        fields = line.split(" ")
+        if len(fields) < 3:
+            continue
+        # The kernel writes a space, tab, newline or backslash in a path as `\\NNN`.
+        at = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[1])
+        if (target == at or target.startswith(at.rstrip("/") + "/")) and len(at) >= best:
+            best, kind = len(at), fields[2]
+    return kind == "tmpfs"
+
+
+def _temp_space(cfg: Config) -> tuple[str, str] | None:
+    """``(status, hint)`` for the filesystem a run's temporary files go to, or None when both
+    its floors are 0 (#1261). Free INODES count as well as bytes: a tmpfs is limited in both,
+    and runs out of inodes with half its bytes free. A filesystem that reports no inode total
+    (btrfs) has no such limit."""
+    floor_gb, floor_inodes = cfg.doctor_min_free_tmp_gb, cfg.doctor_min_free_tmp_inodes
+    if floor_gb <= 0 and floor_inodes <= 0:
+        return None
+    where = "the temp directory"   # until it is known: Windows can have no usable one
+    try:
+        where = _temp_dir()
+        if hasattr(os, "statvfs"):
+            st = os.statvfs(where)
+            gb = st.f_bavail * st.f_frsize / (1024 ** 3)
+            inodes = st.f_favail if st.f_files else None
+        else:  # Windows
+            gb, inodes = shutil.disk_usage(where).free / (1024 ** 3), None
+    except OSError as exc:
+        return WARN, f"could not stat {where}: {exc}"
+    env = ", ".join(f"{name}={os.environ[name]}" if os.environ.get(name) else f"{name} unset"
+                    for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"))
+    at = f"{where}{' (tmpfs)' if _on_tmpfs(where) else ''}; {env}"
+    if not os.path.isdir(where) or not os.access(where, os.W_OK | os.X_OK):
+        return WARN, f"not a directory this user can write: {at}"
+    if not where.is_absolute():
+        return WARN, ("TMPDIR is relative, so each gate and leaf reads it from its own "
+                      f"directory; set an absolute path: {at}")
+    low = []
+    if gb < floor_gb:
+        low.append(f"{gb:.1f} GiB free < {floor_gb:g} GiB threshold")
+    if inodes is not None and inodes < floor_inodes:
+        low.append(f"{inodes} inodes free < {floor_inodes} threshold")
+    if low:
+        return WARN, (f"{' and '.join(low)} at {at} — gates and leaves will fail with 'No space "
+                      "left on device', whatever the patch; clear it, or set TMPDIR to a "
+                      "directory on disk")
+    count = "no inode limit" if inodes is None else f"{inodes} inodes"
+    return OK, f"{gb:.1f} GiB, {count} free at {at}"
+
+
+def _temp_grant(cfg: Config) -> tuple[str, str] | None:
+    """``(status, hint)`` for whether the interactive claude leaves may use ``$TMPDIR``, or None
+    when it is unset or there is no such leaf (#1261): the planner, the sign-off and act, which
+    run in the project root and read its settings. Every other leaf is launched with a policy
+    or a directory of its own. ``make setup`` grants ``/tmp``, and
+    ``$TMPDIR`` when it is set then; a ``TMPDIR`` set later is in no
+    ``additionalDirectories``. Those are read where the leaves read them: the project's two
+    settings files and the user's. The project root needs no grant, being their cwd."""
+    named = os.environ.get("TMPDIR")
+    if not named or not any(leaf.mode == "command" and leaf.family.strip().lower() == "claude"
+                            for leaf in (cfg.planner, cfg.signoff, cfg.act)):
+        return None
+    user = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    granted = [str(cfg.root)]
+    for path in (cfg.root / ".claude" / "settings.json",
+                 cfg.root / ".claude" / "settings.local.json", user / "settings.json"):
+        try:
+            perms = json.loads(path.read_text(encoding="utf-8")).get("permissions")
+            dirs = perms.get("additionalDirectories")
+        except (OSError, ValueError, AttributeError):  # absent, or not the shape it has
+            continue
+        granted += [d for d in dirs if isinstance(d, str) and d] if isinstance(dirs, list) else []
+    target = Path(os.path.realpath(named))
+    for entry in granted:
+        if target.is_relative_to(os.path.realpath(cfg.root / os.path.expanduser(entry))):
+            return OK, named
+    return WARN, (f"{named} is in no `permissions.additionalDirectories`, so an interactive "
+                  "claude leaf may not write its temporary files — run `make setup` with TMPDIR "
+                  "set, or add it to .claude/settings.local.json")
 
 
 # What Claude Code's Linux sandbox needs on PATH before it will actually engage. Missing any
@@ -1320,6 +1423,12 @@ def run(cfg: Config, *, strict: bool = False) -> int:
                       else f"{eff:.1f} GiB {what}{caveat}")
             except OSError as exc:
                 r.row(WARN, label, f"could not stat {where}: {exc}")
+    # A full temp filesystem fails pip, `mktemp` in a gate and a leaf's own files, each with an
+    # error that reads like the patch's (#1261).
+    for label, found in (("free temp space", _temp_space(cfg)),
+                         ("TMPDIR granted to claude leaves", _temp_grant(cfg))):
+        if found is not None:
+            r.row(found[0], label, found[1])
     # Concurrent Check leaves' memory bounds add up (#1043): say so before a run, not as an
     # oomd kill mid-Check. No row at all while they run one at a time.
     budget = _check_leaf_budget(cfg, _host_ram())

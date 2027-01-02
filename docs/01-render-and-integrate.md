@@ -607,13 +607,19 @@ the machine-local, gitignored `.claude/settings.local.json`:
 
 ```json
 {
-  "permissions": {"allow": ["Read(/abs/path/to/workspace/**)"]},
-  "additionalDirectories": ["/abs/path/to/workspace", "/tmp"]
+  "permissions": {
+    "allow": ["Read(/abs/path/to/workspace/**)"],
+    "additionalDirectories": ["/abs/path/to/workspace", "/tmp"]
+  }
 }
 ```
 
 That's it: read access to the whole sibling workspace plus `/tmp`, nothing more —
-it's a **permissions** file, not project trust. If your gates or leaves reach into
+it's a **permissions** file, not project trust. When `TMPDIR` is set as you run it,
+that directory is granted too. If you move `TMPDIR` later, run `make setup` again with
+it set (this rewrites the file) or add the directory by hand: without the grant, a leaf
+may not be able to write its own temporary files, and `pdca doctor` warns
+([07](07-crosscutting.md#temporary-files)). If your gates or leaves reach into
 other directories (a build output dir, a second sibling checkout), add them to
 this file by hand; `make setup` only seeds the common case.
 

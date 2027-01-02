@@ -1579,6 +1579,67 @@ way: 779 was built on the run's integration line
 `pdca-integration/main-r6da1b5689252` (recorded in the bundle's `stack-base`
 file), and its PR opened against `main`, stacked on #885.
 
+### Temporary files
+
+A run writes many small temporary files, and a full temp filesystem fails it in ways that
+look unrelated to each other and to the patch: a package that won't unpack, a gate whose
+`mktemp` fails, a leaf that can't start.
+
+**Where they go.** The harness, your gates, test suites, pip and the Claude leaves use
+`$TMPDIR`, or `/tmp` when it is unset. Two exceptions:
+
+- Claude Code puts its own session scratch under `CLAUDE_CODE_TMPDIR` when that is set.
+- A Codex builder gets `<output dir>/tmp` as its `TMPDIR`
+  ([04](04-do.md#how-the-codex-builder-is-confined-issue-1031)).
+
+Lane worktrees are not temporary files: they stand beside the target checkout.
+
+**What limits them.** On many systemd hosts `/tmp` is a tmpfs, mounted by the stock
+`tmp.mount` with `size=50%,nr_inodes=1m`: half the RAM, and about a million files and
+directories. Runs make many small files, so a busy host can use up the inodes with half the
+bytes still free. Look at both:
+
+```bash
+df -h "${TMPDIR:-/tmp}"
+df -i "${TMPDIR:-/tmp}"
+```
+
+`pdca doctor` warns when either is low, before a run finds out
+([`[doctor]`](09-configuration-reference.md#doctor-and-doctorchecks)).
+
+**Moving them onto disk.** Either:
+
+- set both variables in the shell or session that starts the flow:
+
+  ```bash
+  mkdir -p ~/.cache/pdca-tmp
+  export TMPDIR=~/.cache/pdca-tmp CLAUDE_CODE_TMPDIR=~/.cache/pdca-tmp
+  make setup    # Claude leaves: grants TMPDIR; rewrites .claude/settings.local.json
+  ```
+
+- or make `/tmp` itself a directory on disk, for the whole host:
+  `sudo systemctl mask tmp.mount`, then reboot.
+
+**Keeping them trimmed.** A tmpfs is emptied at every reboot; a directory on disk may not be.
+`systemd-tmpfiles-clean.timer` removes old files daily, by the rules in `tmpfiles.d`. For
+`/tmp`, copy the distribution's file and set the age on its `/tmp` line. Copy it whole: a file
+in `/etc` replaces the one of the same name, and that one often trims `/var/tmp` too.
+
+```bash
+sudo cp /usr/lib/tmpfiles.d/tmp.conf /etc/tmpfiles.d/tmp.conf
+# then edit the /tmp line, for example:  q /tmp 1777 root root 10d
+```
+
+For a `TMPDIR` of your own, put a rule with its full path in a file of its own, such as
+`/etc/tmpfiles.d/pdca-tmp.conf`:
+
+```
+e /home/you/.cache/pdca-tmp - - - 10d
+```
+
+Keep the age well above your longest run: a file a running leaf has not touched for that long
+is removed too.
+
 ### Housekeeping: sweep & cleanup
 
 Two maintenance commands, on two different axes — one is disk footprint, the
