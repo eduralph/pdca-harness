@@ -32,7 +32,8 @@ module is listed once, with its line count at `02a45db`.
 A module's layer is the one its row names, for the whole module. Three modules hold a part that
 belongs elsewhere, or import what the migration takes out of them. Their imports count from
 the layer in the table until the code has moved (imports as of `ac0a9a0`, function-local ones
-included):
+included). An import of `config` is never counted as upward: every layer may read the parsed
+`pdca.toml`, as #1224 assumes.
 
 | Module and its layer | What has to move | Where to | Issue |
 |---|---|---|---|
